@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+    />
+    <title>FDBase</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --surface: #fafafa;
+        --border: #e8e8eb;
+        --border-strong: #d4d4da;
+        --ink: #111113;
+        --ink-muted: #505056;
+        --accent: #006fca;
+        --accent-hover: #005ca8;
+        --accent-ink: #ffffff;
+        --ok: #15803d;
+        --warn: #d97706;
+        --err: #dc2626;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0a0a0b;
+          --surface: #171719;
+          --border: #262629;
+          --border-strong: #38383d;
+          --ink: #fafafa;
+          --ink-muted: #b4b4ba;
+          --accent: #0068c0;
+          --accent-hover: #0a7de0;
+          --accent-ink: #ffffff;
+          --ok: #22c55e;
+          --warn: #f59e0b;
+          --err: #ef4444;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC",
+          "Microsoft YaHei", sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+
+      .drag-bar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 38px;
+        -webkit-app-region: drag;
+      }
+
+      main {
+        min-height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 48px 24px 32px;
+      }
+
+      main.prefs-mode {
+        align-items: flex-start;
+      }
+
+      .stage {
+        width: 100%;
+        max-width: 440px;
+      }
+
+      .stage.wide {
+        max-width: 680px;
+      }
+
+      .brand-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 24px;
+      }
+
+      .brand-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand-mark {
+        width: 24px;
+        height: 24px;
+        flex-shrink: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .form-row {
+        display: flex;
+        gap: 8px;
+      }
+
+      input[type="url"],
+      input[type="text"],
+      select {
+        flex: 1;
+        min-width: 0;
+        height: 36px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--ink);
+        font-size: 13px;
+        outline: none;
+        user-select: text;
+        -webkit-app-region: no-drag;
+        transition: border-color 140ms ease;
+      }
+
+      input[type="url"]:focus,
+      input[type="text"]:focus,
+      select:focus {
+        border-color: var(--accent);
+      }
+
+      button {
+        height: 36px;
+        padding: 0 14px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--ink);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+        transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--surface);
+        border-color: var(--border-strong);
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      button.primary {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: var(--accent-ink);
+      }
+
+      button.primary:hover:not(:disabled) {
+        border-color: var(--accent-hover);
+        background: var(--accent-hover);
+      }
+
+      button.danger {
+        color: var(--err);
+        border-color: var(--border);
+      }
+
+      button.danger:hover:not(:disabled) {
+        border-color: var(--err);
+      }
+
+      button.compact {
+        height: 30px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+
+      button.ghost {
+        border: none;
+        background: transparent;
+        color: var(--ink-muted);
+        padding: 0 8px;
+        height: 30px;
+        font-size: 12px;
+      }
+
+      button.ghost:hover:not(:disabled) {
+        color: var(--ink);
+        background: var(--surface);
+      }
+
+      .status-line {
+        min-height: 22px;
+        margin-top: 10px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--ink-muted);
+      }
+
+      .dot.ok,
+      .dot.personal {
+        background: var(--ok);
+      }
+
+      .dot.warn {
+        background: var(--warn);
+      }
+
+      .dot.err,
+      .dot.prod {
+        background: var(--err);
+      }
+
+      .dot.dev {
+        background: var(--ink-muted);
+      }
+
+      .section {
+        margin-top: 20px;
+        border-top: 1px solid var(--border);
+      }
+
+      .list-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 4px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .row-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        text-align: left;
+        background: transparent;
+        border: none;
+        height: auto;
+        padding: 2px 4px;
+        border-radius: 6px;
+      }
+
+      .row-main:hover {
+        background: var(--surface);
+      }
+
+      .row-title-line {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .row-title {
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .row-meta {
+        font-size: 12px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .icon-btn {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: var(--ink-muted);
+        font-size: 16px;
+        line-height: 1;
+        flex-shrink: 0;
+      }
+
+      .icon-btn:hover {
+        color: var(--err);
+        background: var(--surface);
+      }
+
+      .local-row {
+        margin-top: 16px;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+      }
+
+      .local-row-info {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .local-row button {
+        height: 28px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+
+      .kv-list {
+        margin: 16px 0 20px;
+        border-top: 1px solid var(--border);
+      }
+
+      .kv-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--border);
+        font-size: 13px;
+      }
+
+      .kv-key {
+        color: var(--ink-muted);
+        flex-shrink: 0;
+      }
+
+      .kv-val {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        word-break: break-all;
+        text-align: right;
+      }
+
+      .actions-row {
+        display: flex;
+        justify-content: flex-end;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .tabs-bar {
+        display: flex;
+        gap: 4px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 16px;
+      }
+
+      .tab-btn {
+        height: 34px;
+        padding: 0 12px;
+        border: none;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        background: transparent;
+        color: var(--ink-muted);
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      .tab-btn:hover {
+        background: transparent;
+        color: var(--ink);
+      }
+
+      .tab-btn.active {
+        color: var(--ink);
+        border-bottom-color: var(--accent);
+      }
+
+      .pref-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .toggle-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .toggle-row label {
+        font-size: 13px;
+        color: var(--ink);
+      }
+
+      input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        accent-color: var(--accent);
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+      }
+
+      .inline-field {
+        width: 140px;
+        flex: none;
+      }
+
+      .inline-select {
+        width: auto;
+        min-width: 112px;
+        flex: none;
+      }
+
+      .mono-path {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        color: var(--ink);
+        word-break: break-all;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="drag-bar"></div>
+    <main id="shell-main">
+      <section id="view-launcher" class="stage">
+        <div class="brand-row">
+          <div class="brand-left">
+            <svg class="brand-mark" viewBox="0 0 320 320" fill="none" aria-hidden="true">
+              <g transform="translate(-96 -96)">
+                <path
+                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                  fill="currentColor"
+                />
+                <path
+                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                  fill="var(--accent)"
+                />
+              </g>
+            </svg>
+            <h1 id="launcher-title">Connect FDBase</h1>
+          </div>
+          <button id="open-prefs-btn" class="ghost" type="button">Preferences</button>
+        </div>
+
+        <form id="connect-form" class="form-row" novalidate>
+          <input
+            id="server-url"
+            type="url"
+            autocomplete="url"
+            spellcheck="false"
+            placeholder="https://fdbase.example.com"
+          />
+          <button id="connect-btn" class="primary" type="submit">Connect</button>
+        </form>
+
+        <div id="probe-status" class="status-line hidden" aria-live="polite">
+          <span id="probe-dot" class="dot"></span>
+          <span id="probe-text"></span>
+        </div>
+
+        <div id="local-shortcut" class="local-row hidden">
+          <div class="local-row-info">
+            <span class="dot ok"></span>
+            <span id="local-shortcut-label"></span>
+          </div>
+          <button id="local-shortcut-btn" type="button">Open</button>
+        </div>
+
+        <div id="servers-section" class="section hidden"></div>
+      </section>
+
+      <section id="view-pair" class="stage hidden">
+        <div class="brand-row">
+          <h1 id="pair-title">Confirm Server Pairing</h1>
+        </div>
+        <div id="pair-kv" class="kv-list"></div>
+        <div id="pair-status" class="status-line hidden" aria-live="polite">
+          <span id="pair-dot" class="dot"></span>
+          <span id="pair-text"></span>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <button id="pair-cancel-btn" type="button">Cancel</button>
+          <button id="pair-confirm-btn" class="primary" type="button">Trust &amp; Connect</button>
+        </div>
+      </section>
+
+      <section id="view-offline" class="stage hidden">
+        <div class="brand-row">
+          <h1 id="offline-title">Server Unreachable</h1>
+        </div>
+        <div id="offline-kv" class="kv-list"></div>
+        <div id="offline-status" class="status-line">
+          <span id="offline-dot" class="dot"></span>
+          <span id="offline-text"></span>
+        </div>
+        <div class="actions-row" style="margin-top: 16px">
+          <button id="offline-prefs-btn" type="button">Preferences</button>
+          <button id="offline-switch-btn" type="button">Switch Server</button>
+          <button id="offline-retry-btn" class="primary" type="button">Retry</button>
+        </div>
+      </section>
+
+      <section id="view-preferences" class="stage wide hidden">
+        <div class="brand-row">
+          <h1 id="prefs-title">Desktop Preferences</h1>
+          <div class="actions-row">
+            <button id="prefs-launcher-btn" class="compact" type="button">Servers</button>
+            <button id="prefs-back-btn" class="primary compact" type="button">Done</button>
+          </div>
+        </div>
+
+        <div id="prefs-tabs" class="tabs-bar" role="tablist">
+          <button class="tab-btn active" data-tab="servers" type="button">Servers</button>
+          <button class="tab-btn" data-tab="capabilities" type="button">Local Capabilities</button>
+          <button class="tab-btn" data-tab="companion" type="button">Harnesses &amp; Companion</button>
+          <button class="tab-btn" data-tab="app" type="button">App</button>
+        </div>
+
+        <div id="prefs-panel-servers"></div>
+        <div id="prefs-panel-capabilities" class="hidden"></div>
+        <div id="prefs-panel-companion" class="hidden"></div>
+        <div id="prefs-panel-app" class="hidden"></div>
+      </section>
+    </main>
+    <script src="fdb-app://shell/launcher.js" defer></script>
+  </body>
+</html>

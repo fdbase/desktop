@@ -1,0 +1,35 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Data & runtime mounts
+data/
+server/bin/
+dist/
+coverage/
+
+# Node / pnpm
+node_modules/
+web/dist/
+web/.vite/
+site/dist/
+site/.vite/
+site/.wrangler/
+*.tsbuildinfo
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

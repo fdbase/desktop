@@ -1,0 +1,71 @@
+# FDBase Desktop packaging configuration (electron-builder)
+# Architecture redline: pure lightweight hardened shell + optional local compute node.
+# NEVER bundle database servers, Docker runtimes, or plaintext credentials.
+appId: com.fdbase.desktop
+productName: FDBase
+copyright: Copyright © FDBase Contributors (Apache-2.0)
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - "!dist/__tests__/**"
+  - build/trayTemplate.png
+  - build/trayTemplate@2x.png
+  - build/icon.png
+  - package.json
+  - node_modules/ws/**/*
+
+asar: true
+afterPack: scripts/after-pack.mjs
+
+protocols:
+  - name: FDBase Global Resource Link
+    schemes:
+      - fdb
+
+mac:
+  icon: build/icon.icns
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  extendInfo:
+    NSLocalNetworkUsageDescription: FDBase Desktop discovers and connects to FDBase servers and local inference runtimes on your local network.
+    NSBonjourServices:
+      - _fdbase._tcp
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+
+linux:
+  icon: build/icon.png
+  category: Office
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64

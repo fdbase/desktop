@@ -1,0 +1,31 @@
+{
+  "name": "@fdbase/desktop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "FDBase lightweight hardened Electron shell and optional local compute node daemon (zero embedded DB/Docker).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit",
+    "test": "pnpm run build && node --test dist/__tests__/*.test.js",
+    "clean": "rm -rf dist",
+    "icons": "node scripts/gen-icons.mjs",
+    "package": "electron-builder --config electron-builder.yml",
+    "package:mac": "pnpm run build && electron-builder --config electron-builder.yml --mac --arm64 --publish never"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.0",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "typescript": "~5.9.3"
+  }
+}
