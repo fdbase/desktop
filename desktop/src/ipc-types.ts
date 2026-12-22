@@ -186,6 +186,9 @@ export interface ServerCapabilitiesConfigIPC {
   readonly computeEnabled: boolean;
   readonly wsState: "disconnected" | "connecting" | "connected" | "backoff" | "closing";
   readonly nodeSlug?: string;
+  readonly bound?: boolean;
+  readonly secureOrigin?: boolean;
+  readonly computeError?: string;
   readonly localCapabilities: LocalCapabilities;
   readonly allowedRoots: readonly string[];
 }

@@ -7,6 +7,8 @@ export interface TrayMenuState {
   readonly servers: readonly ServerSummary[];
   readonly activeServerId: string | null;
   readonly computeNode: ComputeNodeSnapshot;
+  /** Optional OS locale (e.g. `"zh-CN"`, `"en-US"`). Defaults to `"en"`. */
+  readonly locale?: string;
 }
 
 export interface TrayMenuActions {
@@ -47,6 +49,7 @@ export function buildTrayMenuTemplate(
   state: TrayMenuState,
   actions: TrayMenuActions,
 ): MenuItemConstructorOptions[] {
+  const isZh = (state.locale || "").toLowerCase().startsWith("zh");
   const activeServer = state.servers.find((s) => s.id === state.activeServerId) ?? null;
   const brand = activeServer?.brandName || state.brandName || "FDBase";
   const displayName = activeServer ? activeServer.alias || activeServer.name : "";
@@ -64,7 +67,7 @@ export function buildTrayMenuTemplate(
       : [
           {
             id: "server:empty",
-            label: "No servers configured",
+            label: isZh ? "尚未配置服务器" : "No servers configured",
             enabled: false,
           },
         ];
@@ -74,16 +77,31 @@ export function buildTrayMenuTemplate(
       { type: "separator" },
       {
         id: "server:manage",
-        label: "Connect Server…",
+        label: isZh ? "连接服务器…" : "Connect Server…",
         click: () => actions.onOpenServerLauncher?.(),
       },
     );
   }
 
   const computeRunning = state.computeNode.enabled;
+  const stateLabelZh: Record<string, string> = {
+    running: "运行中",
+    starting: "连接中",
+    backoff: "重连中",
+    stopping: "停止中",
+    stopped: "已暂停",
+  };
   const computeStatusText = computeRunning
-    ? `Local Compute Node: ${state.computeNode.state} (${state.computeNode.activeSlots}/${state.computeNode.maxSlots} slots)`
-    : "Local Compute Node: paused";
+    ? isZh
+      ? `本机算力节点：${stateLabelZh[state.computeNode.state] ?? state.computeNode.state}（${state.computeNode.activeSlots}/${state.computeNode.maxSlots} 槽位）`
+      : `Local Compute Node: ${state.computeNode.state} (${state.computeNode.activeSlots}/${state.computeNode.maxSlots} slots)`
+    : state.computeNode.lastError
+      ? isZh
+        ? `本机算力节点：不可用（${state.computeNode.lastError}）`
+        : `Local Compute Node: unavailable (${state.computeNode.lastError})`
+      : isZh
+        ? "本机算力节点：已暂停"
+        : "Local Compute Node: paused";
 
   return [
     {
@@ -94,12 +112,12 @@ export function buildTrayMenuTemplate(
     { type: "separator" },
     {
       id: "open-workbench",
-      label: "Open Workbench",
+      label: isZh ? "打开工作台" : "Open Workbench",
       click: () => actions.onOpenWorkbench(),
     },
     {
       id: "switch-server",
-      label: "Switch Server",
+      label: isZh ? "切换服务器" : "Switch Server",
       type: "submenu",
       submenu: serverSubmenu,
     },
@@ -111,7 +129,13 @@ export function buildTrayMenuTemplate(
     },
     {
       id: "compute-toggle",
-      label: computeRunning ? "Pause Local Compute Node" : "Start Local Compute Node",
+      label: computeRunning
+        ? isZh
+          ? "暂停本机算力节点"
+          : "Pause Local Compute Node"
+        : isZh
+          ? "启动本机算力节点"
+          : "Start Local Compute Node",
       click: () => actions.onToggleComputeNode(!computeRunning),
     },
     ...(actions.onOpenPreferences
@@ -119,7 +143,7 @@ export function buildTrayMenuTemplate(
           { type: "separator" as const },
           {
             id: "open-preferences",
-            label: "Preferences…",
+            label: isZh ? "偏好设置…" : "Preferences…",
             click: () => actions.onOpenPreferences?.(),
           },
         ]
@@ -127,7 +151,7 @@ export function buildTrayMenuTemplate(
     { type: "separator" },
     {
       id: "quit",
-      label: `Quit ${brand}`,
+      label: isZh ? `退出 ${brand}` : `Quit ${brand}`,
       click: () => actions.onQuit(),
     },
   ];
@@ -137,6 +161,7 @@ export interface TrayRuntimeDeps {
   readonly TrayClass: new (image: any) => Tray | TrayLike;
   readonly MenuApi: MenuApiLike;
   readonly createIcon: () => NativeImage | NativeImageLike | string;
+  readonly platform?: NodeJS.Platform;
 }
 
 /**
@@ -159,8 +184,13 @@ export class DesktopTrayController {
       return;
     }
     this.tray = new this.deps.TrayClass(this.deps.createIcon());
-    this.tray.on("click", () => this.actions.onOpenWorkbench());
-    this.tray.on("double-click", () => this.actions.onOpenWorkbench());
+    const platform = this.deps.platform ?? process.platform;
+    // On macOS, clicking the menu bar icon should cleanly open the context menu without
+    // simultaneously popping/focusing the main window over the menu.
+    if (platform !== "darwin") {
+      this.tray.on("click", () => this.actions.onOpenWorkbench());
+      this.tray.on("double-click", () => this.actions.onOpenWorkbench());
+    }
     this.update(initialState);
   }
 
@@ -168,12 +198,18 @@ export class DesktopTrayController {
     if (!this.tray) {
       return;
     }
+    const isZh = (state.locale || "").toLowerCase().startsWith("zh");
     const active = state.servers.find((s) => s.id === state.activeServerId);
     const title = active?.brandName || state.brandName || "FDBase";
+    const activeDisplayName = active ? active.alias || active.name : "";
     const computeSuffix = state.computeNode.enabled
-      ? ` · Compute ${state.computeNode.state}`
+      ? isZh
+        ? ` · 算力 ${state.computeNode.state}`
+        : ` · Compute ${state.computeNode.state}`
       : "";
-    this.tray.setToolTip(`${title}${active ? ` (${active.name})` : ""}${computeSuffix}`);
+    this.tray.setToolTip(
+      `${title}${activeDisplayName ? ` (${activeDisplayName})` : ""}${computeSuffix}`,
+    );
     const template = buildTrayMenuTemplate(state, this.actions);
     const menu = this.deps.MenuApi.buildFromTemplate(template);
     this.tray.setContextMenu(menu);

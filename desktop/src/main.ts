@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -186,6 +187,7 @@ export interface ElectronRuntimeLike {
     whenReady(): Promise<void>;
     getPath(name: "userData" | "appData" | "temp" | "home"): string;
     getVersion(): string;
+    getLocale?(): string;
     setName(name: string): void;
     setLoginItemSettings?(settings: { openAtLogin: boolean }): void;
     quit(): void;
@@ -258,6 +260,7 @@ export interface DesktopAppOptions {
   readonly seedDefaultLocalServer?: boolean;
   readonly preferAesGcmFallback?: boolean;
   readonly brandName?: string;
+  readonly platform?: NodeJS.Platform;
   readonly argv?: readonly string[];
   readonly discoveryProvider?: () => Promise<LocalIntelligenceDiscoveryResult>;
   readonly envProvider?: () => Promise<NodeJS.ProcessEnv>;
@@ -360,6 +363,7 @@ export class FDBaseDesktopApp {
   private readonly wsClients = new Map<string, ComputeNodeWSClient>();
   private readonly wsStates = new Map<string, WSClientLifecycleState>();
   private readonly computeEnabledByServer = new Map<string, boolean>();
+  private readonly computeErrorByServer = new Map<string, string>();
   private readonly wsDispatchedRunIds = new Set<string>();
   private readonly pendingPermissionNonces = new Map<string, PendingPermissionNonce>();
   private powerSaveBlockerId: number | null = null;
@@ -430,7 +434,10 @@ export class FDBaseDesktopApp {
     this.harnessManager =
       options.harnessManager ??
       new LocalHarnessManager({
-        allowedRoots: () => this.computeNode.getAllowedRootsSnapshot().allowedRoots,
+        allowedRoots: (serverId?: string) =>
+          serverId
+            ? this.serverManager.getServerAllowedRoots(serverId)
+            : this.computeNode.getAllowedRootsSnapshot().allowedRoots,
         spoolDir: path.join(this.userDataDir, "spool"),
         envProvider,
         homeDir: effectiveHomeDir,
@@ -476,6 +483,7 @@ export class FDBaseDesktopApp {
         TrayClass: electron.Tray,
         MenuApi: electron.Menu,
         createIcon: () => this.createTrayIcon(),
+        platform: options.platform ?? process.platform,
       },
       {
         onOpenWorkbench: () => this.showOrCreateWindow(),
@@ -530,7 +538,7 @@ export class FDBaseDesktopApp {
         this.attachPartitionTlsPinning(active);
         void this.syncCompanionActiveServer(active);
         void this.connectReverseWsForServer(active.id);
-        void this.serverManager.probeServer(active.id).then(() => this.refreshTray());
+        void this.probeServerWithPartition(active.id).then(() => this.refreshTray());
         void this.syncReplayer.replayPending(active.id);
       }
       if (this.pendingDeepLink) {
@@ -652,6 +660,7 @@ export class FDBaseDesktopApp {
     this.syncReplayer.clearServer(serverId);
     this.disconnectReverseWsForServer(serverId);
     this.computeEnabledByServer.delete(serverId);
+    this.computeErrorByServer.delete(serverId);
     if (target) {
       this.sharedCredentials.deleteToken(target.url);
     }
@@ -690,20 +699,34 @@ export class FDBaseDesktopApp {
     const selected = this.serverManager.setActiveServer(serverId);
     await this.activateServerRuntime(selected);
     this.refreshTray();
-    void this.serverManager.probeServer(selected.id).then(() => this.refreshTray());
+    void this.probeServerWithPartition(selected.id).then(() => this.refreshTray());
     return selected;
   }
 
   /**
    * Controls the SINGLE outbound Reverse WS connection for the target server (no HTTP daemon split).
+   * Fail-closed with an explicit error code if node credentials are not bound or origin is insecure HTTP.
    */
   async setComputeNodeEnabled(enabled: boolean, serverId?: string): Promise<ComputeNodeSnapshot> {
     const targetId = serverId ?? this.serverManager.getActiveServer()?.id ?? null;
     if (targetId) {
-      this.computeEnabledByServer.set(targetId, enabled);
       if (enabled) {
-        this.connectReverseWsForServer(targetId);
+        const srv = this.serverManager.getServer(targetId);
+        const creds = srv ? this.serverManager.getNodeCredentials(targetId) : null;
+        if (!srv || !creds) {
+          this.computeEnabledByServer.set(targetId, false);
+          this.computeErrorByServer.set(targetId, "NODE_UNBOUND");
+        } else if (!isSecureOriginForLocalTools(srv.url)) {
+          this.computeEnabledByServer.set(targetId, false);
+          this.computeErrorByServer.set(targetId, "INSECURE_ORIGIN");
+        } else {
+          this.computeErrorByServer.delete(targetId);
+          this.computeEnabledByServer.set(targetId, true);
+          this.connectReverseWsForServer(targetId);
+        }
       } else {
+        this.computeErrorByServer.delete(targetId);
+        this.computeEnabledByServer.set(targetId, false);
         this.disconnectReverseWsForServer(targetId);
       }
     }
@@ -742,6 +765,7 @@ export class FDBaseDesktopApp {
         const previewOutcome = await this.fetchPairCodePreview(
           classified.pair.origin,
           classified.pair.code,
+          classified.pair.fingerprint,
         );
         if (this.pendingPair && this.pendingPair.origin === classified.pair.origin) {
           this.pendingPair = {
@@ -799,11 +823,21 @@ export class FDBaseDesktopApp {
     if (!pending) {
       return null;
     }
-    this.pendingPair = null;
 
-    let server = this.serverManager.findServerByOrigin(pending.origin);
+    const existingServer = this.serverManager.findServerByOrigin(pending.origin);
+    const createdNewServer = !existingServer;
+    const previousFingerprint = existingServer?.pinnedCertSpkiSha256;
+    const previousActiveId = this.serverManager.getActiveServer()?.id ?? null;
+
+    let server = existingServer;
     if (!server) {
-      const probe = await this.serverManager.probeServer(pending.origin).catch(() => null);
+      const probeFetch =
+        pending.fingerprint && pending.origin.startsWith("https://")
+          ? createSpkiPinnedFetch(pending.origin, pending.fingerprint)
+          : undefined;
+      const probe = await this.serverManager
+        .probeServer(pending.origin, probeFetch ? { fetchImpl: probeFetch } : {})
+        .catch(() => null);
       let fallbackHost = pending.origin;
       try {
         fallbackHost = new URL(pending.origin).host;
@@ -833,19 +867,26 @@ export class FDBaseDesktopApp {
 
     if (pending.code) {
       const redeemUrl = `${pending.origin}/api/v1/auth/pair-codes/redeem`;
-      const resp = await this.fetchForServerPartition(server.id, redeemUrl, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          code: pending.code,
-          device_name: os.hostname(),
-          device_id: this.deviceId,
-          enroll_node: true,
-        }),
-      });
+      let resp: { readonly ok: boolean; readonly status: number; text?(): Promise<string> };
+      try {
+        resp = await this.fetchForServerPartition(server.id, redeemUrl, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: pending.code,
+            device_name: os.hostname(),
+            device_id: this.deviceId,
+            enroll_node: true,
+          }),
+        });
+      } catch (err) {
+        this.rollbackFailedPair(server.id, createdNewServer, previousFingerprint, previousActiveId);
+        throw err;
+      }
       if (!resp.ok) {
         const errText = await resp.text?.().catch(() => "");
+        this.rollbackFailedPair(server.id, createdNewServer, previousFingerprint, previousActiveId);
         throw new Error(
           `Pairing redeem failed (HTTP ${resp.status})${errText ? `: ${errText.slice(0, 140)}` : ""}`,
         );
@@ -869,9 +910,40 @@ export class FDBaseDesktopApp {
       }
     }
 
+    // Clear pendingPair ONLY after redeem succeeds so transient errors can be cleanly retried.
+    this.pendingPair = null;
     await this.activateServerRuntime(server);
     this.refreshTray();
     return this.serverManager.getServer(server.id) ?? server;
+  }
+
+  private rollbackFailedPair(
+    serverId: string,
+    createdNewServer: boolean,
+    previousFingerprint: string | undefined,
+    previousActiveId: string | null,
+  ): void {
+    try {
+      if (createdNewServer) {
+        this.serverManager.removeServer(serverId);
+        this.electron.session
+          ?.fromPartition(serverPartitionForId(serverId))
+          ?.setCertificateVerifyProc?.(null);
+      } else {
+        this.serverManager.updateServer(serverId, {
+          pinnedCertSpkiSha256: previousFingerprint ?? null,
+        });
+        const restored = this.serverManager.getServer(serverId);
+        if (restored) {
+          this.attachPartitionTlsPinning(restored);
+        }
+      }
+      if (previousActiveId && this.serverManager.getServer(previousActiveId)) {
+        this.serverManager.setActiveServer(previousActiveId);
+      }
+    } catch {
+      // Best-effort rollback.
+    }
   }
 
   cancelPendingPair(): boolean {
@@ -892,6 +964,7 @@ export class FDBaseDesktopApp {
       nodeSlug: input.slug,
       nodeToken: input.nodeToken,
     });
+    this.computeErrorByServer.delete(srv.id);
     this.computeEnabledByServer.set(srv.id, true);
     this.connectReverseWsForServer(srv.id);
     return this.getNodeBindingStatus(srv.id);
@@ -1421,7 +1494,8 @@ export class FDBaseDesktopApp {
     serverIdContext?: string,
   ): void {
     const guardNavigation = (event: ElectronEvent, targetUrl: string) => {
-      if (this.activeViewMode === "shell" && isShellAppOrigin(targetUrl)) {
+      // Only permit fdb-app://shell navigation on legacy single-BrowserWindow fallback (never on a dedicated remote server WebContentsView).
+      if (!serverIdContext && this.activeViewMode === "shell" && isShellAppOrigin(targetUrl)) {
         return;
       }
       const origin = getOrigin();
@@ -1449,9 +1523,16 @@ export class FDBaseDesktopApp {
         if (errorCode === -3 || isMainFrame === false || isShellAppOrigin(validatedURL)) {
           return;
         }
+        const activeSrv = this.serverManager.getActiveServer();
+        // Background LRU-cached server views or views while user is on shell/preferences MUST NOT hijack the foreground with /offline!
+        if (serverIdContext) {
+          if (this.activeViewMode !== "server" || activeSrv?.id !== serverIdContext) {
+            return;
+          }
+        }
         const srv = serverIdContext
           ? this.serverManager.getServer(serverIdContext)
-          : this.serverManager.getActiveServer();
+          : activeSrv;
 
         // P0 resilience: NEVER overwrite the view with `/offline` while a local run is in progress!
         if (srv && this.harnessManager.getActiveRunIdsForServer(srv.id).length > 0) {
@@ -1486,11 +1567,22 @@ export class FDBaseDesktopApp {
     this.electron.app.setAsDefaultProtocolClient(FDB_PROTOCOL_SCHEME);
   }
 
+  private isZhLocale(): boolean {
+    const raw = this.electron.app.getLocale?.();
+    return typeof raw === "string" && raw.toLowerCase().startsWith("zh");
+  }
+
   private installApplicationMenu(): void {
     if (!this.electron.Menu.setApplicationMenu) {
       return;
     }
-    const isMac = process.platform === "darwin";
+    const isMac = (this.options.platform ?? process.platform) === "darwin";
+    const isZh = this.isZhLocale();
+    const prefsLabel = isZh ? "偏好设置…" : "Preferences…";
+    const switchLabel = isZh ? "切换服务器…" : "Switch Server…";
+    const quitMacLabel = isZh ? "退出 FDBase" : "Quit FDBase";
+    const quitLabel = isZh ? "退出" : "Quit";
+    const fileLabel = isZh ? "文件" : "File";
     const template: MenuItemConstructorOptions[] = [
       ...(isMac
         ? [
@@ -1498,14 +1590,14 @@ export class FDBaseDesktopApp {
               label: "FDBase",
               submenu: [
                 {
-                  label: "Preferences…",
+                  label: prefsLabel,
                   accelerator: "CommandOrControl+,",
                   click: () => {
                     void this.openServerLauncher("/preferences");
                   },
                 },
                 {
-                  label: "Switch Server…",
+                  label: switchLabel,
                   accelerator: "CommandOrControl+Shift+S",
                   click: () => {
                     void this.openServerLauncher("/");
@@ -1516,7 +1608,7 @@ export class FDBaseDesktopApp {
                 { role: "hideOthers" as const },
                 { type: "separator" as const },
                 {
-                  label: "Quit FDBase",
+                  label: quitMacLabel,
                   accelerator: "CommandOrControl+Q",
                   click: () => {
                     this.isQuitting = true;
@@ -1528,17 +1620,17 @@ export class FDBaseDesktopApp {
           ]
         : [
             {
-              label: "File",
+              label: fileLabel,
               submenu: [
                 {
-                  label: "Preferences…",
+                  label: prefsLabel,
                   accelerator: "CommandOrControl+,",
                   click: () => {
                     void this.openServerLauncher("/preferences");
                   },
                 },
                 {
-                  label: "Switch Server…",
+                  label: switchLabel,
                   accelerator: "CommandOrControl+Shift+S",
                   click: () => {
                     void this.openServerLauncher("/");
@@ -1546,7 +1638,7 @@ export class FDBaseDesktopApp {
                 },
                 { type: "separator" as const },
                 {
-                  label: "Quit",
+                  label: quitLabel,
                   accelerator: "CommandOrControl+Q",
                   click: () => {
                     this.isQuitting = true;
@@ -1660,15 +1752,40 @@ export class FDBaseDesktopApp {
     return this.fetchImpl(url, init);
   }
 
+  private async probeServerWithPartition(serverIdOrUrl: string) {
+    const matched =
+      this.serverManager.getServer(serverIdOrUrl) ??
+      this.serverManager.findServerByOrigin(serverIdOrUrl);
+    if (!matched) {
+      return this.serverManager.probeServer(serverIdOrUrl);
+    }
+    const partSession = this.electron.session?.fromPartition(serverPartitionForId(matched.id));
+    if (partSession?.fetch) {
+      const partFetch: FetchLike = (input, init) =>
+        partSession.fetch!(typeof input === "string" ? input : input.toString(), init);
+      return this.serverManager.probeServer(matched.id, { fetchImpl: partFetch });
+    }
+    if (matched.pinnedCertSpkiSha256 && matched.url.startsWith("https://")) {
+      const pinnedFetch = createSpkiPinnedFetch(matched.url, matched.pinnedCertSpkiSha256);
+      return this.serverManager.probeServer(matched.id, { fetchImpl: pinnedFetch });
+    }
+    return this.serverManager.probeServer(matched.id);
+  }
+
   private async fetchPairCodePreview(
     origin: string,
     code: string,
+    fingerprint?: string,
   ): Promise<{ preview?: PairPreviewInfo; error?: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5_000);
     timer.unref();
     try {
-      const resp = await this.fetchImpl(`${origin}/api/v1/auth/pair-codes/preview`, {
+      const activeFetch =
+        fingerprint && origin.startsWith("https://")
+          ? createSpkiPinnedFetch(origin, fingerprint)
+          : this.fetchImpl;
+      const resp = await activeFetch(`${origin}/api/v1/auth/pair-codes/preview`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ code }),
@@ -1844,6 +1961,7 @@ export class FDBaseDesktopApp {
     const server = this.serverManager.getServer(serverId);
     const wsState = this.wsStates.get(serverId) ?? "disconnected";
     const enabled = this.computeEnabledByServer.get(serverId) ?? this.wsClients.has(serverId);
+    const computeError = this.computeErrorByServer.get(serverId);
     const activeSlots = this.harnessManager.getActiveRunIdsForServer(serverId).length;
     const mappedState: ComputeNodeSnapshot["state"] = !enabled
       ? "stopped"
@@ -1863,6 +1981,7 @@ export class FDBaseDesktopApp {
       serverUrl: server?.url ?? base.serverUrl,
       slug: server?.nodeSlug ?? base.slug,
       activeSlots,
+      ...(computeError ? { lastError: computeError } : {}),
       localCapabilities:
         this.serverManager.getServerLocalCapabilities(serverId) ?? DEFAULT_LOCAL_CAPABILITY_FLAGS,
     };
@@ -1982,12 +2101,17 @@ export class FDBaseDesktopApp {
           }),
         );
       } else if (this.electron.dialog) {
+        const isZh = this.isZhLocale();
         const msgOpts = {
           type: "warning" as const,
-          title: "Local Tool Permission Request",
-          message: event.title || `Allow "${event.toolName}" on this machine?`,
+          title: isZh ? "本机工具权限请求" : "Local Tool Permission Request",
+          message:
+            event.title ||
+            (isZh
+              ? `是否允许在此设备上执行「${event.toolName}」？`
+              : `Allow "${event.toolName}" on this machine?`),
           detail: detailParts.join("\n"),
-          buttons: ["Deny", "Allow Once"],
+          buttons: isZh ? ["拒绝", "仅本次允许"] : ["Deny", "Allow Once"],
           defaultId: 0,
           cancelId: 0,
         };
@@ -2111,7 +2235,12 @@ export class FDBaseDesktopApp {
     });
 
     this.electron.app.on("window-all-closed", () => {
-      // Keep running in the system tray until explicit Quit.
+      const minimizeToTray = this.serverManager.getAppPreferences().minimizeToTray;
+      const platform = this.options.platform ?? process.platform;
+      if (!minimizeToTray && platform !== "darwin") {
+        this.isQuitting = true;
+        this.electron.app.quit();
+      }
     });
 
     this.electron.app.on("before-quit", (event: ElectronEvent) => {
@@ -2288,9 +2417,30 @@ export class FDBaseDesktopApp {
         if (typeof serverId !== "string" || !serverId.trim()) {
           throw new Error("Invalid serverId");
         }
+        const cleanId = serverId.trim();
+        const before = this.serverManager.getServer(cleanId);
         const patch = (rawPatch && typeof rawPatch === "object" ? rawPatch : {}) as UpdateServerInput;
-        const updated = this.serverManager.updateServer(serverId.trim(), patch);
+        const updated = this.serverManager.updateServer(cleanId, patch);
         this.attachPartitionTlsPinning(updated);
+        if (before && before.url !== updated.url) {
+          const cachedView = this.serverViews.get(cleanId);
+          if (cachedView) {
+            this.detachViewIfActive(cachedView);
+            this.destroyView(cachedView);
+            this.serverViews.delete(cleanId);
+          }
+          if (this.wsClients.has(cleanId)) {
+            this.connectReverseWsForServer(cleanId);
+          }
+        }
+        if (this.serverManager.getActiveServer()?.id === cleanId) {
+          const title = this.serverWindowTitle(updated);
+          if (this.baseWindow && !this.baseWindow.isDestroyed()) {
+            this.baseWindow.setTitle(title);
+          } else if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+            this.mainWindow.setTitle(title);
+          }
+        }
         this.refreshTray();
         return updated;
       },
@@ -2317,7 +2467,7 @@ export class FDBaseDesktopApp {
       if (typeof serverIdOrUrl !== "string" || !serverIdOrUrl.trim()) {
         throw new Error("Invalid serverIdOrUrl");
       }
-      const res = await this.serverManager.probeServer(serverIdOrUrl.trim());
+      const res = await this.probeServerWithPartition(serverIdOrUrl.trim());
       this.refreshTray();
       return res;
     });
@@ -2349,20 +2499,27 @@ export class FDBaseDesktopApp {
 
     this.electron.ipcMain.handle(SHELL_IPC_CHANNELS.RETRY_ACTIVE_SERVER, async (event) => {
       assertShellSender(event);
-      const active = this.serverManager.getActiveServer();
-      if (!active) {
+      const offlineTarget = this.offlineState?.serverId
+        ? this.serverManager.getServer(this.offlineState.serverId)
+        : null;
+      const target = offlineTarget ?? this.serverManager.getActiveServer();
+      if (!target) {
         return false;
       }
       this.offlineState = null;
+      if (this.serverManager.getActiveServer()?.id !== target.id) {
+        this.serverManager.setActiveServer(target.id);
+      }
+      this.attachPartitionTlsPinning(target);
       if (this.useMultiViewArchitecture()) {
-        const view = this.getOrCreateServerView(active);
+        const view = this.getOrCreateServerView(target);
         this.attachView(view, "server");
-        await view.webContents.loadURL(active.url);
+        await view.webContents.loadURL(target.url);
       } else if (this.mainWindow && !this.mainWindow.isDestroyed()) {
         this.activeViewMode = "server";
-        await this.mainWindow.loadURL(active.url);
+        await this.mainWindow.loadURL(target.url);
       }
-      void this.syncReplayer.replayPending(active.id);
+      void this.syncReplayer.replayPending(target.id);
       return true;
     });
 
@@ -2658,9 +2815,6 @@ export class FDBaseDesktopApp {
               ? "byos_subscription"
               : "byos_subscription";
 
-        // Sync active allowedRoots for validator if starting from non-active server view.
-        this.computeNode.setAllowedRoots(allowedRoots);
-
         this.syncReplayer.registerRun({
           runId: req.runId,
           serverId: srv.id,
@@ -2833,10 +2987,9 @@ export class FDBaseDesktopApp {
           const text = (await resp.text?.().catch(() => "")) || `HTTP ${resp.status}`;
           return { ok: false, error: `Desktop OIDC exchange failed: ${text.slice(0, 160)}` };
         }
-        const wc = this.getWebContentsForServer(serverId);
-        if (wc) {
-          void wc.loadURL(origin).catch(() => {});
-        }
+        // Bring Desktop back to the foreground after external browser sign-in completes;
+        // let LoginView's `completeDesktopAuthReload()` handle smooth SPA transition without double reload.
+        this.showOrCreateWindow();
         return { ok: true };
       },
     });
@@ -2850,6 +3003,9 @@ export class FDBaseDesktopApp {
     const wsState = this.wsStates.get(srv.id) ?? "disconnected";
     const computeEnabled =
       this.computeEnabledByServer.get(srv.id) ?? this.wsClients.has(srv.id);
+    const bound = Boolean(this.serverManager.getNodeCredentials(srv.id));
+    const secureOrigin = isSecureOriginForLocalTools(srv.url);
+    const computeError = this.computeErrorByServer.get(srv.id);
     return {
       serverId: srv.id,
       serverOrigin: srv.url,
@@ -2858,6 +3014,9 @@ export class FDBaseDesktopApp {
       computeEnabled,
       wsState,
       ...(srv.nodeSlug ? { nodeSlug: srv.nodeSlug } : {}),
+      bound,
+      secureOrigin,
+      ...(computeError ? { computeError } : {}),
       localCapabilities:
         this.serverManager.getServerLocalCapabilities(srv.id) ?? DEFAULT_LOCAL_CAPABILITY_FLAGS,
       allowedRoots: this.serverManager.getServerAllowedRoots(srv.id),
@@ -2874,8 +3033,9 @@ export class FDBaseDesktopApp {
     if (!this.electron.dialog) {
       return { canceled: true, snapshot: currentSnapshot };
     }
+    const isZh = this.isZhLocale();
     const dialogOpts = {
-      title: "Select Allowed Local Directory",
+      title: isZh ? "选择授权工作目录" : "Select Allowed Local Directory",
       properties: ["openDirectory" as const],
     };
     const parentWin =
@@ -3118,14 +3278,18 @@ export class FDBaseDesktopApp {
       return Boolean(await this.options.confirmToolGroupEnable(enablingGroups, origin));
     }
     if (this.electron.dialog) {
+      const isZh = this.isZhLocale();
       const labels = enablingGroups.join(", ");
       const msgOpts = {
         type: "warning" as const,
-        title: "Enable Local Compute Capability",
-        message: `Allow ${origin} to access ${labels}?`,
-        detail:
-          "Local credentials stay on this machine. Only allowlisted binaries or loopback inference endpoints are permitted.",
-        buttons: ["Cancel", "Allow"],
+        title: isZh ? "启用本机算力能力" : "Enable Local Compute Capability",
+        message: isZh
+          ? `是否允许 ${origin} 调用 ${labels}？`
+          : `Allow ${origin} to access ${labels}?`,
+        detail: isZh
+          ? "本机凭据始终保留在当前设备，仅允许白名单 CLI 引擎或本机回环推理端点。"
+          : "Local credentials stay on this machine. Only allowlisted binaries or loopback inference endpoints are permitted.",
+        buttons: isZh ? ["取消", "允许"] : ["Cancel", "Allow"],
         defaultId: 0,
         cancelId: 0,
       };
@@ -3145,11 +3309,13 @@ export class FDBaseDesktopApp {
 
   private getTrayState() {
     const active = this.serverManager.getActiveServer();
+    const locale = this.electron.app.getLocale?.();
     return {
       brandName: active?.brandName || this.options.brandName || "FDBase",
       servers: this.serverManager.listServers(),
       activeServerId: active?.id ?? null,
       computeNode: this.getComputeSnapshotForServer(active?.id ?? null),
+      ...(locale ? { locale } : {}),
     };
   }
 
@@ -3166,6 +3332,134 @@ export class FDBaseDesktopApp {
       this.sendToServerView(active.id, IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE, snapshot);
     }
   }
+}
+
+/**
+ * Creates a strict single-origin `FetchLike` that verifies the server's leaf X.509 SPKI SHA-256
+ * fingerprint against `expectedFingerprint` (used for self-signed server probes & `fdb://pair` preview
+ * when Electron partition `session.fetch` is not yet attached).
+ */
+export function createSpkiPinnedFetch(expectedOrigin: string, expectedFingerprint: string): FetchLike {
+  const canonicalOrigin = new URL(expectedOrigin).origin;
+  const expectedFp = normalizeSpkiFingerprint(expectedFingerprint);
+
+  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" || parsed.origin !== canonicalOrigin) {
+      return Promise.reject(
+        new Error(`Pinned fetch rejected URL outside ${canonicalOrigin}`),
+      );
+    }
+
+    return new Promise<Response>((resolve, reject) => {
+      const reqHeaders: Record<string, string> = {};
+      if (init?.headers) {
+        if (init.headers instanceof Headers) {
+          init.headers.forEach((v, k) => {
+            reqHeaders[k] = v;
+          });
+        } else if (Array.isArray(init.headers)) {
+          for (const [k, v] of init.headers) {
+            reqHeaders[k] = v;
+          }
+        } else {
+          for (const [k, v] of Object.entries(init.headers)) {
+            if (typeof v === "string") {
+              reqHeaders[k] = v;
+            }
+          }
+        }
+      }
+
+      const verifyPeerSocket = (sock: unknown): boolean => {
+        const tlsSock = sock as {
+          getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer };
+        } | null;
+        const peerCert = tlsSock?.getPeerCertificate?.(true);
+        if (!peerCert?.raw) {
+          return false;
+        }
+        return computeCertSpkiSha256(peerCert.raw) === expectedFp;
+      };
+
+      const req = https.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || 443,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: init?.method || "GET",
+          headers: reqHeaders,
+          agent: false,
+          // Self-signed chains are explicitly verified against leaf SPKI SHA-256 below.
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          if (!verifyPeerSocket(res.socket)) {
+            res.destroy();
+            reject(new Error("TLS SPKI fingerprint mismatch"));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+          });
+          res.on("end", () => {
+            const rawBody = Buffer.concat(chunks);
+            const headers = new Headers();
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (typeof v === "string") {
+                headers.set(k, v);
+              } else if (Array.isArray(v)) {
+                headers.set(k, v.join(", "));
+              }
+            }
+            resolve(
+              new Response(rawBody, {
+                status: res.statusCode ?? 500,
+                statusText: res.statusMessage ?? "",
+                headers,
+              }),
+            );
+          });
+        },
+      );
+
+      req.on("socket", (socket) => {
+        socket.once("secureConnect", () => {
+          if (!verifyPeerSocket(socket)) {
+            req.destroy(new Error("TLS SPKI fingerprint mismatch"));
+          }
+        });
+      });
+
+      const onAbort = () => {
+        const abortErr = new Error("Request aborted");
+        abortErr.name = "AbortError";
+        req.destroy(abortErr);
+      };
+      if (init?.signal) {
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener("abort", onAbort, { once: true });
+        req.once("close", () => {
+          init.signal?.removeEventListener("abort", onAbort);
+        });
+      }
+
+      req.on("error", reject);
+
+      if (typeof init?.body === "string") {
+        req.write(init.body);
+      } else if (init?.body instanceof Uint8Array) {
+        req.write(Buffer.from(init.body));
+      }
+      req.end();
+    });
+  };
 }
 
 function sanitizeToolGroupsPatchInput(rawPatch: unknown): LocalCapabilitiesPatch {

@@ -146,8 +146,14 @@ test("Launcher static assets are copied to dist/launcher with strict CSP and Ton
   const html = fs.readFileSync(htmlPath, "utf8");
   const js = fs.readFileSync(jsPath, "utf8");
   assert.ok(html.includes("script-src 'self'"), "Launcher CSP must enforce script-src 'self'");
-  assert.equal(html.includes("transition-all"), false, "Tone UI forbids transition-all");
+  assert.equal(html.includes("transition-" + "all"), false, "Tone UI forbids all-property transitions");
+  assert.ok(html.includes("#09090b"), "Launcher must use Tone UI v1.3 ink/primary token #09090b");
+  assert.ok(html.includes(":focus-visible"), "Launcher must provide visible keyboard focus rings");
+  assert.ok(html.includes("tabular-nums"), "Launcher must use tabular-nums for metrics");
   assert.equal(js.includes("innerHTML"), false, "Launcher JS must not use innerHTML");
+  assert.ok(js.includes("isComposing"), "Launcher JS must guard IME composition");
+  assert.ok(js.includes("local_models"), "Preferences Companion panel must display local_models");
+  assert.ok(js.includes("clearPin"), "Preferences Servers panel must support clearing pinned cert");
 });
 
 test("BaseWindow + WebContentsView shell: empty boot -> launcher, LRU=3 partitions, fdb://pair confirm, did-fail-load offline, strict shell IPC origin", async () => {
@@ -375,11 +381,34 @@ test("BaseWindow + WebContentsView shell: empty boot -> launcher, LRU=3 partitio
     assert.equal(app.getPendingPairState()?.origin, "https://paired.example.com");
     assert.equal(createdViews[0]?.loadedUrls.at(-1), `${SHELL_APP_ORIGIN}/confirm-pair`);
 
-    // 4. did-fail-load on remote view routes gracefully to fdb-app://shell/offline.
+    // 4a. Background server view did-fail-load MUST NOT hijack foreground shell (/confirm-pair) or active server!
     const s3View = createdViews[3]!;
     s3View.listeners.get("did-fail-load")?.({}, -105, "ERR_NAME_NOT_RESOLVED", "https://s3.example.com/", true);
     await new Promise((r) => setTimeout(r, 10));
+    assert.equal(app.getOfflineState(), null, "Background server did-fail-load must not hijack /confirm-pair");
+    assert.equal(createdViews[0]?.loadedUrls.at(-1), `${SHELL_APP_ORIGIN}/confirm-pair`);
+
+    // 4b. Dedicated remote serverView MUST NEVER be allowed to navigate to fdb-app://shell even while activeViewMode === "shell".
+    let shellNavPrevented = false;
+    s3View.listeners.get("will-navigate")?.(
+      { preventDefault: () => { shellNavPrevented = true; }, defaultPrevented: false },
+      `${SHELL_APP_ORIGIN}/preferences`,
+    );
+    assert.equal(shellNavPrevented, true, "Remote serverView must be blocked from navigating to fdb-app://shell");
+
+    // 4c. Returning to active server (s1) and firing did-fail-load on the ACTIVE view routes cleanly to /offline.
+    app.cancelPendingPair();
+    await app.returnToActiveServer();
+    const activeView = createdViews.at(-1)!;
+    // Background s3View failing while s1 is active still MUST NOT hijack!
+    s3View.listeners.get("did-fail-load")?.({}, -105, "ERR_NAME_NOT_RESOLVED", "https://s3.example.com/", true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(app.getOfflineState(), null, "Inactive LRU view did-fail-load must not hijack active server");
+
+    activeView.listeners.get("did-fail-load")?.({}, -105, "ERR_NAME_NOT_RESOLVED", "https://s1.example.com/", true);
+    await new Promise((r) => setTimeout(r, 10));
     assert.equal(app.getOfflineState()?.errorDescription, "ERR_NAME_NOT_RESOLVED");
+    assert.equal(app.getOfflineState()?.serverId, "s1");
     assert.equal(createdViews[0]?.loadedUrls.at(-1), `${SHELL_APP_ORIGIN}/offline`);
 
     // Ensure REMOTE_IPC_CHANNELS has zero shell write channels.
@@ -387,6 +416,159 @@ test("BaseWindow + WebContentsView shell: empty boot -> launcher, LRU=3 partitio
 
     await app.shutdown();
   } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 hardening: confirmPendingPair rolls back & retries on transient failure, compute errors fail-closed, and minimizeToTray:false quits on non-macOS", async () => {
+  const userDataDir = makeTempDir("fdbase-p2-hardening-");
+  let redeemAttempts = 0;
+  const mockServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/api/v1/capabilities") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ server_version: "0.2.0", api_version: "v1", features: ["pair_codes"] }));
+        return;
+      }
+      if (req.url === "/api/v1/auth/pair-codes/preview") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ org_name: "Retry Org", username: "bob", expires_at: "2026-12-23T10:00:00Z" }));
+        return;
+      }
+      if (req.url === "/api/v1/auth/pair-codes/redeem") {
+        redeemAttempts += 1;
+        if (redeemAttempts === 1) {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("temporary overload");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ node: { slug: "desk-bob" }, node_token: "fdbnode_retry_ok" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(mockServer.address() as AddressInfo).port}`;
+
+  try {
+    let quitCount = 0;
+    const appListeners = new Map<string, (...args: any[]) => void>();
+    let readyResolve: (() => void) | undefined;
+
+    class MiniView {
+      readonly webContents = {
+        loadURL: async () => {},
+        getURL: () => "",
+        send: () => {},
+        setWindowOpenHandler: () => {},
+        on: () => this.webContents,
+        isDestroyed: () => false,
+        close: () => {},
+      };
+      setBounds() {}
+      setBackgroundColor() {}
+    }
+    class MiniWindow {
+      readonly contentView = { addChildView() {}, removeChildView() {} };
+      getContentBounds() { return { x: 0, y: 0, width: 1200, height: 800 }; }
+      show() {}
+      hide() {}
+      focus() {}
+      restore() {}
+      isMinimized() { return false; }
+      isDestroyed() { return false; }
+      setTitle() {}
+      setBackgroundColor() {}
+      on() { return this; }
+    }
+    class MiniTray {
+      setToolTip() {}
+      setContextMenu() {}
+      on() { return this; }
+      destroy() {}
+    }
+
+    const runtime: ElectronRuntimeLike = {
+      app: {
+        requestSingleInstanceLock: () => true,
+        setAsDefaultProtocolClient: () => true,
+        whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
+        getPath: () => userDataDir,
+        getVersion: () => "0.2.0",
+        setName: () => {},
+        quit: () => { quitCount += 1; },
+        on: (ev, fn) => { appListeners.set(ev, fn); },
+      },
+      BrowserWindow: class {} as unknown as ElectronRuntimeLike["BrowserWindow"],
+      BaseWindow: MiniWindow as unknown as NonNullable<ElectronRuntimeLike["BaseWindow"]>,
+      WebContentsView: MiniView as unknown as NonNullable<ElectronRuntimeLike["WebContentsView"]>,
+      Menu: { buildFromTemplate: (items: MenuItemConstructorOptions[]) => ({ items }) },
+      Tray: MiniTray as unknown as ElectronRuntimeLike["Tray"],
+      nativeImage: {
+        createEmpty: () => ({ isEmpty: () => true }),
+        createFromDataURL: () => ({ isEmpty: () => false }),
+        createFromPath: () => ({ isEmpty: () => false }),
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => false,
+        encryptString: () => Buffer.alloc(0),
+        decryptString: () => "",
+      },
+      shell: { openExternal: async () => {} },
+      ipcMain: { handle: () => {}, removeHandler: () => {} },
+    };
+
+    const app = new FDBaseDesktopApp(runtime, { userDataDir, platform: "linux" });
+    app.start();
+    readyResolve?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 1. Pair redeem fails with 503 -> must preserve pendingPair AND roll back newly created server!
+    await app.handleDeepLink(`fdb://pair?origin=${encodeURIComponent(origin)}&code=PAIR-RETRY-1`);
+    assert.equal(app.getPendingPairState()?.code, "PAIR-RETRY-1");
+    await assert.rejects(() => app.confirmPendingPair(), /HTTP 503/);
+    assert.equal(app.getPendingPairState()?.code, "PAIR-RETRY-1", "pendingPair must remain for retry");
+    assert.equal(app.getServerManager().listServers().length, 0, "Failed new server must be rolled back");
+
+    // Second attempt succeeds cleanly!
+    const paired = await app.confirmPendingPair();
+    assert.ok(paired);
+    assert.equal(app.getPendingPairState(), null);
+    assert.equal(app.getServerManager().listServers().length, 1);
+
+    // 2. Enabling compute on an unbound HTTP remote server must fail-closed with explicit error.
+    const lanSrv = await app.addAndActivateServer({
+      id: "lan-http",
+      name: "LAN Box",
+      url: "http://192.168.1.50:8080",
+      setActive: false,
+    });
+    const unboundSnap = await app.setComputeNodeEnabled(true, lanSrv.id);
+    assert.equal(unboundSnap.enabled, false);
+    assert.equal(unboundSnap.lastError, "NODE_UNBOUND");
+
+    app.getServerManager().setNodeCredentials(lanSrv.id, { nodeSlug: "desk-lan", nodeToken: "tok" });
+    const insecureSnap = await app.setComputeNodeEnabled(true, lanSrv.id);
+    assert.equal(insecureSnap.enabled, false);
+    assert.equal(insecureSnap.lastError, "INSECURE_ORIGIN");
+
+    // 3. minimizeToTray: false quits on window-all-closed on non-macOS platforms.
+    app.getServerManager().setAppPreferences({ minimizeToTray: true });
+    appListeners.get("window-all-closed")?.();
+    assert.equal(quitCount, 0);
+
+    app.getServerManager().setAppPreferences({ minimizeToTray: false });
+    appListeners.get("window-all-closed")?.();
+    assert.equal(quitCount, 1);
+
+    await app.shutdown();
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });

@@ -21,7 +21,7 @@ import {
 } from "../main.js";
 import { createPreloadBridge, exposeDesktopBridge, IPC_CHANNELS } from "../preload.js";
 import { SECURE_WEB_PREFERENCES } from "../security.js";
-import { buildTrayMenuTemplate } from "../tray.js";
+import { buildTrayMenuTemplate, DesktopTrayController } from "../tray.js";
 
 function makeComputeSnapshot(enabled: boolean): ComputeNodeSnapshot {
   return {
@@ -117,6 +117,56 @@ test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench,
     runningMenu.find((i) => i.id === "compute-toggle")?.label,
     "Pause Local Compute Node",
   );
+
+  // Verify Chinese localization & macOS click-handler avoidance.
+  const zhMenu = buildTrayMenuTemplate(
+    {
+      brandName: "FDBase",
+      servers,
+      activeServerId: "corp",
+      computeNode: makeComputeSnapshot(false),
+      locale: "zh-CN",
+    },
+    {
+      onOpenWorkbench: () => {},
+      onSwitchServer: () => {},
+      onToggleComputeNode: () => {},
+      onQuit: () => {},
+    },
+  );
+  assert.equal(zhMenu.find((i) => i.id === "open-workbench")?.label, "打开工作台");
+  assert.equal(zhMenu.find((i) => i.id === "compute-toggle")?.label, "启动本机算力节点");
+
+  const darwinEvents: string[] = [];
+  let capturedTooltip = "";
+  class FakeTray {
+    setToolTip(tip: string) { capturedTooltip = tip; }
+    setContextMenu() {}
+    on(ev: string) { darwinEvents.push(ev); return this; }
+    destroy() {}
+  }
+  const macTray = new DesktopTrayController(
+    {
+      TrayClass: FakeTray as never,
+      MenuApi: { buildFromTemplate: (items) => ({ items }) },
+      createIcon: () => ({ isEmpty: () => false }),
+      platform: "darwin",
+    },
+    {
+      onOpenWorkbench: () => {},
+      onSwitchServer: () => {},
+      onToggleComputeNode: () => {},
+      onQuit: () => {},
+    },
+  );
+  macTray.init({
+    brandName: "FDBase",
+    servers: [{ ...servers[1]!, alias: "Prod Alias" }],
+    activeServerId: "corp",
+    computeNode: makeComputeSnapshot(false),
+  });
+  assert.deepEqual(darwinEvents, [], "macOS tray must not register click handler that fights context menu");
+  assert.ok(capturedTooltip.includes("Prod Alias"), "Tray tooltip must prefer server alias");
 });
 
 test("preload bridge exposes strictly allowlisted minimal API with zero Node primitives", async () => {

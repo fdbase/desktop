@@ -35,8 +35,8 @@ import {
 const RUN_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export interface LocalHarnessManagerOptions {
-  /** Authorized root directories (or dynamic provider). Empty = fail-closed! */
-  readonly allowedRoots?: readonly string[] | (() => readonly string[]);
+  /** Authorized root directories (or dynamic provider, optionally scoped by `serverId`). Empty = fail-closed! */
+  readonly allowedRoots?: readonly string[] | ((serverId?: string) => readonly string[]);
   /** Max concurrent active harness runs (default 4). */
   readonly maxConcurrentRuns?: number;
   /** Optional transient NDJSON spool directory (zero DB; files unlinked on ACK). */
@@ -234,7 +234,7 @@ export class LocalHarnessManager {
   ) => void | Promise<void>;
   private readonly spool: TransientRunSpool | null;
 
-  private allowedRootsSource: readonly string[] | (() => readonly string[]);
+  private allowedRootsSource: readonly string[] | ((serverId?: string) => readonly string[]);
 
   constructor(options: LocalHarnessManagerOptions = {}) {
     this.allowedRootsSource = options.allowedRoots ?? [];
@@ -284,9 +284,9 @@ export class LocalHarnessManager {
     this.allowedRootsSource = [...roots];
   }
 
-  getAllowedRoots(): readonly string[] {
+  getAllowedRoots(serverId?: string): readonly string[] {
     return typeof this.allowedRootsSource === "function"
-      ? this.allowedRootsSource()
+      ? this.allowedRootsSource(serverId)
       : this.allowedRootsSource;
   }
 
@@ -383,8 +383,8 @@ export class LocalHarnessManager {
       );
     }
 
-    // Fail-closed canonical cwd validation against allowedRoots.
-    const resolvedCwd = validateHarnessWorkDir(request.cwd, this.getAllowedRoots());
+    // Fail-closed canonical cwd validation against per-server allowedRoots.
+    const resolvedCwd = validateHarnessWorkDir(request.cwd, this.getAllowedRoots(request.serverId));
 
     // Build sanitized environment (login shell PATH + optional request overrides, scrubbed).
     const baseEnv = await this.envProvider();

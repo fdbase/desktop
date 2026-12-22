@@ -12,32 +12,44 @@
       :root {
         --bg: #ffffff;
         --surface: #fafafa;
+        --surface-card: #ffffff;
         --border: #e8e8eb;
+        --border-control: #8c8c91;
         --border-strong: #d4d4da;
-        --ink: #111113;
+        --ink: #09090b;
+        --ink-secondary: #323236;
         --ink-muted: #505056;
-        --accent: #006fca;
-        --accent-hover: #005ca8;
-        --accent-ink: #ffffff;
+        --ink-faint: #64646b;
+        --primary: #09090b;
+        --primary-hover: #27272a;
+        --ink-on-primary: #ffffff;
+        --brand-accent: #006fca;
         --ok: #15803d;
         --warn: #d97706;
-        --err: #dc2626;
+        --err: #ce2d32;
+        --drag-bg: rgba(255, 255, 255, 0.88);
       }
 
       @media (prefers-color-scheme: dark) {
         :root {
           --bg: #0a0a0b;
-          --surface: #171719;
+          --surface: #121213;
+          --surface-card: #171719;
           --border: #262629;
+          --border-control: #6d6d73;
           --border-strong: #38383d;
           --ink: #fafafa;
+          --ink-secondary: #d4d4d8;
           --ink-muted: #b4b4ba;
-          --accent: #0068c0;
-          --accent-hover: #0a7de0;
-          --accent-ink: #ffffff;
+          --ink-faint: #94949b;
+          --primary: #fafafa;
+          --primary-hover: #e4e4e7;
+          --ink-on-primary: #0a0a0b;
+          --brand-accent: #0a7de0;
           --ok: #22c55e;
           --warn: #f59e0b;
-          --err: #ef4444;
+          --err: #cb3c41;
+          --drag-bg: rgba(10, 10, 11, 0.88);
         }
       }
 
@@ -66,7 +78,17 @@
         left: 0;
         right: 0;
         height: 38px;
+        z-index: 20;
+        background: var(--drag-bg);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid transparent;
         -webkit-app-region: drag;
+        transition: border-color 140ms ease;
+      }
+
+      body.prefs-scroll .drag-bar {
+        border-bottom-color: var(--border);
       }
 
       main {
@@ -74,7 +96,7 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 48px 24px 32px;
+        padding: 52px 24px 36px;
       }
 
       main.prefs-mode {
@@ -83,11 +105,11 @@
 
       .stage {
         width: 100%;
-        max-width: 440px;
+        max-width: 460px;
       }
 
       .stage.wide {
-        max-width: 680px;
+        max-width: 720px;
       }
 
       .brand-row {
@@ -102,6 +124,14 @@
         display: flex;
         align-items: center;
         gap: 10px;
+        min-width: 0;
+      }
+
+      .brand-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
       }
 
       .brand-mark {
@@ -129,29 +159,35 @@
         min-width: 0;
         height: 36px;
         padding: 0 10px;
-        border: 1px solid var(--border);
+        border: 1px solid var(--border-control);
         border-radius: 8px;
-        background: var(--bg);
+        background: var(--surface-card);
         color: var(--ink);
         font-size: 13px;
-        outline: none;
         user-select: text;
         -webkit-app-region: no-drag;
-        transition: border-color 140ms ease;
+        transition: border-color 140ms ease, box-shadow 140ms ease;
       }
 
-      input[type="url"]:focus,
-      input[type="text"]:focus,
-      select:focus {
-        border-color: var(--accent);
+      input[type="url"]::placeholder,
+      input[type="text"]::placeholder {
+        color: var(--ink-faint);
+      }
+
+      input[type="url"]:focus-visible,
+      input[type="text"]:focus-visible,
+      select:focus-visible {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+        border-color: var(--primary);
       }
 
       button {
         height: 36px;
         padding: 0 14px;
-        border: 1px solid var(--border);
+        border: 1px solid var(--border-strong);
         border-radius: 8px;
-        background: var(--bg);
+        background: var(--surface-card);
         color: var(--ink);
         font-size: 13px;
         font-weight: 500;
@@ -160,9 +196,15 @@
         transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
       }
 
+      button:focus-visible,
+      input[type="checkbox"]:focus-visible {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+      }
+
       button:hover:not(:disabled) {
         background: var(--surface);
-        border-color: var(--border-strong);
+        border-color: var(--border-control);
       }
 
       button:disabled {
@@ -171,23 +213,24 @@
       }
 
       button.primary {
-        border-color: var(--accent);
-        background: var(--accent);
-        color: var(--accent-ink);
+        border-color: var(--primary);
+        background: var(--primary);
+        color: var(--ink-on-primary);
       }
 
       button.primary:hover:not(:disabled) {
-        border-color: var(--accent-hover);
-        background: var(--accent-hover);
+        border-color: var(--primary-hover);
+        background: var(--primary-hover);
       }
 
       button.danger {
         color: var(--err);
-        border-color: var(--border);
+        border-color: var(--err);
+        background: transparent;
       }
 
       button.danger:hover:not(:disabled) {
-        border-color: var(--err);
+        background: var(--surface);
       }
 
       button.compact {
@@ -197,9 +240,9 @@
       }
 
       button.ghost {
-        border: none;
+        border: 1px solid transparent;
         background: transparent;
-        color: var(--ink-muted);
+        color: var(--ink-secondary);
         padding: 0 8px;
         height: 30px;
         font-size: 12px;
@@ -215,9 +258,18 @@
         margin-top: 10px;
         display: flex;
         align-items: center;
+        flex-wrap: wrap;
         gap: 8px;
         font-size: 12px;
         color: var(--ink-muted);
+      }
+
+      .status-line.err-text {
+        color: var(--err);
+      }
+
+      .tabular {
+        font-variant-numeric: tabular-nums;
       }
 
       .dot {
@@ -246,9 +298,49 @@
         background: var(--ink-muted);
       }
 
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--ink-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        flex-shrink: 0;
+      }
+
+      .badge.active {
+        border-color: var(--primary);
+        color: var(--ink);
+      }
+
+      .badge.ok {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
+
+      .badge.warn {
+        border-color: var(--warn);
+        color: var(--warn);
+      }
+
       .section {
         margin-top: 20px;
         border-top: 1px solid var(--border);
+      }
+
+      .section-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 18px 0 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-muted);
       }
 
       .list-row {
@@ -260,6 +352,20 @@
         border-bottom: 1px solid var(--border);
       }
 
+      .list-row.stack {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 12px 4px;
+      }
+
+      .server-card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
       .row-main {
         flex: 1;
         min-width: 0;
@@ -267,14 +373,15 @@
         flex-direction: column;
         text-align: left;
         background: transparent;
-        border: none;
+        border: 1px solid transparent;
         height: auto;
-        padding: 2px 4px;
-        border-radius: 6px;
+        padding: 4px 6px;
+        border-radius: 8px;
       }
 
-      .row-main:hover {
+      .row-main:hover:not(:disabled) {
         background: var(--surface);
+        border-color: var(--border);
       }
 
       .row-title-line {
@@ -299,13 +406,21 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .row-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
       }
 
       .icon-btn {
-        width: 28px;
-        height: 28px;
+        width: 30px;
+        height: 30px;
         padding: 0;
-        border: none;
+        border: 1px solid transparent;
         background: transparent;
         color: var(--ink-muted);
         font-size: 16px;
@@ -313,13 +428,20 @@
         flex-shrink: 0;
       }
 
-      .icon-btn:hover {
+      .icon-btn:hover:not(:disabled) {
         color: var(--err);
         background: var(--surface);
+        border-color: var(--border);
+      }
+
+      .local-list {
+        margin-top: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
       }
 
       .local-row {
-        margin-top: 16px;
         padding: 8px 10px;
         border: 1px solid var(--border);
         border-radius: 8px;
@@ -335,12 +457,14 @@
         align-items: center;
         gap: 8px;
         min-width: 0;
+        font-variant-numeric: tabular-nums;
       }
 
       .local-row button {
-        height: 28px;
+        height: 30px;
         padding: 0 10px;
         font-size: 12px;
+        flex-shrink: 0;
       }
 
       .kv-list {
@@ -366,6 +490,7 @@
       .kv-val {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 12px;
+        font-variant-numeric: tabular-nums;
         word-break: break-all;
         text-align: right;
       }
@@ -389,21 +514,22 @@
         padding: 0 12px;
         border: none;
         border-bottom: 2px solid transparent;
-        border-radius: 0;
+        border-radius: 6px 6px 0 0;
         background: transparent;
         color: var(--ink-muted);
         font-size: 13px;
         font-weight: 500;
       }
 
-      .tab-btn:hover {
+      .tab-btn:hover:not(:disabled) {
         background: transparent;
         color: var(--ink);
+        border-color: transparent;
       }
 
       .tab-btn.active {
         color: var(--ink);
-        border-bottom-color: var(--accent);
+        border-bottom-color: var(--primary);
       }
 
       .pref-controls {
@@ -425,19 +551,26 @@
       .toggle-row label {
         font-size: 13px;
         color: var(--ink);
+        cursor: pointer;
+        flex: 1;
       }
 
       input[type="checkbox"] {
         width: 16px;
         height: 16px;
-        accent-color: var(--accent);
+        accent-color: var(--primary);
         cursor: pointer;
         -webkit-app-region: no-drag;
       }
 
       .inline-field {
-        width: 140px;
+        width: 150px;
         flex: none;
+      }
+
+      .inline-url-field {
+        min-width: 210px;
+        flex: 1;
       }
 
       .inline-select {
@@ -451,6 +584,15 @@
         font-size: 12px;
         color: var(--ink);
         word-break: break-all;
+      }
+
+      .pin-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--ink-muted);
       }
 
       .hidden {
@@ -472,13 +614,16 @@
                 />
                 <path
                   d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                  fill="var(--accent)"
+                  fill="var(--brand-accent)"
                 />
               </g>
             </svg>
             <h1 id="launcher-title">Connect FDBase</h1>
           </div>
-          <button id="open-prefs-btn" class="ghost" type="button">Preferences</button>
+          <div class="brand-actions">
+            <button id="locale-toggle-btn" class="ghost" type="button" aria-label="Switch language">中</button>
+            <button id="open-prefs-btn" class="ghost" type="button">Preferences</button>
+          </div>
         </div>
 
         <form id="connect-form" class="form-row" novalidate>
@@ -494,16 +639,11 @@
 
         <div id="probe-status" class="status-line hidden" aria-live="polite">
           <span id="probe-dot" class="dot"></span>
-          <span id="probe-text"></span>
+          <span id="probe-text" class="tabular"></span>
+          <button id="probe-http-btn" class="compact hidden" type="button"></button>
         </div>
 
-        <div id="local-shortcut" class="local-row hidden">
-          <div class="local-row-info">
-            <span class="dot ok"></span>
-            <span id="local-shortcut-label"></span>
-          </div>
-          <button id="local-shortcut-btn" type="button">Open</button>
-        </div>
+        <div id="local-candidates" class="local-list hidden"></div>
 
         <div id="servers-section" class="section hidden"></div>
       </section>
@@ -528,7 +668,7 @@
           <h1 id="offline-title">Server Unreachable</h1>
         </div>
         <div id="offline-kv" class="kv-list"></div>
-        <div id="offline-status" class="status-line">
+        <div id="offline-status" class="status-line" aria-live="polite">
           <span id="offline-dot" class="dot"></span>
           <span id="offline-text"></span>
         </div>
@@ -543,22 +683,23 @@
         <div class="brand-row">
           <h1 id="prefs-title">Desktop Preferences</h1>
           <div class="actions-row">
+            <button id="prefs-locale-btn" class="ghost" type="button" aria-label="Switch language">中</button>
             <button id="prefs-launcher-btn" class="compact" type="button">Servers</button>
             <button id="prefs-back-btn" class="primary compact" type="button">Done</button>
           </div>
         </div>
 
         <div id="prefs-tabs" class="tabs-bar" role="tablist">
-          <button class="tab-btn active" data-tab="servers" type="button">Servers</button>
-          <button class="tab-btn" data-tab="capabilities" type="button">Local Capabilities</button>
-          <button class="tab-btn" data-tab="companion" type="button">Harnesses &amp; Companion</button>
-          <button class="tab-btn" data-tab="app" type="button">App</button>
+          <button class="tab-btn active" data-tab="servers" role="tab" aria-selected="true" type="button">Servers</button>
+          <button class="tab-btn" data-tab="capabilities" role="tab" aria-selected="false" type="button">Local Capabilities</button>
+          <button class="tab-btn" data-tab="companion" role="tab" aria-selected="false" type="button">Harnesses &amp; Companion</button>
+          <button class="tab-btn" data-tab="app" role="tab" aria-selected="false" type="button">App</button>
         </div>
 
-        <div id="prefs-panel-servers"></div>
-        <div id="prefs-panel-capabilities" class="hidden"></div>
-        <div id="prefs-panel-companion" class="hidden"></div>
-        <div id="prefs-panel-app" class="hidden"></div>
+        <div id="prefs-panel-servers" role="tabpanel"></div>
+        <div id="prefs-panel-capabilities" role="tabpanel" class="hidden"></div>
+        <div id="prefs-panel-companion" role="tabpanel" class="hidden"></div>
+        <div id="prefs-panel-app" role="tabpanel" class="hidden"></div>
       </section>
     </main>
     <script src="fdb-app://shell/launcher.js" defer></script>

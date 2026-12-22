@@ -960,11 +960,15 @@ test("Desktop OIDC loopback PKCE exchange validates S256 & strict origin, suppor
   assert.equal(badResp.status, 403);
   assert.equal(exchanged.length, 0);
 
-  // Matching origin succeeds and S256(codeVerifier) === code_challenge!
+  // Matching origin succeeds with zh-CN Accept-Language & dark-mode CSS, and S256(codeVerifier) === code_challenge!
   const okResp = await fetch(
     `http://127.0.0.1:${port}/cb?code=OIDC_CODE_99&origin=${encodeURIComponent("https://sso.example.com")}`,
+    { headers: { "Accept-Language": "zh-CN,zh;q=0.9" } },
   );
   assert.equal(okResp.status, 200);
+  const okHtml = await okResp.text();
+  assert.ok(okHtml.includes("prefers-color-scheme:dark"), "OIDC loopback page must adapt to dark mode");
+  assert.ok(okHtml.includes("已登录到 FDBase"), "OIDC loopback page must localize for zh-CN");
   const res = await loginPromise;
   assert.deepEqual(res, { ok: true });
   assert.equal(exchanged.length, 1);
@@ -1299,6 +1303,50 @@ test("SharedCredentialStore persists per-origin Companion PAT in canonical Go CL
     assert.equal(cliCalls[2]?.[0], "delete-generic-password");
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-server allowedRoots isolation: LocalHarnessManager validates per-server roots without cross-server mutation", async () => {
+  const rootA = makeTempDir("fdbase-root-a-");
+  const rootB = makeTempDir("fdbase-root-b-");
+  try {
+    const { adapter } = createControlledAdapter();
+    const rootsByServer = new Map<string, string[]>([
+      ["srv-a", [rootA]],
+      ["srv-b", [rootB]],
+    ]);
+    const manager = new LocalHarnessManager({
+      allowedRoots: (serverId) => (serverId ? rootsByServer.get(serverId) ?? [] : []),
+      binaryOverrides: { pi: process.execPath },
+    });
+    manager.registerAdapter(adapter);
+
+    // Server B run inside rootB succeeds even when Server A has different roots.
+    const runB = await manager.startRun({
+      runId: "run-b-ok",
+      serverId: "srv-b",
+      engine: "pi",
+      prompt: "ok",
+      cwd: rootB,
+    });
+    assert.equal(runB.resolvedCwd, fs.realpathSync(rootB));
+    await manager.cancelRun("run-b-ok");
+
+    // Server B run attempting to use Server A's rootA MUST be rejected (OUTSIDE_ALLOWED_ROOTS)!
+    await assert.rejects(
+      () =>
+        manager.startRun({
+          runId: "run-b-escape",
+          serverId: "srv-b",
+          engine: "pi",
+          prompt: "escape",
+          cwd: rootA,
+        }),
+      /outside configured allowedRoots/i,
+    );
+  } finally {
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
   }
 });
 

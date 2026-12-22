@@ -79,6 +79,8 @@ test("ServerManager defaults to empty list (zero-hardcoding ADR-02) and supports
     assert.equal(seededManager.getActiveServer()?.url, DEFAULT_LOCAL_SERVER_URL);
 
     assert.equal(normalizeUserServerUrl("fdbase.example.com"), "https://fdbase.example.com");
+    assert.equal(normalizeUserServerUrl("localhost.example.com"), "https://localhost.example.com");
+    assert.equal(normalizeUserServerUrl("127.0.0.1.nip.io"), "https://127.0.0.1.nip.io");
     assert.equal(normalizeUserServerUrl("127.0.0.1:8080"), "http://127.0.0.1:8080");
     assert.equal(normalizeUserServerUrl("localhost:5173/chat"), "http://localhost:5173");
   } finally {
@@ -260,8 +262,44 @@ test("ServerManager.probeServer rejects non-FDBase HTML SPA fallback pages as he
     assert.equal(probe.reachable, true);
     assert.equal(probe.healthy, false);
     assert.equal(probe.status, "not_fdbase");
+    assert.equal(probe.errorCode, "NOT_FDBASE");
+    assert.ok(probe.error);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ServerManager.probeServer extracts structured cause errorCode from network & TLS failures", async () => {
+  const dir = createTempDir("fdbase-servers-err-");
+  try {
+    const store = new AesGcmSecretStore();
+    const makeFailFetch = (causeCode: string) =>
+      (async () => {
+        const err = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+        err.cause = { code: causeCode };
+        throw err;
+      }) as typeof fetch;
+
+    const mgrRefused = new ServerManager({
+      configPath: path.join(dir, "s1.json"),
+      secretStore: store,
+      fetchImpl: makeFailFetch("ECONNREFUSED"),
+    });
+    const resRefused = await mgrRefused.probeServer("http://127.0.0.1:19999");
+    assert.equal(resRefused.reachable, false);
+    assert.equal(resRefused.errorCode, "ECONNREFUSED");
+    assert.notEqual(resRefused.error, "fetch failed");
+
+    const mgrCert = new ServerManager({
+      configPath: path.join(dir, "s2.json"),
+      secretStore: store,
+      fetchImpl: makeFailFetch("DEPTH_ZERO_SELF_SIGNED_CERT"),
+    });
+    const resCert = await mgrCert.probeServer("https://selfsigned.local");
+    assert.equal(resCert.reachable, false);
+    assert.equal(resCert.errorCode, "CERT_SELF_SIGNED");
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

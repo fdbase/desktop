@@ -258,10 +258,12 @@ export function createSecretStore(options: {
   });
 }
 
+const RE_LOOPBACK_INPUT = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
+
 /**
  * Convenience URL normalizer for human input in the launcher:
  * - Auto-prepends `https://` for remote domains / IPs
- * - Auto-prepends `http://` for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`)
+ * - Auto-prepends `http://` ONLY for exact loopback hosts (`127.0.0.1`, `localhost`, `[::1]`)
  * - Validates and strips path/trailing slash via `normalizeServerOrigin`
  */
 export function normalizeUserServerUrl(rawInput: string): string {
@@ -272,11 +274,7 @@ export function normalizeUserServerUrl(rawInput: string): string {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     return normalizeServerOrigin(trimmed);
   }
-  const lower = trimmed.toLowerCase();
-  const isLoopback =
-    lower.startsWith("127.0.0.1") ||
-    lower.startsWith("localhost") ||
-    lower.startsWith("[::1]");
+  const isLoopback = RE_LOOPBACK_INPUT.test(trimmed);
   const prefixed = `${isLoopback ? "http" : "https"}://${trimmed}`;
   return normalizeServerOrigin(prefixed);
 }
@@ -322,6 +320,7 @@ export interface ServerProbeResult {
   readonly brandNameZh?: string;
   readonly brand?: BrandInfo;
   readonly latencyMs: number;
+  readonly errorCode?: string;
   readonly error?: string;
 }
 
@@ -890,7 +889,7 @@ export class ServerManager {
    */
   async probeServer(
     idOrUrl: string,
-    options: { timeoutMs?: number; apiToken?: string } = {},
+    options: { timeoutMs?: number; apiToken?: string; fetchImpl?: FetchLike } = {},
   ): Promise<ServerProbeResult> {
     const record = this.servers.find((s) => s.id === idOrUrl);
     const targetOrigin = record ? record.url : normalizeUserServerUrl(idOrUrl);
@@ -898,6 +897,7 @@ export class ServerManager {
       options.apiToken ??
       (record?.encryptedToken ? this.secretStore.decrypt(record.encryptedToken) : undefined);
     const timeoutMs = options.timeoutMs ?? this.probeTimeoutMs;
+    const activeFetch = options.fetchImpl ?? this.fetchImpl;
     const started = Date.now();
 
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -911,12 +911,12 @@ export class ServerManager {
       // for older servers.
       const [capResp, brandResp] = await Promise.all([
         fetchJsonWithTimeout(
-          this.fetchImpl,
+          activeFetch,
           `${targetOrigin}/api/v1/capabilities`,
           headers,
           timeoutMs,
         ).catch(() => null),
-        fetchJsonWithTimeout(this.fetchImpl, `${targetOrigin}/api/v1/brand`, headers, timeoutMs).catch(
+        fetchJsonWithTimeout(activeFetch, `${targetOrigin}/api/v1/brand`, headers, timeoutMs).catch(
           () => null,
         ),
       ]);
@@ -934,7 +934,7 @@ export class ServerManager {
 
       if (!capabilities) {
         const initialHealthResp = await fetchJsonWithTimeout(
-          this.fetchImpl,
+          activeFetch,
           `${targetOrigin}/api/v1/healthz`,
           headers,
           timeoutMs,
@@ -943,7 +943,7 @@ export class ServerManager {
         let healthResp = initialHealthResp;
         if (healthResp.statusCode === 404) {
           healthResp = await fetchJsonWithTimeout(
-            this.fetchImpl,
+            activeFetch,
             `${targetOrigin}/healthz`,
             headers,
             timeoutMs,
@@ -966,14 +966,14 @@ export class ServerManager {
           const [infoResp, setupResp] = await Promise.all([
             !version
               ? fetchJsonWithTimeout(
-                  this.fetchImpl,
+                  activeFetch,
                   `${targetOrigin}/api/v1/health`,
                   headers,
                   timeoutMs,
                 ).catch(() => null)
               : Promise.resolve(null),
             fetchJsonWithTimeout(
-              this.fetchImpl,
+              activeFetch,
               `${targetOrigin}/api/v1/setup/status`,
               headers,
               timeoutMs,
@@ -1016,6 +1016,22 @@ export class ServerManager {
         this.save();
       }
 
+      let unhealthyErrorCode: string | undefined;
+      let unhealthyError: string | undefined;
+      if (!healthy) {
+        if (statusStr === "not_fdbase") {
+          unhealthyErrorCode = "NOT_FDBASE";
+          unhealthyError = "Server responded, but is not an FDBase instance";
+        } else if (statusStr.startsWith("http_")) {
+          const httpCode = statusStr.slice("http_".length);
+          unhealthyErrorCode = `HTTP_${httpCode}`;
+          unhealthyError = `Server returned HTTP ${httpCode}`;
+        } else {
+          unhealthyErrorCode = "UNHEALTHY";
+          unhealthyError = `Server health check failed (${statusStr || "unknown"})`;
+        }
+      }
+
       return {
         reachable: true,
         healthy,
@@ -1034,15 +1050,19 @@ export class ServerManager {
         ...(brand?.brandNameZh ? { brandNameZh: brand.brandNameZh } : {}),
         ...(brand ? { brand } : {}),
         latencyMs,
+        ...(unhealthyErrorCode ? { errorCode: unhealthyErrorCode } : {}),
+        ...(unhealthyError ? { error: unhealthyError } : {}),
       };
     } catch (err) {
+      const details = extractNetworkErrorDetails(err);
       return {
         reachable: false,
         healthy: false,
         url: targetOrigin,
         status: "unreachable",
         latencyMs: Date.now() - started,
-        error: err instanceof Error ? err.message : String(err),
+        ...(details.code ? { errorCode: details.code } : {}),
+        error: details.message,
       };
     }
   }
@@ -1194,6 +1214,70 @@ async function fetchJsonWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function extractNetworkErrorDetails(err: unknown): { code?: string; message: string } {
+  if (!err || typeof err !== "object") {
+    return { message: String(err) };
+  }
+  const e = err as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  const cause =
+    e.cause && typeof e.cause === "object"
+      ? (e.cause as { name?: unknown; code?: unknown; message?: unknown })
+      : null;
+
+  const rawCode =
+    (typeof cause?.code === "string" && cause.code.trim()) ||
+    (typeof e.code === "string" && e.code.trim()) ||
+    (e.name === "AbortError" || e.name === "TimeoutError" ? "TIMEOUT" : "");
+
+  const causeMsg = typeof cause?.message === "string" ? cause.message.trim() : "";
+  const topMsg = typeof e.message === "string" ? e.message.trim() : "";
+  const combined = `${rawCode} ${causeMsg} ${topMsg}`;
+
+  if (rawCode === "TIMEOUT" || e.name === "AbortError" || e.name === "TimeoutError") {
+    return { code: "TIMEOUT", message: "Connection timed out" };
+  }
+  if (rawCode === "ECONNREFUSED" || /ECONNREFUSED/i.test(combined)) {
+    return { code: "ECONNREFUSED", message: "Connection refused (service offline or wrong port)" };
+  }
+  if (rawCode === "ENOTFOUND" || rawCode === "EAI_AGAIN" || /ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(combined)) {
+    return { code: "ENOTFOUND", message: "Hostname could not be resolved (DNS error)" };
+  }
+  if (
+    rawCode === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+    rawCode === "SELF_SIGNED_CERT_IN_CHAIN" ||
+    rawCode === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    /SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_CERT_AUTHORITY_INVALID/i.test(combined)
+  ) {
+    return { code: "CERT_SELF_SIGNED", message: "Untrusted or self-signed TLS certificate" };
+  }
+  if (
+    rawCode === "ERR_TLS_CERT_ALTNAME_INVALID" ||
+    rawCode === "CERT_HAS_EXPIRED" ||
+    rawCode === "ERR_SSL_WRONG_VERSION_NUMBER" ||
+    /CERT_|TLS|SSL|ERR_CERT/i.test(combined)
+  ) {
+    return {
+      code: rawCode || "CERT_ERROR",
+      message: causeMsg || topMsg || "TLS certificate or handshake error",
+    };
+  }
+  if (rawCode === "EHOSTUNREACH" || rawCode === "ENETUNREACH" || rawCode === "ECONNRESET") {
+    return { code: rawCode, message: causeMsg || `Network error (${rawCode})` };
+  }
+
+  const bestMsg =
+    causeMsg && topMsg.toLowerCase() === "fetch failed"
+      ? causeMsg
+      : rawCode && topMsg.toLowerCase() === "fetch failed"
+        ? `Network error (${rawCode})`
+        : topMsg || causeMsg || "Server unreachable";
+
+  return {
+    ...(rawCode ? { code: rawCode } : {}),
+    message: bestMsg,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

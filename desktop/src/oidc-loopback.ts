@@ -51,27 +51,56 @@ interface PendingOidcFlow {
 const DEFAULT_OIDC_TIMEOUT_MS = 5 * 60_000;
 const RE_PROVIDER_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
-const SUCCESS_HTML = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>FDBase Sign-In</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#111113;background:#ffffff;">
-<div style="text-align:center;">
-  <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Signed in to FDBase</h2>
-  <p style="margin:0;font-size:13px;color:#505056;">You may close this tab and return to FDBase Desktop.</p>
-</div>
-</body>
-</html>`;
+function renderLoopbackHtml(ok: boolean, acceptLanguage?: string): string {
+  const isZh = typeof acceptLanguage === "string" && acceptLanguage.toLowerCase().includes("zh");
+  const lang = isZh ? "zh-CN" : "en";
+  const title = ok
+    ? isZh
+      ? "FDBase 登录成功"
+      : "FDBase Sign-In"
+    : isZh
+      ? "FDBase 登录失败"
+      : "FDBase Sign-In Failed";
+  const heading = ok
+    ? isZh
+      ? "已登录到 FDBase"
+      : "Signed in to FDBase"
+    : isZh
+      ? "无法完成登录"
+      : "Sign-in could not be completed";
+  const body = ok
+    ? isZh
+      ? "您可以关闭此标签页并返回 FDBase 桌面端。"
+      : "You may close this tab and return to FDBase Desktop."
+    : isZh
+      ? "请返回 FDBase 桌面端重试，或使用手动验证码完成登录。"
+      : "Please return to FDBase Desktop and try again.";
 
-const ERROR_HTML = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>FDBase Sign-In Failed</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#111113;background:#ffffff;">
-<div style="text-align:center;">
-  <h2 style="margin:0 0 8px;font-size:18px;font-weight:600;">Sign-in could not be completed</h2>
-  <p style="margin:0;font-size:13px;color:#505056;">Please return to FDBase Desktop and try again.</p>
+  return `<!doctype html>
+<html lang="${lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title>
+<style>
+:root{--bg:#ffffff;--ink:#09090b;--muted:#505056;--ok:#15803d;--err:#ce2d32;}
+@media (prefers-color-scheme:dark){:root{--bg:#0a0a0b;--ink:#fafafa;--muted:#b4b4ba;--ok:#22c55e;--err:#cb3c41;}}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased;}
+.box{text-align:center;max-width:380px;padding:24px;}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-bottom:14px;background:${ok ? "var(--ok)" : "var(--err)"};}
+h2{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:-0.01em;}
+p{margin:0;font-size:13px;line-height:1.5;color:var(--muted);}
+</style>
+</head>
+<body>
+<div class="box">
+  <span class="dot" aria-hidden="true"></span>
+  <h2>${heading}</h2>
+  <p>${body}</p>
 </div>
 </body>
 </html>`;
+}
 
 /**
  * RFC 8252 Server-Brokered OIDC external-browser loopback PKCE manager for FDBase Desktop:
@@ -221,10 +250,14 @@ export class DesktopOidcLoopbackManager {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
+    const acceptLang =
+      typeof req.headers["accept-language"] === "string"
+        ? req.headers["accept-language"]
+        : undefined;
     const flow = this.pending;
     if (!flow || flow.settled) {
       res.writeHead(410, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(ERROR_HTML);
+      res.end(renderLoopbackHtml(false, acceptLang));
       return;
     }
 
@@ -241,7 +274,7 @@ export class DesktopOidcLoopbackManager {
     // Strictly validate origin match when provided (and require origin to match expected server).
     if (!code || !rawOrigin) {
       res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(ERROR_HTML);
+      res.end(renderLoopbackHtml(false, acceptLang));
       return;
     }
     let parsedOrigin: string;
@@ -249,12 +282,12 @@ export class DesktopOidcLoopbackManager {
       parsedOrigin = normalizeServerOrigin(rawOrigin);
     } catch {
       res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(ERROR_HTML);
+      res.end(renderLoopbackHtml(false, acceptLang));
       return;
     }
     if (parsedOrigin !== flow.origin) {
       res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(ERROR_HTML);
+      res.end(renderLoopbackHtml(false, acceptLang));
       return;
     }
 
@@ -264,7 +297,7 @@ export class DesktopOidcLoopbackManager {
       "Cache-Control": "no-store",
       Connection: "close",
     });
-    res.end(result.ok ? SUCCESS_HTML : ERROR_HTML, () => {
+    res.end(renderLoopbackHtml(result.ok, acceptLang), () => {
       this.finishPending(result);
     });
   }
