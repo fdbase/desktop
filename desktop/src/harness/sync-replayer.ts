@@ -1,6 +1,14 @@
 import type { LocalRunSyncStatusIPC, LocalRunSyncStatusKind } from "../ipc-types.js";
-import type { TransientRunSpool } from "./spool.js";
+import type { SpoolRunMetadata, TransientRunSpool } from "./spool.js";
 import type { LocalHarnessEvent, LocalHarnessUsage } from "./types.js";
+
+export interface SyncReplayerDiagnostics {
+  readonly pendingSpools: number;
+  readonly totalPendingBytes: number;
+  readonly trackedRuns: number;
+  readonly retryingRuns: number;
+  readonly authPausedRuns: number;
+}
 
 export interface SyncRunRegistration {
   readonly runId: string;
@@ -74,6 +82,7 @@ interface RunSyncAccumulator {
   finalized: boolean;
   dirtySinceCheckpoint: boolean;
   inFlight: boolean;
+  authPaused: boolean;
   retryAttempts: number;
   retryTimer: ReturnType<typeof setTimeout> | null;
   checkpointTimer: ReturnType<typeof setInterval> | null;
@@ -152,22 +161,13 @@ export class LocalRunSyncReplayer {
       finalized: false,
       dirtySinceCheckpoint: false,
       inFlight: false,
+      authPaused: false,
       retryAttempts: 0,
       retryTimer: null,
       checkpointTimer: null,
     };
 
-    // Periodic checkpointing for long-running local runs.
-    if (acc.conversationId) {
-      acc.checkpointTimer = setInterval(() => {
-        if (!this.disposed && !acc.finalized && acc.dirtySinceCheckpoint && !acc.inFlight) {
-          acc.dirtySinceCheckpoint = false;
-          void this.sendCheckpoint(acc);
-        }
-      }, this.checkpointIntervalMs);
-      acc.checkpointTimer.unref();
-    }
-
+    this.ensureCheckpointTimer(acc);
     this.runs.set(key, acc);
   }
 
@@ -186,6 +186,7 @@ export class LocalRunSyncReplayer {
       acc = this.runs.get(key)!;
     } else if (event.conversationId && !acc.conversationId) {
       acc.conversationId = event.conversationId;
+      this.ensureCheckpointTimer(acc);
     }
 
     this.applyEventToAccumulator(acc, event);
@@ -238,13 +239,16 @@ export class LocalRunSyncReplayer {
       }
 
       if (!acc) {
-        const events = await this.spool.readAll(entry.serverId, entry.runId);
+        const { events, meta } = await this.spool.readAllWithMeta(entry.serverId, entry.runId);
         if (events.length === 0) {
           await this.spool.acknowledge(entry.serverId, entry.runId);
           continue;
         }
-        acc = this.reconstructFromSpoolEvents(entry.serverId, entry.runId, events);
+        acc = this.reconstructFromSpoolEvents(entry.serverId, entry.runId, events, meta);
         this.runs.set(key, acc);
+      } else {
+        // Reconnect / manual replay clears authPaused so sync can resume after re-login.
+        acc.authPaused = false;
       }
 
       if (!acc.conversationId) {
@@ -261,6 +265,30 @@ export class LocalRunSyncReplayer {
     }
 
     return acknowledgedCount;
+  }
+
+  async getDiagnostics(): Promise<SyncReplayerDiagnostics> {
+    const pending = await this.spool.listPending().catch(() => []);
+    let totalPendingBytes = 0;
+    for (const p of pending) {
+      totalPendingBytes += p.sizeBytes;
+    }
+    let retryingRuns = 0;
+    let authPausedRuns = 0;
+    for (const acc of this.runs.values()) {
+      if (acc.authPaused) {
+        authPausedRuns += 1;
+      } else if (acc.retryAttempts > 0 || acc.retryTimer !== null) {
+        retryingRuns += 1;
+      }
+    }
+    return {
+      pendingSpools: pending.length,
+      totalPendingBytes,
+      trackedRuns: this.runs.size,
+      retryingRuns,
+      authPausedRuns,
+    };
   }
 
   clearServer(serverId: string): void {
@@ -354,18 +382,39 @@ export class LocalRunSyncReplayer {
     }
   }
 
+  private ensureCheckpointTimer(acc: RunSyncAccumulator): void {
+    if (acc.checkpointTimer || acc.finalized || !acc.conversationId) {
+      return;
+    }
+    acc.checkpointTimer = setInterval(() => {
+      if (!this.disposed && !acc.finalized && acc.dirtySinceCheckpoint && !acc.inFlight) {
+        acc.dirtySinceCheckpoint = false;
+        void this.sendCheckpoint(acc);
+      }
+    }, this.checkpointIntervalMs);
+    acc.checkpointTimer.unref();
+  }
+
   private reconstructFromSpoolEvents(
     serverId: string,
     runId: string,
     events: readonly LocalHarnessEvent[],
+    meta: SpoolRunMetadata = {},
   ): RunSyncAccumulator {
-    const conversationId = events.find((e) => typeof e.conversationId === "string" && e.conversationId)?.conversationId;
+    const conversationId =
+      meta.conversationId ||
+      events.find((e) => typeof e.conversationId === "string" && e.conversationId)?.conversationId;
+    const mappedBilling = mapBillingModeForServer(meta.billingMode);
     const acc: RunSyncAccumulator = {
       runId,
       serverId,
       ...(conversationId ? { conversationId } : {}),
-      leaseEpoch: 1,
-      externalMessageId: `local-run-${runId}`,
+      leaseEpoch:
+        typeof meta.leaseEpoch === "number" && Number.isFinite(meta.leaseEpoch)
+          ? Math.max(1, Math.floor(meta.leaseEpoch))
+          : 1,
+      externalMessageId: meta.externalMessageId?.trim() || `local-run-${runId}`,
+      ...(mappedBilling ? { billingMode: mappedBilling } : {}),
       textChunks: [],
       toolCalls: [],
       toolCallById: new Map(),
@@ -373,6 +422,7 @@ export class LocalRunSyncReplayer {
       finalized: true,
       dirtySinceCheckpoint: false,
       inFlight: false,
+      authPaused: false,
       retryAttempts: 0,
       retryTimer: null,
       checkpointTimer: null,
@@ -495,12 +545,19 @@ export class LocalRunSyncReplayer {
         return true;
       }
 
-      if (resp.status === 404) {
-        // Target conversation/run no longer exists on server -> stop retrying and clean spool.
+      if (resp.status === 404 || resp.status === 400 || resp.status === 422) {
+        // Terminal client/missing-resource error -> stop retrying and clean spool.
         await this.spool.acknowledge(acc.serverId, acc.runId);
         this.emitStatus(acc, "synced");
         this.cleanupAccumulator(acc);
         return true;
+      }
+
+      if (resp.status === 401 || resp.status === 403) {
+        // Session expired -> preserve spool & pause timer loop until user re-authenticates / reconnects.
+        acc.authPaused = true;
+        this.emitStatus(acc, "pending_retry", `Authentication required (HTTP ${resp.status})`);
+        return false;
       }
 
       const errText = (await resp.text?.().catch(() => "")) || `HTTP ${resp.status}`;

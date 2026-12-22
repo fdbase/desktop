@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +18,7 @@ import type {
 import { SharedCredentialStore } from "./companion/credentials.js";
 import {
   ALL_COMPANION_TARGET_IDS,
+  COMPANION_TARGET_SPECS,
   CompanionSyncManager,
   type CompanionTargetId,
 } from "./companion/sync.js";
@@ -31,7 +31,7 @@ import {
   type WSClientLifecycleState,
   type WSPermissionResponse,
 } from "./compute-node.js";
-import { resolveLoginShellEnv } from "./env-path.js";
+import { getLoginShellEnvDiagnostics, resolveLoginShellEnv } from "./env-path.js";
 import { LocalHarnessManager } from "./harness/registry.js";
 import { LocalRunSyncReplayer, type ServerPartitionFetch } from "./harness/sync-replayer.js";
 import type {
@@ -42,11 +42,18 @@ import type {
 import {
   DEFAULT_LOCAL_CAPABILITY_FLAGS,
   type BindNodeCredentialsInput,
+  type ChromeActionInput,
+  type ChromeStateIPC,
   type CompanionStatusIPC,
   type CompanionSyncMode,
   type CompanionSyncResultIPC,
   type DesktopAppPreferences,
   type DesktopAppPreferencesPatch,
+  type DesktopDiagnosticsSnapshot,
+  type DiagnosticEventEntry,
+  type ExportDiagnosticsResult,
+  type FindInPageOptions,
+  type FindInPageResultIPC,
   type IpcMainInvokeEventLike,
   type LocalIntelligenceDiscoveryResult,
   type LocalRunEventIPC,
@@ -57,14 +64,19 @@ import {
   type OidcLoginResult,
   type PairPreviewInfo,
   type PendingPairState,
+  type ProbeServerOptions,
   type RespondLocalPermissionInput,
   type SelectAllowedRootResult,
   type ServerCapabilitiesConfigIPC,
+  type ServerCertInspectionResult,
+  type ServerComputeSummaryIPC,
   type ServerMetaIPC,
+  type ShellRoutePath,
   type StartLocalRunRequest,
   type StartLocalRunResult,
   type SyncCompanionInput,
   type TaskExecutorStatusIPC,
+  type ThemeSourcePreference,
 } from "./ipc-types.js";
 import { discoverLocalIntelligence } from "./local-discovery.js";
 import { DesktopOidcLoopbackManager } from "./oidc-loopback.js";
@@ -86,6 +98,8 @@ import {
 import {
   computeCertSpkiSha256,
   createSecretStore,
+  createSpkiPinnedFetch,
+  inspectServerTlsCertificate,
   normalizeSpkiFingerprint,
   ServerManager,
   type AddServerInput,
@@ -98,8 +112,11 @@ import {
   DesktopTrayController,
   type MenuApiLike,
   type NativeImageLike,
+  type TrayDiscoverySummary,
   type TrayLike,
 } from "./tray.js";
+
+export { createSpkiPinnedFetch };
 
 export const FDB_PROTOCOL_SCHEME = "fdb";
 export const DESKTOP_VERSION = "0.2.0";
@@ -107,6 +124,21 @@ export const TONE_WINDOW_BG_LIGHT = "#ffffff";
 export const TONE_WINDOW_BG_DARK = "#0a0a0b";
 export const SERVER_VIEW_LRU_MAX = 3;
 export const SHELL_VIEW_PARTITION = "fdbase-shell-ephemeral";
+export const TOP_CHROME_HEIGHT = 36;
+const FIND_OVERLAY_WIDTH = 340;
+const FIND_OVERLAY_HEIGHT = 48;
+const DEFAULT_WINDOW_WIDTH = 1360;
+const DEFAULT_WINDOW_HEIGHT = 860;
+const MIN_WINDOW_WIDTH = 960;
+const MIN_WINDOW_HEIGHT = 640;
+const MIN_ZOOM_FACTOR = 0.5;
+const MAX_ZOOM_FACTOR = 2.0;
+const MAX_DIAGNOSTIC_EVENTS = 200;
+const ALLOWED_SERVER_PERMISSIONS = new Set([
+  "notifications",
+  "clipboard-sanitized-write",
+  "media",
+]);
 
 export function resolveWindowBackgroundColor(shouldUseDarkColors = false): string {
   return shouldUseDarkColors ? TONE_WINDOW_BG_DARK : TONE_WINDOW_BG_LIGHT;
@@ -116,9 +148,30 @@ export function serverPartitionForId(serverId: string): string {
   return `persist:fdbase-srv-${serverId}`;
 }
 
+interface MenuLikeWithPopup {
+  popup?(options?: { window?: unknown }): void;
+}
+
 export interface NativeThemeLike {
   readonly shouldUseDarkColors: boolean;
+  themeSource?: ThemeSourcePreference;
   on?(event: "updated", listener: () => void): void;
+}
+
+export interface DisplayWorkAreaLike {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface DisplayLike {
+  readonly workArea: DisplayWorkAreaLike;
+}
+
+export interface ScreenApiLike {
+  getPrimaryDisplay(): DisplayLike;
+  getAllDisplays(): DisplayLike[];
 }
 
 export interface WebContentsLike {
@@ -128,8 +181,27 @@ export interface WebContentsLike {
   send(channel: string, ...args: unknown[]): void;
   setWindowOpenHandler(handler: (details: HandlerDetails) => WindowOpenHandlerResponse): void;
   on(event: string, listener: (...args: any[]) => void): unknown;
+  once?(event: string, listener: (...args: any[]) => void): unknown;
   isDestroyed?(): boolean;
   close?(): void;
+  reload?(): void;
+  reloadIgnoringCache?(): void;
+  canGoBack?(): boolean;
+  canGoForward?(): boolean;
+  goBack?(): void;
+  goForward?(): void;
+  isLoading?(): boolean;
+  setZoomFactor?(factor: number): void;
+  getZoomFactor?(): number;
+  findInPage?(text: string, options?: FindInPageOptions): number;
+  stopFindInPage?(action: "clearSelection" | "keepSelection" | "activateSelection"): void;
+  toggleDevTools?(): void;
+  isDevToolsOpened?(): boolean;
+  focus?(): void;
+  cut?(): void;
+  copy?(): void;
+  paste?(): void;
+  selectAll?(): void;
 }
 
 export interface CertificateVerifyRequestLike {
@@ -147,6 +219,26 @@ export interface SessionPartitionLike {
           request: CertificateVerifyRequestLike,
           callback: (verificationResult: number) => void,
         ) => void)
+      | null,
+  ): void;
+  setPermissionRequestHandler?(
+    handler:
+      | ((
+          webContents: unknown,
+          permission: string,
+          callback: (permissionGranted: boolean) => void,
+          details?: { readonly requestingUrl?: string },
+        ) => void)
+      | null,
+  ): void;
+  setPermissionCheckHandler?(
+    handler:
+      | ((
+          webContents: unknown,
+          permission: string,
+          requestingOrigin: string,
+          details?: unknown,
+        ) => boolean)
       | null,
   ): void;
 }
@@ -210,8 +302,18 @@ export interface ElectronRuntimeLike {
     createEmpty(): NativeImageLike;
     createFromDataURL(dataURL: string): NativeImageLike;
     createFromPath(imagePath: string): NativeImageLike;
+    createFromBuffer?(
+      buffer: Buffer,
+      options?: { width?: number; height?: number; scaleFactor?: number },
+    ): NativeImageLike & {
+      addRepresentation?(opts: { scaleFactor: number; buffer: Buffer }): void;
+    };
   };
   readonly nativeTheme?: NativeThemeLike;
+  readonly screen?: ScreenApiLike;
+  readonly clipboard?: {
+    writeText(text: string): void;
+  };
   readonly safeStorage: {
     isEncryptionAvailable(): boolean;
     encryptString(plainText: string): Buffer;
@@ -219,6 +321,8 @@ export interface ElectronRuntimeLike {
   };
   readonly shell: {
     openExternal(url: string): Promise<void>;
+    openPath?(fullPath: string): Promise<string>;
+    showItemInFolder?(fullPath: string): void;
   };
   readonly ipcMain: {
     handle(
@@ -232,6 +336,10 @@ export interface ElectronRuntimeLike {
       windowOrOptions: any,
       options?: any,
     ): Promise<{ canceled: boolean; filePaths: string[] }>;
+    showSaveDialog?(
+      windowOrOptions: any,
+      options?: any,
+    ): Promise<{ canceled: boolean; filePath?: string }>;
     showMessageBox(windowOrOptions: any, options?: any): Promise<{ response: number }>;
   };
 }
@@ -262,7 +370,9 @@ export interface DesktopAppOptions {
   readonly brandName?: string;
   readonly platform?: NodeJS.Platform;
   readonly argv?: readonly string[];
-  readonly discoveryProvider?: () => Promise<LocalIntelligenceDiscoveryResult>;
+  readonly discoveryProvider?: (options?: {
+    readonly force?: boolean;
+  }) => Promise<LocalIntelligenceDiscoveryResult>;
   readonly envProvider?: () => Promise<NodeJS.ProcessEnv>;
   readonly fetchImpl?: FetchLike;
   readonly harnessManager?: LocalHarnessManager;
@@ -326,6 +436,163 @@ function timingSafeNonceEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export interface PersistedWindowBounds {
+  readonly x?: number;
+  readonly y?: number;
+  readonly width: number;
+  readonly height: number;
+  readonly isMaximized?: boolean;
+}
+
+export interface PersistedShellState {
+  readonly version: 1;
+  readonly windowBounds?: PersistedWindowBounds;
+  readonly themeSource: ThemeSourcePreference;
+  readonly showTopChrome: boolean;
+  readonly zoomFactor: number;
+}
+
+const DEFAULT_SHELL_STATE: PersistedShellState = Object.freeze({
+  version: 1,
+  themeSource: "system",
+  showTopChrome: true,
+  zoomFactor: 1,
+});
+
+function normalizeThemeSource(raw: unknown): ThemeSourcePreference {
+  if (raw === "light" || raw === "dark" || raw === "system") {
+    return raw;
+  }
+  return "system";
+}
+
+function clampZoomFactor(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return 1;
+  }
+  const rounded = Math.round(raw * 100) / 100;
+  return Math.max(MIN_ZOOM_FACTOR, Math.min(MAX_ZOOM_FACTOR, rounded));
+}
+
+export function loadShellState(filePath: string): PersistedShellState {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { ...DEFAULT_SHELL_STATE };
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const rawBounds = parsed["windowBounds"] as Record<string, unknown> | undefined;
+    let windowBounds: PersistedWindowBounds | undefined;
+    if (
+      rawBounds &&
+      typeof rawBounds === "object" &&
+      typeof rawBounds["width"] === "number" &&
+      Number.isFinite(rawBounds["width"]) &&
+      typeof rawBounds["height"] === "number" &&
+      Number.isFinite(rawBounds["height"])
+    ) {
+      windowBounds = {
+        ...(typeof rawBounds["x"] === "number" && Number.isFinite(rawBounds["x"])
+          ? { x: Math.round(rawBounds["x"]) }
+          : {}),
+        ...(typeof rawBounds["y"] === "number" && Number.isFinite(rawBounds["y"])
+          ? { y: Math.round(rawBounds["y"]) }
+          : {}),
+        width: Math.max(MIN_WINDOW_WIDTH, Math.round(rawBounds["width"])),
+        height: Math.max(MIN_WINDOW_HEIGHT, Math.round(rawBounds["height"])),
+        ...(typeof rawBounds["isMaximized"] === "boolean"
+          ? { isMaximized: rawBounds["isMaximized"] }
+          : {}),
+      };
+    }
+    return {
+      version: 1,
+      ...(windowBounds ? { windowBounds } : {}),
+      themeSource: normalizeThemeSource(parsed["themeSource"]),
+      showTopChrome:
+        typeof parsed["showTopChrome"] === "boolean" ? parsed["showTopChrome"] : true,
+      zoomFactor: clampZoomFactor(parsed["zoomFactor"]),
+    };
+  } catch {
+    return { ...DEFAULT_SHELL_STATE };
+  }
+}
+
+export function saveShellStateAtomic(filePath: string, state: PersistedShellState): void {
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Non-fatal in read-only test fixtures.
+  }
+}
+
+export function clampWindowBounds(
+  saved: PersistedWindowBounds | undefined,
+  displays: readonly DisplayLike[],
+  primary?: DisplayLike,
+): PersistedWindowBounds {
+  const baseWidth = Math.max(MIN_WINDOW_WIDTH, Math.round(saved?.width ?? DEFAULT_WINDOW_WIDTH));
+  const baseHeight = Math.max(MIN_WINDOW_HEIGHT, Math.round(saved?.height ?? DEFAULT_WINDOW_HEIGHT));
+
+  if (!displays.length) {
+    return {
+      ...(saved?.x !== undefined ? { x: saved.x } : {}),
+      ...(saved?.y !== undefined ? { y: saved.y } : {}),
+      width: baseWidth,
+      height: baseHeight,
+      ...(saved?.isMaximized ? { isMaximized: true } : {}),
+    };
+  }
+
+  const fallbackArea = (primary ?? displays[0]!).workArea;
+  const clampedW = Math.min(baseWidth, Math.max(MIN_WINDOW_WIDTH, fallbackArea.width));
+  const clampedH = Math.min(baseHeight, Math.max(MIN_WINDOW_HEIGHT, fallbackArea.height));
+
+  if (saved?.x !== undefined && saved?.y !== undefined) {
+    const x = saved.x;
+    const y = saved.y;
+    const visibleOnAny = displays.some(({ workArea: area }) => {
+      const overlapX = Math.min(x + baseWidth, area.x + area.width) - Math.max(x, area.x);
+      const overlapY = Math.min(y + baseHeight, area.y + area.height) - Math.max(y, area.y);
+      return overlapX >= 80 && overlapY >= 80;
+    });
+    if (visibleOnAny) {
+      return {
+        x,
+        y,
+        width: baseWidth,
+        height: baseHeight,
+        ...(saved.isMaximized ? { isMaximized: true } : {}),
+      };
+    }
+  }
+
+  return {
+    x: Math.round(fallbackArea.x + Math.max(0, (fallbackArea.width - clampedW) / 2)),
+    y: Math.round(fallbackArea.y + Math.max(0, (fallbackArea.height - clampedH) / 2)),
+    width: clampedW,
+    height: clampedH,
+    ...(saved?.isMaximized ? { isMaximized: true } : {}),
+  };
+}
+
+export function sanitizeDiagnosticMessage(raw: string): string {
+  return raw
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(
+      /([?&](?:token|api_token|node_token|access_token|refresh_token|code|secret|password|key|auth)=)[^&\s]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\b(fdbnode_[A-Za-z0-9_-]{4,}|fdb_pat_[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{8,})\b/g, "[REDACTED]")
+    .slice(0, 400);
+}
+
 /**
  * Main-process orchestrator for FDBase Desktop (Client-Server Master Architecture):
  * - Zero embedded database server or container daemon
@@ -340,7 +607,10 @@ export class FDBaseDesktopApp {
   private readonly electron: ElectronRuntimeLike;
   private readonly options: DesktopAppOptions;
   private readonly userDataDir: string;
+  private readonly effectiveHomeDir: string;
   private readonly launcherDir: string;
+  private readonly shellStatePath: string;
+  private shellState: PersistedShellState;
   private readonly deviceId: string;
   private readonly fetchImpl: FetchLike;
   private readonly serverManager: ServerManager;
@@ -356,9 +626,17 @@ export class FDBaseDesktopApp {
   private mainWindow: BrowserWindow | null = null;
   private baseWindow: BaseWindow | null = null;
   private shellView: WebContentsView | null = null;
+  private chromeView: WebContentsView | null = null;
+  private chromeAttached = false;
+  private findView: WebContentsView | null = null;
+  private findVisible = false;
+  private lastFindQuery = "";
+  private isFullScreen = false;
   private readonly serverViews = new Map<string, WebContentsView>();
   private activeAttachedView: WebContentsView | null = null;
   private activeViewMode: "shell" | "server" = "shell";
+  private initialRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  private boundsSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly wsClients = new Map<string, ComputeNodeWSClient>();
   private readonly wsStates = new Map<string, WSClientLifecycleState>();
@@ -366,11 +644,13 @@ export class FDBaseDesktopApp {
   private readonly computeErrorByServer = new Map<string, string>();
   private readonly wsDispatchedRunIds = new Set<string>();
   private readonly pendingPermissionNonces = new Map<string, PendingPermissionNonce>();
+  private readonly diagnosticEvents: DiagnosticEventEntry[] = [];
   private powerSaveBlockerId: number | null = null;
 
   private pendingDeepLink: string | null = null;
   private pendingPair: PendingPairState | null = null;
   private offlineState: OfflineShellState | null = null;
+  private appReady = false;
   private isQuitting = false;
   private protocolHandled = false;
 
@@ -378,7 +658,19 @@ export class FDBaseDesktopApp {
     this.electron = electron;
     this.options = options;
     this.userDataDir = options.userDataDir ?? electron.app.getPath("userData");
+    this.effectiveHomeDir =
+      options.homeDir ??
+      (options.userDataDir ? path.join(this.userDataDir, "home") : os.homedir());
     this.launcherDir = options.launcherDir ?? defaultLauncherDir();
+    this.shellStatePath = path.join(this.userDataDir, "shell-state.json");
+    this.shellState = loadShellState(this.shellStatePath);
+    if (this.electron.nativeTheme) {
+      try {
+        this.electron.nativeTheme.themeSource = this.shellState.themeSource;
+      } catch {
+        // Read-only mock nativeTheme in unit tests.
+      }
+    }
     this.deviceId = loadOrCreateDeviceId(this.userDataDir);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
@@ -397,9 +689,7 @@ export class FDBaseDesktopApp {
     });
 
     const envProvider = options.envProvider ?? (() => resolveLoginShellEnv());
-    const effectiveHomeDir =
-      options.homeDir ??
-      (options.userDataDir ? path.join(this.userDataDir, "home") : os.homedir());
+    const effectiveHomeDir = this.effectiveHomeDir;
 
     const initialServer = this.serverManager.getActiveServer();
     const initialUrl = initialServer?.url ?? "http://127.0.0.1:8080";
@@ -425,7 +715,11 @@ export class FDBaseDesktopApp {
       localCapabilities: initialToolGroups,
       discoveryProvider:
         options.discoveryProvider ??
-        (() => discoverLocalIntelligence({ resolveEnvImpl: envProvider })),
+        ((discoveryOpts) =>
+          discoverLocalIntelligence({
+            resolveEnvImpl: envProvider,
+            ...(discoveryOpts?.force ? { force: true } : {}),
+          })),
       onStateChange: () => {
         this.refreshTray();
       },
@@ -469,14 +763,25 @@ export class FDBaseDesktopApp {
       options.companionSyncManager ??
       new CompanionSyncManager({
         homeDir: effectiveHomeDir,
+        envProvider,
       });
 
     this.sharedCredentials =
       options.sharedCredentialStore ??
       new SharedCredentialStore({
         homeDir: effectiveHomeDir,
-        useMacKeychain: process.platform === "darwin" && !options.userDataDir,
+        useMacKeychain:
+          process.platform === "darwin" && !options.userDataDir && !options.preferAesGcmFallback,
+        ...(options.preferAesGcmFallback ? { preferFileFallback: true } : {}),
       });
+
+    if (this.electron.nativeTheme) {
+      try {
+        this.electron.nativeTheme.themeSource = this.getEffectiveThemeSource();
+      } catch {
+        // Read-only mock nativeTheme in unit tests.
+      }
+    }
 
     this.trayController = new DesktopTrayController(
       {
@@ -492,6 +797,15 @@ export class FDBaseDesktopApp {
         },
         onOpenPreferences: () => {
           void this.openServerLauncher("/preferences");
+        },
+        onOpenLocalDiscovery: () => {
+          void this.openServerLauncher("/preferences", "engines");
+        },
+        onOpenDataDir: () => {
+          void this.openUserDataDir();
+        },
+        onExportDiagnostics: () => {
+          void this.exportDiagnosticsReport();
         },
         onSwitchServer: (serverId) => {
           void this.switchServer(serverId);
@@ -528,7 +842,9 @@ export class FDBaseDesktopApp {
     this.registerIpcHandlers();
 
     void this.electron.app.whenReady().then(async () => {
+      this.appReady = true;
       this.registerShellAppProtocolHandler();
+      this.attachShellPartitionPermissions();
       this.installApplicationMenu();
       this.trayController.init(this.getTrayState());
       this.showOrCreateWindow();
@@ -536,6 +852,7 @@ export class FDBaseDesktopApp {
       const active = this.serverManager.getActiveServer();
       if (active) {
         this.attachPartitionTlsPinning(active);
+        this.attachServerPartitionPermissions(active);
         void this.syncCompanionActiveServer(active);
         void this.connectReverseWsForServer(active.id);
         void this.probeServerWithPartition(active.id).then(() => this.refreshTray());
@@ -595,17 +912,28 @@ export class FDBaseDesktopApp {
   }
 
   async openServerLauncher(
-    subPath: "/" | "/confirm-pair" | "/offline" | "/preferences" = "/",
+    subPath: ShellRoutePath = "/",
+    tab?: string,
   ): Promise<boolean> {
     const targetUrl = `${SHELL_APP_ORIGIN}${subPath}`;
+    const shellTitle = this.shellWindowTitle(subPath);
+    this.closeFindBar();
     if (this.useMultiViewArchitecture()) {
-      this.showOrCreateBaseWindow();
+      const win = this.showOrCreateBaseWindow();
+      win.setTitle(shellTitle);
       const shellView = this.ensureShellView();
       this.attachView(shellView, "shell");
       await shellView.webContents.loadURL(targetUrl);
+      if (tab) {
+        shellView.webContents.send(SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, {
+          path: subPath,
+          tab,
+        });
+      }
       return true;
     }
     const win = this.showOrCreateLegacyBrowserWindow();
+    win.setTitle(shellTitle);
     this.activeViewMode = "shell";
     await win.loadURL(targetUrl);
     return true;
@@ -621,9 +949,11 @@ export class FDBaseDesktopApp {
       win.setTitle(this.serverWindowTitle(active));
       const view = this.getOrCreateServerView(active);
       this.attachView(view, "server");
+      this.broadcastChromeState();
       return true;
     }
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      this.mainWindow.setTitle(this.serverWindowTitle(active));
       this.activeViewMode = "server";
       await this.mainWindow.loadURL(active.url);
       return true;
@@ -641,10 +971,14 @@ export class FDBaseDesktopApp {
       setActive: input.setActive ?? true,
     });
     this.attachPartitionTlsPinning(created);
+    this.attachServerPartitionPermissions(created);
+    this.recordDiagnosticEvent("info", "server", `Added server ${created.id} (${created.url})`);
     if (input.setActive !== false) {
       await this.activateServerRuntime(created);
     }
+    this.installApplicationMenu();
     this.refreshTray();
+    this.broadcastChromeState();
     return created;
   }
 
@@ -656,6 +990,7 @@ export class FDBaseDesktopApp {
       return false;
     }
 
+    this.recordDiagnosticEvent("info", "server", `Removed server ${serverId}`);
     await this.harnessManager.cancelRunsByServer(serverId, "Server removed");
     this.syncReplayer.clearServer(serverId);
     this.disconnectReverseWsForServer(serverId);
@@ -675,6 +1010,8 @@ export class FDBaseDesktopApp {
     try {
       const partSession = this.electron.session?.fromPartition(serverPartitionForId(serverId));
       partSession?.setCertificateVerifyProc?.(null);
+      partSession?.setPermissionRequestHandler?.(null);
+      partSession?.setPermissionCheckHandler?.(null);
       await partSession?.clearStorageData?.();
     } catch {
       // Non-fatal in test mocks.
@@ -691,14 +1028,19 @@ export class FDBaseDesktopApp {
       }
     }
 
+    this.installApplicationMenu();
     this.refreshTray();
+    this.broadcastChromeState();
     return true;
   }
 
   async switchServer(serverId: string): Promise<ServerSummary> {
     const selected = this.serverManager.setActiveServer(serverId);
+    this.recordDiagnosticEvent("info", "server", `Switched active server to ${selected.id}`);
     await this.activateServerRuntime(selected);
+    this.installApplicationMenu();
     this.refreshTray();
+    this.broadcastChromeState();
     void this.probeServerWithPartition(selected.id).then(() => this.refreshTray());
     return selected;
   }
@@ -912,8 +1254,11 @@ export class FDBaseDesktopApp {
 
     // Clear pendingPair ONLY after redeem succeeds so transient errors can be cleanly retried.
     this.pendingPair = null;
+    this.recordDiagnosticEvent("info", "pair", `Paired server ${server.id} (${server.url})`);
     await this.activateServerRuntime(server);
+    this.installApplicationMenu();
     this.refreshTray();
+    this.broadcastChromeState();
     return this.serverManager.getServer(server.id) ?? server;
   }
 
@@ -1050,6 +1395,15 @@ export class FDBaseDesktopApp {
 
   async shutdown(): Promise<void> {
     this.isQuitting = true;
+    if (this.initialRevealTimer) {
+      clearTimeout(this.initialRevealTimer);
+      this.initialRevealTimer = null;
+    }
+    if (this.boundsSaveTimer) {
+      clearTimeout(this.boundsSaveTimer);
+      this.boundsSaveTimer = null;
+      this.captureAndPersistWindowBounds();
+    }
     this.oidcManager.cancelAll("FDBase Desktop shutting down");
     this.syncReplayer.dispose();
     this.releasePowerSaveBlocker();
@@ -1057,6 +1411,16 @@ export class FDBaseDesktopApp {
       this.disconnectReverseWsForServer(serverId);
     }
     await this.harnessManager.cancelAll("FDBase Desktop shutting down");
+    if (this.chromeView) {
+      this.destroyView(this.chromeView);
+      this.chromeView = null;
+      this.chromeAttached = false;
+    }
+    if (this.findView) {
+      this.destroyView(this.findView);
+      this.findView = null;
+      this.findVisible = false;
+    }
     this.trayController.destroy();
   }
 
@@ -1075,6 +1439,168 @@ export class FDBaseDesktopApp {
     );
   }
 
+  private shellWindowTitle(subPath: ShellRoutePath): string {
+    const isZh = this.isZhLocale();
+    const brand = this.options.brandName || "FDBase";
+    switch (subPath) {
+      case "/preferences":
+        return isZh ? `${brand} — 偏好设置` : `${brand} — Preferences`;
+      case "/confirm-pair":
+        return isZh ? `${brand} — 确认配对` : `${brand} — Confirm Pairing`;
+      case "/offline":
+        return isZh ? `${brand} — 无法连接` : `${brand} — Offline`;
+      case "/":
+      default:
+        return brand;
+    }
+  }
+
+  private getEffectiveThemeSource(): ThemeSourcePreference {
+    const pref = this.serverManager.getAppPreferences().themeSource;
+    return pref ?? this.shellState.themeSource ?? "system";
+  }
+
+  private getEffectiveShowTopChrome(): boolean {
+    const pref = this.serverManager.getAppPreferences().showTopChrome;
+    return typeof pref === "boolean" ? pref : this.shellState.showTopChrome;
+  }
+
+  private updateShellState(patch: Partial<PersistedShellState>): void {
+    this.shellState = {
+      ...this.shellState,
+      ...patch,
+      version: 1,
+    };
+    saveShellStateAtomic(this.shellStatePath, this.shellState);
+  }
+
+  private resolveInitialWindowBounds(): PersistedWindowBounds {
+    const displays = this.electron.screen?.getAllDisplays?.() ?? [];
+    const primary = this.electron.screen?.getPrimaryDisplay?.();
+    return clampWindowBounds(this.shellState.windowBounds, displays, primary);
+  }
+
+  private captureAndPersistWindowBounds(): void {
+    const win =
+      this.baseWindow && !this.baseWindow.isDestroyed()
+        ? (this.baseWindow as BaseWindow & {
+            getBounds?(): { x: number; y: number; width: number; height: number };
+            isMaximized?(): boolean;
+            isFullScreen?(): boolean;
+          })
+        : this.mainWindow && !this.mainWindow.isDestroyed()
+          ? (this.mainWindow as BrowserWindow & {
+              getBounds?(): { x: number; y: number; width: number; height: number };
+              isMaximized?(): boolean;
+              isFullScreen?(): boolean;
+            })
+          : null;
+    if (!win || !win.getBounds) {
+      return;
+    }
+    if (win.isMinimized?.() || win.isFullScreen?.() || this.isFullScreen) {
+      return;
+    }
+    const isMaximized = Boolean(win.isMaximized?.());
+    if (isMaximized) {
+      this.updateShellState({
+        windowBounds: {
+          ...(this.shellState.windowBounds ?? {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+          }),
+          isMaximized: true,
+        },
+      });
+      return;
+    }
+    const b = win.getBounds();
+    if (
+      typeof b?.width === "number" &&
+      typeof b?.height === "number" &&
+      b.width >= MIN_WINDOW_WIDTH &&
+      b.height >= MIN_WINDOW_HEIGHT
+    ) {
+      this.updateShellState({
+        windowBounds: {
+          x: Math.round(b.x),
+          y: Math.round(b.y),
+          width: Math.round(b.width),
+          height: Math.round(b.height),
+          isMaximized: false,
+        },
+      });
+    }
+  }
+
+  private scheduleSaveWindowBounds(): void {
+    if (this.boundsSaveTimer) {
+      clearTimeout(this.boundsSaveTimer);
+    }
+    this.boundsSaveTimer = setTimeout(() => {
+      this.boundsSaveTimer = null;
+      this.captureAndPersistWindowBounds();
+    }, 250);
+    this.boundsSaveTimer.unref();
+  }
+
+  private hasLauncherAsset(filename: string): boolean {
+    return fs.existsSync(path.join(this.launcherDir, filename));
+  }
+
+  private shouldShowTopChrome(): boolean {
+    return (
+      this.useMultiViewArchitecture() &&
+      this.activeViewMode === "server" &&
+      this.getEffectiveShowTopChrome() &&
+      !this.isFullScreen &&
+      this.hasLauncherAsset("chrome.html")
+    );
+  }
+
+  private getActiveWebContents(): WebContentsLike | null {
+    if (this.useMultiViewArchitecture()) {
+      const wc = this.activeAttachedView?.webContents as unknown as WebContentsLike | undefined;
+      if (wc && !wc.isDestroyed?.()) {
+        return wc;
+      }
+      return null;
+    }
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      return this.mainWindow.webContents as unknown as WebContentsLike;
+    }
+    return null;
+  }
+
+  private applyZoomFactor(nextFactor: number): void {
+    const clamped = clampZoomFactor(nextFactor);
+    this.updateShellState({ zoomFactor: clamped });
+    const wc = this.getActiveWebContents();
+    wc?.setZoomFactor?.(clamped);
+  }
+
+  private adjustZoom(delta: number): void {
+    const wc = this.getActiveWebContents();
+    const current = wc?.getZoomFactor?.() ?? this.shellState.zoomFactor ?? 1;
+    this.applyZoomFactor(current + delta);
+  }
+
+  private recordDiagnosticEvent(
+    level: "info" | "warn" | "error",
+    category: string,
+    message: string,
+  ): void {
+    this.diagnosticEvents.push({
+      timestamp: new Date().toISOString(),
+      level,
+      category,
+      message: sanitizeDiagnosticMessage(message),
+    });
+    if (this.diagnosticEvents.length > MAX_DIAGNOSTIC_EVENTS) {
+      this.diagnosticEvents.splice(0, this.diagnosticEvents.length - MAX_DIAGNOSTIC_EVENTS);
+    }
+  }
+
   private showOrCreateBaseWindow(): BaseWindow {
     if (this.baseWindow && !this.baseWindow.isDestroyed()) {
       if (this.baseWindow.isMinimized()) {
@@ -1087,31 +1613,77 @@ export class FDBaseDesktopApp {
 
     const active = this.serverManager.getActiveServer();
     const BaseWindowCtor = this.electron.BaseWindow!;
+    const restoredBounds = this.resolveInitialWindowBounds();
+    const platform = this.options.platform ?? process.platform;
 
     const baseOpts: BaseWindowConstructorOptions = {
-      width: 1360,
-      height: 860,
-      minWidth: 960,
-      minHeight: 640,
-      title: this.serverWindowTitle(active),
-      show: true,
+      width: restoredBounds.width,
+      height: restoredBounds.height,
+      ...(restoredBounds.x !== undefined ? { x: restoredBounds.x } : {}),
+      ...(restoredBounds.y !== undefined ? { y: restoredBounds.y } : {}),
+      minWidth: MIN_WINDOW_WIDTH,
+      minHeight: MIN_WINDOW_HEIGHT,
+      title: active ? this.serverWindowTitle(active) : this.shellWindowTitle("/"),
+      show: false,
       autoHideMenuBar: true,
       backgroundColor: this.getWindowBackgroundColor(),
-      ...(process.platform === "darwin"
+      ...(platform === "darwin"
         ? {
             titleBarStyle: "hiddenInset",
-            trafficLightPosition: { x: 14, y: 14 },
+            trafficLightPosition: { x: 14, y: 11 },
           }
         : {}),
     };
 
     const win = new BaseWindowCtor(baseOpts);
     this.baseWindow = win;
+    this.isFullScreen = false;
+
+    const revealOnce = (() => {
+      let revealed = false;
+      return () => {
+        if (revealed || this.baseWindow !== win || win.isDestroyed()) {
+          return;
+        }
+        revealed = true;
+        if (this.initialRevealTimer) {
+          clearTimeout(this.initialRevealTimer);
+          this.initialRevealTimer = null;
+        }
+        if (restoredBounds.isMaximized) {
+          (win as BaseWindow & { maximize?: () => void }).maximize?.();
+        }
+        win.show();
+      };
+    })();
 
     win.on("resize", () => {
       this.syncActiveViewBounds();
+      this.scheduleSaveWindowBounds();
+    });
+    win.on("move", () => {
+      this.scheduleSaveWindowBounds();
+    });
+    win.on("maximize", () => {
+      this.syncActiveViewBounds();
+      this.scheduleSaveWindowBounds();
+    });
+    win.on("unmaximize", () => {
+      this.syncActiveViewBounds();
+      this.scheduleSaveWindowBounds();
+    });
+    win.on("enter-full-screen", () => {
+      this.isFullScreen = true;
+      this.syncActiveViewBounds();
+      this.broadcastChromeState();
+    });
+    win.on("leave-full-screen", () => {
+      this.isFullScreen = false;
+      this.syncActiveViewBounds();
+      this.broadcastChromeState();
     });
     win.on("close", (event: ElectronEvent) => {
+      this.captureAndPersistWindowBounds();
       const minimizeToTray = this.serverManager.getAppPreferences().minimizeToTray;
       if (!this.isQuitting && minimizeToTray) {
         event.preventDefault();
@@ -1122,17 +1694,29 @@ export class FDBaseDesktopApp {
       if (this.baseWindow === win) {
         this.baseWindow = null;
         this.activeAttachedView = null;
+        this.chromeAttached = false;
+        this.findVisible = false;
       }
     });
 
+    let initialWc: WebContentsLike;
     if (active) {
       const view = this.getOrCreateServerView(active);
       this.attachView(view, "server");
+      initialWc = view.webContents as unknown as WebContentsLike;
     } else {
       const shellView = this.ensureShellView();
       this.attachView(shellView, "shell");
       void shellView.webContents.loadURL(`${SHELL_APP_ORIGIN}/`);
+      initialWc = shellView.webContents as unknown as WebContentsLike;
     }
+
+    if (typeof initialWc.once === "function") {
+      initialWc.once("did-finish-load", revealOnce);
+      initialWc.once("did-fail-load", revealOnce);
+    }
+    this.initialRevealTimer = setTimeout(revealOnce, 350);
+    this.initialRevealTimer.unref();
 
     return win;
   }
@@ -1148,6 +1732,8 @@ export class FDBaseDesktopApp {
     }
 
     const active = this.serverManager.getActiveServer();
+    const restoredBounds = this.resolveInitialWindowBounds();
+    const platform = this.options.platform ?? process.platform;
     const preloadPath =
       this.options.preloadPath ??
       (active
@@ -1155,18 +1741,20 @@ export class FDBaseDesktopApp {
         : this.options.shellPreloadPath ?? defaultShellPreloadPath());
 
     const windowOpts: BrowserWindowConstructorOptions = {
-      width: 1360,
-      height: 860,
-      minWidth: 960,
-      minHeight: 640,
-      title: this.serverWindowTitle(active),
+      width: restoredBounds.width,
+      height: restoredBounds.height,
+      ...(restoredBounds.x !== undefined ? { x: restoredBounds.x } : {}),
+      ...(restoredBounds.y !== undefined ? { y: restoredBounds.y } : {}),
+      minWidth: MIN_WINDOW_WIDTH,
+      minHeight: MIN_WINDOW_HEIGHT,
+      title: active ? this.serverWindowTitle(active) : this.shellWindowTitle("/"),
       show: true,
       autoHideMenuBar: true,
       backgroundColor: this.getWindowBackgroundColor(),
-      ...(process.platform === "darwin"
+      ...(platform === "darwin"
         ? {
             titleBarStyle: "hiddenInset",
-            trafficLightPosition: { x: 14, y: 14 },
+            trafficLightPosition: { x: 14, y: 11 },
           }
         : {}),
       webPreferences: buildSecureWebPreferences(
@@ -1178,8 +1766,12 @@ export class FDBaseDesktopApp {
     const win = new this.electron.BrowserWindow(windowOpts);
     this.mainWindow = win;
     this.attachSecurityNavigationGuards(win.webContents, () => this.getActiveServerOrigin());
+    this.attachContextMenu(win.webContents as unknown as WebContentsLike);
 
+    win.on("resize", () => this.scheduleSaveWindowBounds());
+    win.on("move", () => this.scheduleSaveWindowBounds());
     win.on("close", (event: ElectronEvent) => {
+      this.captureAndPersistWindowBounds();
       const minimizeToTray = this.serverManager.getAppPreferences().minimizeToTray;
       if (!this.isQuitting && minimizeToTray) {
         event.preventDefault();
@@ -1194,6 +1786,7 @@ export class FDBaseDesktopApp {
 
     if (active) {
       this.attachPartitionTlsPinning(active);
+      this.attachServerPartitionPermissions(active);
       this.activeViewMode = "server";
       void win.loadURL(active.url);
     } else {
@@ -1213,11 +1806,19 @@ export class FDBaseDesktopApp {
       webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
     });
     view.setBackgroundColor?.(this.getWindowBackgroundColor());
-    this.attachShellNavigationGuards(view.webContents);
+    const wc = view.webContents as unknown as WebContentsLike;
+    this.attachShellNavigationGuards(wc);
+    this.attachContextMenu(wc);
+    this.attachFindResultListener(wc);
     view.webContents.on(
       "did-fail-load",
       (_event: ElectronEvent, errorCode: number, errorDescription: string, validatedURL: string) => {
         if (errorCode !== -3) {
+          this.recordDiagnosticEvent(
+            "error",
+            "shell",
+            `shellView failed to load ${validatedURL}: (${errorCode}) ${errorDescription}`,
+          );
           console.error(
             `[fdbase-desktop] shellView failed to load ${validatedURL}: (${errorCode}) ${errorDescription}`,
           );
@@ -1225,6 +1826,43 @@ export class FDBaseDesktopApp {
       },
     );
     this.shellView = view;
+    return view;
+  }
+
+  private ensureChromeView(): WebContentsView {
+    if (this.chromeView && !this.chromeView.webContents.isDestroyed()) {
+      return this.chromeView;
+    }
+    const ViewCtor = this.electron.WebContentsView!;
+    const preloadPath = this.options.shellPreloadPath ?? defaultShellPreloadPath();
+    const view = new ViewCtor({
+      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
+    });
+    view.setBackgroundColor?.(this.getWindowBackgroundColor());
+    const wc = view.webContents as unknown as WebContentsLike;
+    this.attachShellNavigationGuards(wc);
+    wc.on("did-finish-load", () => {
+      this.broadcastChromeState();
+    });
+    void wc.loadURL(`${SHELL_APP_ORIGIN}/chrome`);
+    this.chromeView = view;
+    return view;
+  }
+
+  private ensureFindView(): WebContentsView {
+    if (this.findView && !this.findView.webContents.isDestroyed()) {
+      return this.findView;
+    }
+    const ViewCtor = this.electron.WebContentsView!;
+    const preloadPath = this.options.shellPreloadPath ?? defaultShellPreloadPath();
+    const view = new ViewCtor({
+      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
+    });
+    view.setBackgroundColor?.(this.getWindowBackgroundColor());
+    const wc = view.webContents as unknown as WebContentsLike;
+    this.attachShellNavigationGuards(wc);
+    void wc.loadURL(`${SHELL_APP_ORIGIN}/find`);
+    this.findView = view;
     return view;
   }
 
@@ -1237,6 +1875,7 @@ export class FDBaseDesktopApp {
     }
 
     this.attachPartitionTlsPinning(server);
+    this.attachServerPartitionPermissions(server);
 
     const ViewCtor = this.electron.WebContentsView!;
     const preloadPath =
@@ -1245,17 +1884,186 @@ export class FDBaseDesktopApp {
       webPreferences: buildSecureWebPreferences(preloadPath, serverPartitionForId(server.id)),
     });
     view.setBackgroundColor?.(this.getWindowBackgroundColor());
+    const wc = view.webContents as unknown as WebContentsLike;
     this.attachSecurityNavigationGuards(
-      view.webContents,
+      wc,
       () => this.serverManager.getServer(server.id)?.url ?? server.url,
       server.id,
     );
+    this.attachContextMenu(wc);
+    this.attachFindResultListener(wc);
+
+    const onChromeAffectingEvent = () => {
+      if (this.serverManager.getActiveServer()?.id === server.id && this.activeViewMode === "server") {
+        this.broadcastChromeState();
+      }
+    };
+    wc.on("did-start-loading", onChromeAffectingEvent);
+    wc.on("did-stop-loading", () => {
+      if (this.shellState.zoomFactor !== 1) {
+        wc.setZoomFactor?.(this.shellState.zoomFactor);
+      }
+      onChromeAffectingEvent();
+    });
+    wc.on("did-navigate", onChromeAffectingEvent);
+    wc.on("did-navigate-in-page", onChromeAffectingEvent);
 
     this.serverViews.set(server.id, view);
     this.evictExcessServerViews();
 
     void view.webContents.loadURL(server.url);
     return view;
+  }
+
+  private attachFindResultListener(wc: WebContentsLike): void {
+    wc.on("found-in-page", (_event: ElectronEvent, result: FindInPageResultIPC) => {
+      if (!this.findView || this.findView.webContents.isDestroyed()) {
+        return;
+      }
+      this.findView.webContents.send(SHELL_IPC_CHANNELS.EVENT_FIND_RESULT, {
+        activeMatchOrdinal: result?.activeMatchOrdinal ?? 0,
+        matches: result?.matches ?? 0,
+        finalUpdate: Boolean(result?.finalUpdate),
+      });
+    });
+  }
+
+  private attachContextMenu(wc: WebContentsLike): void {
+    wc.on(
+      "context-menu",
+      (
+        _event: ElectronEvent,
+        params: {
+          readonly isEditable?: boolean;
+          readonly selectionText?: string;
+          readonly linkURL?: string;
+          readonly editFlags?: {
+            readonly canCut?: boolean;
+            readonly canCopy?: boolean;
+            readonly canPaste?: boolean;
+            readonly canSelectAll?: boolean;
+          };
+        },
+      ) => {
+        const isZh = this.isZhLocale();
+        const items: MenuItemConstructorOptions[] = [];
+        const hasSelection = Boolean(params?.selectionText?.trim());
+        const editFlags = params?.editFlags;
+
+        if (params?.isEditable) {
+          items.push(
+            {
+              label: isZh ? "剪切" : "Cut",
+              enabled: editFlags?.canCut ?? hasSelection,
+              click: () => wc.cut?.(),
+            },
+            {
+              label: isZh ? "复制" : "Copy",
+              enabled: editFlags?.canCopy ?? hasSelection,
+              click: () => wc.copy?.(),
+            },
+            {
+              label: isZh ? "粘贴" : "Paste",
+              enabled: editFlags?.canPaste ?? true,
+              click: () => wc.paste?.(),
+            },
+            { type: "separator" },
+            {
+              label: isZh ? "全选" : "Select All",
+              enabled: editFlags?.canSelectAll ?? true,
+              click: () => wc.selectAll?.(),
+            },
+          );
+        } else if (hasSelection) {
+          items.push(
+            {
+              label: isZh ? "复制" : "Copy",
+              click: () => wc.copy?.(),
+            },
+            {
+              label: isZh ? "全选" : "Select All",
+              click: () => wc.selectAll?.(),
+            },
+          );
+        }
+
+        if (params?.linkURL && isSafeExternalUrl(params.linkURL)) {
+          if (items.length > 0) {
+            items.push({ type: "separator" });
+          }
+          const safeLink = params.linkURL;
+          items.push(
+            {
+              label: isZh ? "在浏览器中打开链接" : "Open Link in Browser",
+              click: () => {
+                void this.electron.shell.openExternal(safeLink);
+              },
+            },
+            {
+              label: isZh ? "复制链接地址" : "Copy Link Address",
+              click: () => {
+                this.electron.clipboard?.writeText(safeLink);
+              },
+            },
+          );
+        }
+
+        if (items.length === 0) {
+          return;
+        }
+        try {
+          const menu = this.electron.Menu.buildFromTemplate(items) as MenuLikeWithPopup;
+          const parentWin =
+            this.baseWindow && !this.baseWindow.isDestroyed()
+              ? this.baseWindow
+              : this.mainWindow && !this.mainWindow.isDestroyed()
+                ? this.mainWindow
+                : undefined;
+          menu.popup?.(parentWin ? { window: parentWin } : undefined);
+        } catch {
+          // Ignore in headless test mocks.
+        }
+      },
+    );
+  }
+
+  private attachShellPartitionPermissions(): void {
+    const shellSession = this.electron.session?.fromPartition(SHELL_VIEW_PARTITION);
+    if (!shellSession) {
+      return;
+    }
+    shellSession.setPermissionRequestHandler?.((_wc, _permission, callback) => {
+      callback(false);
+    });
+    shellSession.setPermissionCheckHandler?.(() => false);
+  }
+
+  private attachServerPartitionPermissions(server: ServerSummary): void {
+    const partSession = this.electron.session?.fromPartition(serverPartitionForId(server.id));
+    if (!partSession) {
+      return;
+    }
+    const serverId = server.id;
+    const isPermitted = (permission: string, requestingUrlOrOrigin?: string): boolean => {
+      if (!ALLOWED_SERVER_PERMISSIONS.has(permission)) {
+        return false;
+      }
+      const current = this.serverManager.getServer(serverId);
+      if (!current || !isSecureOriginForLocalTools(current.url)) {
+        return false;
+      }
+      if (!requestingUrlOrOrigin) {
+        return false;
+      }
+      return isAllowedNavigation(requestingUrlOrOrigin, current.url);
+    };
+
+    partSession.setPermissionRequestHandler?.((_wc, permission, callback, details) => {
+      callback(isPermitted(permission, details?.requestingUrl));
+    });
+    partSession.setPermissionCheckHandler?.((_wc, permission, requestingOrigin) => {
+      return isPermitted(permission, requestingOrigin);
+    });
   }
 
   private attachPartitionTlsPinning(server: ServerSummary): void {
@@ -1350,16 +2158,140 @@ export class FDBaseDesktopApp {
   }
 
   private syncActiveViewBounds(): void {
-    if (!this.baseWindow || this.baseWindow.isDestroyed() || !this.activeAttachedView) {
+    const win = this.baseWindow;
+    if (!win || win.isDestroyed() || !this.activeAttachedView) {
       return;
     }
-    const bounds = this.baseWindow.getContentBounds();
-    this.activeAttachedView.setBounds({
-      x: 0,
-      y: 0,
-      width: bounds.width,
-      height: bounds.height,
+    const bounds = win.getContentBounds();
+    const showChrome = this.shouldShowTopChrome();
+
+    if (showChrome) {
+      const chrome = this.ensureChromeView();
+      if (!this.chromeAttached) {
+        win.contentView.addChildView(chrome);
+        this.chromeAttached = true;
+      }
+      chrome.setBounds({
+        x: 0,
+        y: 0,
+        width: bounds.width,
+        height: TOP_CHROME_HEIGHT,
+      });
+      this.activeAttachedView.setBounds({
+        x: 0,
+        y: TOP_CHROME_HEIGHT,
+        width: bounds.width,
+        height: Math.max(0, bounds.height - TOP_CHROME_HEIGHT),
+      });
+    } else {
+      if (this.chromeAttached && this.chromeView) {
+        try {
+          win.contentView.removeChildView(this.chromeView);
+        } catch {
+          // Ignore if already detached.
+        }
+        this.chromeAttached = false;
+      }
+      this.activeAttachedView.setBounds({
+        x: 0,
+        y: 0,
+        width: bounds.width,
+        height: bounds.height,
+      });
+    }
+
+    if (this.findVisible && this.findView && !this.findView.webContents.isDestroyed()) {
+      // Ensure find overlay sits on top in z-order.
+      try {
+        win.contentView.removeChildView(this.findView);
+      } catch {
+        // Ignore if not yet attached.
+      }
+      win.contentView.addChildView(this.findView);
+      const overlayWidth = Math.min(FIND_OVERLAY_WIDTH, Math.max(200, bounds.width - 24));
+      this.findView.setBounds({
+        x: Math.max(12, bounds.width - overlayWidth - 16),
+        y: showChrome ? TOP_CHROME_HEIGHT + 8 : 12,
+        width: overlayWidth,
+        height: FIND_OVERLAY_HEIGHT,
+      });
+    }
+  }
+
+  private buildChromeState(): ChromeStateIPC {
+    const active = this.serverManager.getActiveServer();
+    const activeView = active ? this.serverViews.get(active.id) : undefined;
+    const wc = activeView && !activeView.webContents.isDestroyed()
+      ? (activeView.webContents as unknown as WebContentsLike)
+      : null;
+    const wsState = active ? this.wsStates.get(active.id) ?? "disconnected" : "disconnected";
+    const computeEnabled = active
+      ? this.computeEnabledByServer.get(active.id) ?? this.wsClients.has(active.id)
+      : false;
+    const activeSlots = active ? this.harnessManager.getActiveRunIdsForServer(active.id).length : 0;
+    return {
+      serverId: active?.id ?? null,
+      serverTitle: this.serverWindowTitle(active),
+      serverOrigin: active?.url ?? null,
+      ...(active?.envColor ? { envColor: active.envColor } : {}),
+      hasPinnedCert: Boolean(active?.pinnedCertSpkiSha256),
+      canGoBack: Boolean(wc?.canGoBack?.()),
+      canGoForward: Boolean(wc?.canGoForward?.()),
+      isLoading: Boolean(wc?.isLoading?.()),
+      computeEnabled,
+      wsState,
+      activeSlots,
+      themeSource: this.getEffectiveThemeSource(),
+      shouldUseDarkColors: this.electron.nativeTheme?.shouldUseDarkColors ?? false,
+      locale: this.electron.app.getLocale?.() ?? "en",
+      platform: this.options.platform ?? process.platform,
+    };
+  }
+
+  private broadcastChromeState(): void {
+    if (!this.chromeView || this.chromeView.webContents.isDestroyed()) {
+      return;
+    }
+    this.chromeView.webContents.send(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState());
+  }
+
+  openFindBar(): boolean {
+    if (!this.useMultiViewArchitecture() || !this.baseWindow || this.baseWindow.isDestroyed()) {
+      return false;
+    }
+    if (!this.hasLauncherAsset("find.html")) {
+      return false;
+    }
+    const findView = this.ensureFindView();
+    this.findVisible = true;
+    this.syncActiveViewBounds();
+    const wc = findView.webContents as unknown as WebContentsLike;
+    wc.focus?.();
+    wc.send(SHELL_IPC_CHANNELS.EVENT_FIND_FOCUS, {
+      ...(this.lastFindQuery ? { lastQuery: this.lastFindQuery } : {}),
+      themeSource: this.getEffectiveThemeSource(),
+      shouldUseDarkColors: this.electron.nativeTheme?.shouldUseDarkColors ?? false,
+      locale: this.electron.app.getLocale?.() ?? "en",
     });
+    return true;
+  }
+
+  closeFindBar(): boolean {
+    const activeWc = this.getActiveWebContents();
+    activeWc?.stopFindInPage?.("clearSelection");
+    if (!this.findVisible) {
+      return false;
+    }
+    this.findVisible = false;
+    if (this.findView && this.baseWindow && !this.baseWindow.isDestroyed()) {
+      try {
+        this.baseWindow.contentView.removeChildView(this.findView);
+      } catch {
+        // Ignore.
+      }
+    }
+    activeWc?.focus?.();
+    return true;
   }
 
   private async activateServerRuntime(selected: ServerSummary): Promise<void> {
@@ -1540,6 +2472,11 @@ export class FDBaseDesktopApp {
         }
 
         const serverUrl = srv?.url ?? validatedURL;
+        this.recordDiagnosticEvent(
+          "error",
+          "navigation",
+          `did-fail-load ${serverUrl}: (${errorCode}) ${errorDescription}`,
+        );
         this.offlineState = {
           serverId: srv?.id ?? null,
           serverName: srv ? this.serverWindowTitle(srv) : serverUrl,
@@ -1583,6 +2520,29 @@ export class FDBaseDesktopApp {
     const quitMacLabel = isZh ? "退出 FDBase" : "Quit FDBase";
     const quitLabel = isZh ? "退出" : "Quit";
     const fileLabel = isZh ? "文件" : "File";
+    const servers = this.serverManager.listServers();
+    const activeServer = this.serverManager.getActiveServer();
+
+    const serverQuickItems: MenuItemConstructorOptions[] =
+      servers.length > 0
+        ? servers.slice(0, 9).map((srv, idx) => ({
+            id: `menu-server:${srv.id}`,
+            label: this.serverWindowTitle(srv),
+            type: "radio" as const,
+            checked: srv.id === activeServer?.id,
+            accelerator: `CommandOrControl+${idx + 1}`,
+            click: () => {
+              void this.switchServer(srv.id);
+            },
+          }))
+        : [
+            {
+              id: "menu-server:empty",
+              label: isZh ? "尚未配置服务器" : "No Servers Configured",
+              enabled: false,
+            },
+          ];
+
     const template: MenuItemConstructorOptions[] = [
       ...(isMac
         ? [
@@ -1590,6 +2550,7 @@ export class FDBaseDesktopApp {
               label: "FDBase",
               submenu: [
                 {
+                  id: "app-preferences",
                   label: prefsLabel,
                   accelerator: "CommandOrControl+,",
                   click: () => {
@@ -1597,6 +2558,7 @@ export class FDBaseDesktopApp {
                   },
                 },
                 {
+                  id: "app-switch-server",
                   label: switchLabel,
                   accelerator: "CommandOrControl+Shift+S",
                   click: () => {
@@ -1608,6 +2570,7 @@ export class FDBaseDesktopApp {
                 { role: "hideOthers" as const },
                 { type: "separator" as const },
                 {
+                  id: "app-quit",
                   label: quitMacLabel,
                   accelerator: "CommandOrControl+Q",
                   click: () => {
@@ -1623,6 +2586,7 @@ export class FDBaseDesktopApp {
               label: fileLabel,
               submenu: [
                 {
+                  id: "app-preferences",
                   label: prefsLabel,
                   accelerator: "CommandOrControl+,",
                   click: () => {
@@ -1630,6 +2594,7 @@ export class FDBaseDesktopApp {
                   },
                 },
                 {
+                  id: "app-switch-server",
                   label: switchLabel,
                   accelerator: "CommandOrControl+Shift+S",
                   click: () => {
@@ -1638,6 +2603,7 @@ export class FDBaseDesktopApp {
                 },
                 { type: "separator" as const },
                 {
+                  id: "app-quit",
                   label: quitLabel,
                   accelerator: "CommandOrControl+Q",
                   click: () => {
@@ -1649,7 +2615,159 @@ export class FDBaseDesktopApp {
             },
           ]),
       { role: "editMenu" },
-      { role: "viewMenu" },
+      {
+        id: "menu-view",
+        label: isZh ? "视图" : "View",
+        submenu: [
+          {
+            id: "view-reload",
+            label: isZh ? "重新加载" : "Reload",
+            accelerator: "CommandOrControl+R",
+            click: () => {
+              this.getActiveWebContents()?.reload?.();
+            },
+          },
+          {
+            id: "view-force-reload",
+            label: isZh ? "强制重新加载" : "Force Reload",
+            accelerator: "CommandOrControl+Shift+R",
+            click: () => {
+              this.getActiveWebContents()?.reloadIgnoringCache?.();
+            },
+          },
+          { type: "separator" as const },
+          {
+            id: "view-reset-zoom",
+            label: isZh ? "实际大小" : "Actual Size",
+            accelerator: "CommandOrControl+0",
+            click: () => {
+              this.applyZoomFactor(1);
+            },
+          },
+          {
+            id: "view-zoom-in",
+            label: isZh ? "放大" : "Zoom In",
+            accelerator: "CommandOrControl+=",
+            click: () => {
+              this.adjustZoom(0.1);
+            },
+          },
+          {
+            id: "view-zoom-out",
+            label: isZh ? "缩小" : "Zoom Out",
+            accelerator: "CommandOrControl+-",
+            click: () => {
+              this.adjustZoom(-0.1);
+            },
+          },
+          { type: "separator" as const },
+          {
+            id: "view-find",
+            label: isZh ? "在页面中查找…" : "Find in Page…",
+            accelerator: "CommandOrControl+F",
+            click: () => {
+              this.openFindBar();
+            },
+          },
+          {
+            id: "view-toggle-chrome",
+            label: isZh ? "切换顶部导航栏" : "Toggle Top Navigation Bar",
+            accelerator: "CommandOrControl+Shift+B",
+            click: () => {
+              const next = !this.getEffectiveShowTopChrome();
+              this.serverManager.setAppPreferences({ showTopChrome: next });
+              this.updateShellState({ showTopChrome: next });
+              this.syncActiveViewBounds();
+              this.broadcastChromeState();
+            },
+          },
+          { type: "separator" as const },
+          { role: "togglefullscreen" as const },
+          {
+            id: "view-devtools",
+            label: isZh ? "切换开发者工具" : "Toggle Developer Tools",
+            accelerator: isMac ? "Alt+Command+I" : "Control+Shift+I",
+            click: () => {
+              this.getActiveWebContents()?.toggleDevTools?.();
+            },
+          },
+        ],
+      },
+      {
+        id: "menu-history",
+        label: isZh ? "历史" : "History",
+        submenu: [
+          {
+            id: "history-back",
+            label: isZh ? "后退" : "Back",
+            accelerator: "CommandOrControl+[",
+            click: () => {
+              const wc = this.getActiveWebContents();
+              if (wc?.canGoBack?.()) {
+                wc.goBack?.();
+              }
+            },
+          },
+          {
+            id: "history-forward",
+            label: isZh ? "前进" : "Forward",
+            accelerator: "CommandOrControl+]",
+            click: () => {
+              const wc = this.getActiveWebContents();
+              if (wc?.canGoForward?.()) {
+                wc.goForward?.();
+              }
+            },
+          },
+          { type: "separator" as const },
+          {
+            id: "history-copy-url",
+            label: isZh ? "复制当前地址" : "Copy Current URL",
+            click: () => {
+              const currentUrl =
+                this.getActiveWebContents()?.getURL() || this.getActiveServerOrigin() || "";
+              if (currentUrl && isSafeExternalUrl(currentUrl)) {
+                this.electron.clipboard?.writeText(currentUrl);
+              }
+            },
+          },
+          {
+            id: "history-open-browser",
+            label: isZh ? "在系统浏览器中打开" : "Open in Browser",
+            click: () => {
+              const currentUrl =
+                this.getActiveWebContents()?.getURL() || this.getActiveServerOrigin() || "";
+              if (currentUrl && isSafeExternalUrl(currentUrl)) {
+                void this.electron.shell.openExternal(currentUrl);
+              }
+            },
+          },
+        ],
+      },
+      {
+        id: "menu-servers",
+        label: isZh ? "服务器" : "Servers",
+        submenu: [
+          {
+            id: "servers-open-launcher",
+            label: switchLabel,
+            accelerator: "CommandOrControl+L",
+            click: () => {
+              void this.openServerLauncher("/");
+            },
+          },
+          { type: "separator" as const },
+          ...serverQuickItems,
+          { type: "separator" as const },
+          {
+            id: "servers-export-diagnostics",
+            label: isZh ? "导出脱敏诊断报告…" : "Export Redacted Diagnostics…",
+            click: () => {
+              void this.exportDiagnosticsReport();
+            },
+          },
+        ],
+      },
       { role: "windowMenu" },
     ];
     try {
@@ -1699,6 +2817,21 @@ export class FDBaseDesktopApp {
         contentType = "text/html; charset=utf-8";
       } else if (cleanPath === "/launcher.js") {
         filePath = path.join(launcherDir, "launcher.js");
+        contentType = "application/javascript; charset=utf-8";
+      } else if (cleanPath === "/launcher.css") {
+        filePath = path.join(launcherDir, "launcher.css");
+        contentType = "text/css; charset=utf-8";
+      } else if (cleanPath === "/find" || cleanPath === "/find.html") {
+        filePath = path.join(launcherDir, "find.html");
+        contentType = "text/html; charset=utf-8";
+      } else if (cleanPath === "/find.js") {
+        filePath = path.join(launcherDir, "find.js");
+        contentType = "application/javascript; charset=utf-8";
+      } else if (cleanPath === "/chrome" || cleanPath === "/chrome.html") {
+        filePath = path.join(launcherDir, "chrome.html");
+        contentType = "text/html; charset=utf-8";
+      } else if (cleanPath === "/chrome.js") {
+        filePath = path.join(launcherDir, "chrome.js");
         contentType = "application/javascript; charset=utf-8";
       } else {
         return new Response("Not Found", { status: 404 });
@@ -1752,24 +2885,32 @@ export class FDBaseDesktopApp {
     return this.fetchImpl(url, init);
   }
 
-  private async probeServerWithPartition(serverIdOrUrl: string) {
+  private async probeServerWithPartition(
+    serverIdOrUrl: string,
+    options?: ProbeServerOptions,
+  ) {
+    const cleanOpts: ProbeServerOptions = {
+      ...(options?.pinnedCertSpkiSha256
+        ? { pinnedCertSpkiSha256: options.pinnedCertSpkiSha256 }
+        : {}),
+      ...(options?.force !== undefined ? { force: Boolean(options.force) } : {}),
+      ...(typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    };
     const matched =
       this.serverManager.getServer(serverIdOrUrl) ??
       this.serverManager.findServerByOrigin(serverIdOrUrl);
     if (!matched) {
-      return this.serverManager.probeServer(serverIdOrUrl);
+      return this.serverManager.probeServer(serverIdOrUrl, cleanOpts);
     }
     const partSession = this.electron.session?.fromPartition(serverPartitionForId(matched.id));
-    if (partSession?.fetch) {
+    if (partSession?.fetch && !cleanOpts.pinnedCertSpkiSha256) {
       const partFetch: FetchLike = (input, init) =>
         partSession.fetch!(typeof input === "string" ? input : input.toString(), init);
-      return this.serverManager.probeServer(matched.id, { fetchImpl: partFetch });
+      return this.serverManager.probeServer(matched.id, { ...cleanOpts, fetchImpl: partFetch });
     }
-    if (matched.pinnedCertSpkiSha256 && matched.url.startsWith("https://")) {
-      const pinnedFetch = createSpkiPinnedFetch(matched.url, matched.pinnedCertSpkiSha256);
-      return this.serverManager.probeServer(matched.id, { fetchImpl: pinnedFetch });
-    }
-    return this.serverManager.probeServer(matched.id);
+    return this.serverManager.probeServer(matched.id, cleanOpts);
   }
 
   private async fetchPairCodePreview(
@@ -1851,7 +2992,12 @@ export class FDBaseDesktopApp {
       getActiveSlots: () => this.harnessManager.getActiveRunIdsForServer(serverId).length,
       onStateChange: (next) => {
         this.wsStates.set(serverId, next);
+        this.recordDiagnosticEvent("info", "ws", `Server ${serverId} WS state -> ${next}`);
+        if (next === "connected") {
+          this.computeErrorByServer.delete(serverId);
+        }
         this.refreshTray();
+        this.broadcastChromeState();
         this.sendToServerView(
           serverId,
           IPC_CHANNELS.EVENT_COMPUTE_STATE,
@@ -1861,7 +3007,22 @@ export class FDBaseDesktopApp {
           void this.syncReplayer.replayPending(serverId);
         }
       },
+      onError: (info) => {
+        this.computeErrorByServer.set(serverId, info.code);
+        this.recordDiagnosticEvent(
+          "error",
+          "ws",
+          `Server ${serverId} WS error (${info.code}): ${info.message}`,
+        );
+        this.refreshTray();
+        this.broadcastChromeState();
+      },
       onAuthRevoked: (info) => {
+        this.recordDiagnosticEvent(
+          "warn",
+          "auth",
+          `Server ${serverId} auth revoked (${info.code}): ${info.reason}`,
+        );
         void this.handleServerAuthRevoked(serverId, info.code, info.reason);
       },
       onRunDispatch: async (params, signal, emitEvent) => {
@@ -2220,10 +3381,7 @@ export class FDBaseDesktopApp {
 
     this.electron.app.on("open-url", (event: ElectronEvent, url: string) => {
       event.preventDefault();
-      if (
-        (this.baseWindow && !this.baseWindow.isDestroyed()) ||
-        (this.mainWindow && !this.mainWindow.isDestroyed())
-      ) {
+      if (this.appReady) {
         void this.handleDeepLink(url);
       } else {
         this.pendingDeepLink = url;
@@ -2287,6 +3445,8 @@ export class FDBaseDesktopApp {
     if (this.baseWindow && !this.baseWindow.isDestroyed()) {
       this.baseWindow.setBackgroundColor(color);
       this.shellView?.setBackgroundColor?.(color);
+      this.chromeView?.setBackgroundColor?.(color);
+      this.findView?.setBackgroundColor?.(color);
       for (const view of this.serverViews.values()) {
         view.setBackgroundColor?.(color);
       }
@@ -2297,11 +3457,44 @@ export class FDBaseDesktopApp {
       };
       winWithBg.setBackgroundColor?.(color);
     }
+    this.broadcastChromeState();
   }
 
   private createTrayIcon(): NativeImageLike | string {
+    const platform = this.options.platform ?? process.platform;
+    if (platform === "darwin") {
+      const icon1x = defaultBuildAssetPath("trayTemplate.png");
+      const icon2x = defaultBuildAssetPath("trayTemplate@2x.png");
+      if (fs.existsSync(icon1x)) {
+        try {
+          if (this.electron.nativeImage.createFromBuffer) {
+            const img = this.electron.nativeImage.createFromBuffer(fs.readFileSync(icon1x), {
+              scaleFactor: 1,
+            });
+            if (img && !img.isEmpty()) {
+              if (fs.existsSync(icon2x)) {
+                img.addRepresentation?.({
+                  scaleFactor: 2,
+                  buffer: fs.readFileSync(icon2x),
+                });
+              }
+              img.setTemplateImage?.(true);
+              return img;
+            }
+          }
+          const img = this.electron.nativeImage.createFromPath(icon1x);
+          if (img && !img.isEmpty()) {
+            img.setTemplateImage?.(true);
+            return img;
+          }
+        } catch {
+          // Fall through to generic candidates.
+        }
+      }
+    }
+
     const candidates =
-      process.platform === "darwin"
+      platform === "darwin"
         ? [defaultBuildAssetPath("trayTemplate.png"), defaultBuildAssetPath("icon.png")]
         : [defaultBuildAssetPath("icon.png"), defaultBuildAssetPath("trayTemplate.png")];
 
@@ -2310,7 +3503,7 @@ export class FDBaseDesktopApp {
         try {
           const img = this.electron.nativeImage.createFromPath(candidate);
           if (img && !img.isEmpty()) {
-            if (process.platform === "darwin" && candidate.endsWith("trayTemplate.png")) {
+            if (platform === "darwin" && candidate.endsWith("trayTemplate.png")) {
               img.setTemplateImage?.(true);
             }
             return img;
@@ -2422,6 +3615,7 @@ export class FDBaseDesktopApp {
         const patch = (rawPatch && typeof rawPatch === "object" ? rawPatch : {}) as UpdateServerInput;
         const updated = this.serverManager.updateServer(cleanId, patch);
         this.attachPartitionTlsPinning(updated);
+        this.attachServerPartitionPermissions(updated);
         if (before && before.url !== updated.url) {
           const cachedView = this.serverViews.get(cleanId);
           if (cachedView) {
@@ -2441,7 +3635,9 @@ export class FDBaseDesktopApp {
             this.mainWindow.setTitle(title);
           }
         }
+        this.installApplicationMenu();
         this.refreshTray();
+        this.broadcastChromeState();
         return updated;
       },
     );
@@ -2462,15 +3658,62 @@ export class FDBaseDesktopApp {
       return this.switchServer(serverId.trim());
     });
 
-    this.electron.ipcMain.handle(IPC_CHANNELS.PROBE_SERVER, async (event, serverIdOrUrl) => {
-      assertShellSender(event);
-      if (typeof serverIdOrUrl !== "string" || !serverIdOrUrl.trim()) {
-        throw new Error("Invalid serverIdOrUrl");
-      }
-      const res = await this.probeServerWithPartition(serverIdOrUrl.trim());
-      this.refreshTray();
-      return res;
-    });
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.PROBE_SERVER,
+      async (event, serverIdOrUrl, rawOptions) => {
+        assertShellSender(event);
+        if (typeof serverIdOrUrl !== "string" || !serverIdOrUrl.trim()) {
+          throw new Error("Invalid serverIdOrUrl");
+        }
+        const options =
+          rawOptions && typeof rawOptions === "object"
+            ? (rawOptions as ProbeServerOptions)
+            : undefined;
+        const res = await this.probeServerWithPartition(serverIdOrUrl.trim(), options);
+        this.refreshTray();
+        return res;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.INSPECT_SERVER_CERT,
+      async (event, rawOrigin): Promise<ServerCertInspectionResult> => {
+        assertShellSender(event);
+        if (typeof rawOrigin !== "string" || !rawOrigin.trim()) {
+          throw new Error("Invalid origin");
+        }
+        const inspected = await inspectServerTlsCertificate(rawOrigin.trim());
+        this.recordDiagnosticEvent(
+          "info",
+          "tls",
+          `Inspected TLS certificate for ${inspected.origin} (selfSigned=${inspected.selfSigned})`,
+        );
+        return inspected;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.GET_SERVERS_COMPUTE_SUMMARY,
+      (event): ServerComputeSummaryIPC[] => {
+        assertShellSender(event);
+        return this.serverManager.listServers().map((srv) => {
+          const wsState = this.wsStates.get(srv.id) ?? "disconnected";
+          const computeEnabled =
+            this.computeEnabledByServer.get(srv.id) ?? this.wsClients.has(srv.id);
+          const bound = Boolean(this.serverManager.getNodeCredentials(srv.id));
+          const activeSlots = this.harnessManager.getActiveRunIdsForServer(srv.id).length;
+          const lastError = this.computeErrorByServer.get(srv.id);
+          return {
+            serverId: srv.id,
+            computeEnabled,
+            wsState,
+            bound,
+            activeSlots,
+            ...(lastError ? { lastError } : {}),
+          };
+        });
+      },
+    );
 
     this.electron.ipcMain.handle(SHELL_IPC_CHANNELS.DETECT_LOCAL_DEV_SERVERS, async (event) => {
       assertShellSender(event);
@@ -2481,6 +3724,23 @@ export class FDBaseDesktopApp {
       assertShellSender(event);
       return this.pendingPair;
     });
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.OPEN_PAIR_LINK,
+      async (event, rawFdbUrl): Promise<boolean> => {
+        assertShellSender(event);
+        if (typeof rawFdbUrl !== "string" || !rawFdbUrl.trim()) {
+          throw new Error("Invalid pairing link");
+        }
+        const trimmed = rawFdbUrl.trim();
+        const classified = classifyFDBDeepLink(trimmed);
+        if (classified.kind !== "pair") {
+          throw new Error("Only fdb://pair?... links are accepted");
+        }
+        await this.handleDeepLink(trimmed);
+        return true;
+      },
+    );
 
     this.electron.ipcMain.handle(SHELL_IPC_CHANNELS.CONFIRM_PAIR, async (event) => {
       assertShellSender(event);
@@ -2589,9 +3849,16 @@ export class FDBaseDesktopApp {
 
     this.electron.ipcMain.handle(
       SHELL_IPC_CHANNELS.DISCOVER_LOCAL_INTELLIGENCE,
-      async (event): Promise<LocalIntelligenceDiscoveryResult> => {
+      async (event, rawOptions): Promise<LocalIntelligenceDiscoveryResult> => {
         assertShellSender(event);
-        return this.computeNode.refreshLocalIntelligence();
+        const force = Boolean(
+          rawOptions &&
+            typeof rawOptions === "object" &&
+            (rawOptions as { force?: unknown }).force === true,
+        );
+        const result = await this.computeNode.refreshLocalIntelligence(force ? { force: true } : undefined);
+        this.refreshTray();
+        return result;
       },
     );
 
@@ -2659,12 +3926,170 @@ export class FDBaseDesktopApp {
           rawPatch && typeof rawPatch === "object" ? rawPatch : {}
         ) as DesktopAppPreferencesPatch;
         const updated = this.serverManager.setAppPreferences(patch);
+        const statePatch: { themeSource?: ThemeSourcePreference; showTopChrome?: boolean } = {};
+        if (updated.themeSource) {
+          statePatch.themeSource = updated.themeSource;
+          if (this.electron.nativeTheme) {
+            try {
+              this.electron.nativeTheme.themeSource = updated.themeSource;
+            } catch {
+              // Read-only mock nativeTheme in unit tests.
+            }
+          }
+        }
+        if (typeof updated.showTopChrome === "boolean") {
+          statePatch.showTopChrome = updated.showTopChrome;
+        }
+        if (Object.keys(statePatch).length > 0) {
+          this.updateShellState(statePatch);
+        }
+        this.syncWindowBackgroundColor();
+        this.syncActiveViewBounds();
+        this.broadcastChromeState();
         try {
           this.electron.app.setLoginItemSettings?.({ openAtLogin: updated.launchAtLogin });
         } catch {
           // Non-fatal on unsupported platforms.
         }
         return updated;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.GET_DIAGNOSTICS,
+      async (event): Promise<DesktopDiagnosticsSnapshot> => {
+        assertShellSender(event);
+        return this.buildDiagnosticsSnapshot();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.EXPORT_DIAGNOSTICS,
+      async (event): Promise<ExportDiagnosticsResult> => {
+        assertShellSender(event);
+        return this.exportDiagnosticsReport();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.OPEN_DATA_DIR,
+      async (event): Promise<boolean> => {
+        assertShellSender(event);
+        return this.openUserDataDir();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.REVEAL_PATH,
+      (event, rawTargetPath): boolean => {
+        assertShellSender(event);
+        if (typeof rawTargetPath !== "string" || !rawTargetPath.trim()) {
+          throw new Error("Invalid targetPath");
+        }
+        const cleanPath = path.resolve(rawTargetPath.trim());
+        if (!this.isRevealPathAllowed(cleanPath)) {
+          throw new Error("Path reveal rejected: path outside allowlist");
+        }
+        if (this.electron.shell.showItemInFolder) {
+          this.electron.shell.showItemInFolder(cleanPath);
+          return true;
+        }
+        return false;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.FIND_IN_PAGE,
+      (event, rawText, rawOptions): boolean => {
+        assertShellSender(event);
+        if (typeof rawText !== "string") {
+          throw new Error("Invalid search text");
+        }
+        const wc = this.getActiveWebContents();
+        if (!wc) {
+          return false;
+        }
+        const query = rawText;
+        this.lastFindQuery = query;
+        if (!query) {
+          wc.stopFindInPage?.("clearSelection");
+          return true;
+        }
+        const opts =
+          rawOptions && typeof rawOptions === "object"
+            ? (rawOptions as FindInPageOptions)
+            : undefined;
+        wc.findInPage?.(query, {
+          ...(opts?.forward !== undefined ? { forward: Boolean(opts.forward) } : {}),
+          ...(opts?.findNext !== undefined ? { findNext: Boolean(opts.findNext) } : {}),
+          ...(opts?.matchCase !== undefined ? { matchCase: Boolean(opts.matchCase) } : {}),
+        });
+        return true;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.STOP_FIND_IN_PAGE,
+      (event): boolean => {
+        assertShellSender(event);
+        this.closeFindBar();
+        return true;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.GET_CHROME_STATE,
+      (event): ChromeStateIPC => {
+        assertShellSender(event);
+        return this.buildChromeState();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.CHROME_ACTION,
+      async (event, rawInput): Promise<boolean> => {
+        assertShellSender(event);
+        if (!rawInput || typeof rawInput !== "object") {
+          throw new Error("Invalid chrome action");
+        }
+        const input = rawInput as ChromeActionInput;
+        const wc = this.getActiveWebContents();
+        switch (input.action) {
+          case "back":
+            if (wc?.canGoBack?.()) {
+              wc.goBack?.();
+              this.broadcastChromeState();
+              return true;
+            }
+            return false;
+          case "forward":
+            if (wc?.canGoForward?.()) {
+              wc.goForward?.();
+              this.broadcastChromeState();
+              return true;
+            }
+            return false;
+          case "reload":
+            wc?.reload?.();
+            return true;
+          case "force-reload":
+            wc?.reloadIgnoringCache?.();
+            return true;
+          case "open-launcher":
+            return this.openServerLauncher("/");
+          case "open-prefs":
+            return this.openServerLauncher("/preferences");
+          case "open-find":
+            return this.openFindBar();
+          case "switch-server":
+            if (typeof input.serverId === "string" && input.serverId.trim()) {
+              await this.switchServer(input.serverId.trim());
+              return true;
+            }
+            return false;
+          default:
+            throw new Error(`Unsupported chrome action: ${String((input as { action?: unknown }).action)}`);
+        }
       },
     );
 
@@ -3307,15 +4732,253 @@ export class FDBaseDesktopApp {
     return false;
   }
 
+  async buildDiagnosticsSnapshot(): Promise<DesktopDiagnosticsSnapshot> {
+    const active = this.serverManager.getActiveServer();
+    const discovery = this.computeNode.getLastDiscovery();
+    const syncDiag = await this.syncReplayer.getDiagnostics().catch(() => null);
+    const envDiag = getLoginShellEnvDiagnostics();
+
+    const recentEvents: DiagnosticEventEntry[] = [...this.diagnosticEvents];
+    if (envDiag?.degraded) {
+      recentEvents.push({
+        timestamp: envDiag.resolvedAt,
+        level: "warn",
+        category: "env-path",
+        message: `Login shell PATH resolution degraded (${envDiag.resolvedFrom}, entries=${envDiag.pathEntryCount})`,
+      });
+    }
+    if (syncDiag && syncDiag.pendingSpools > 0) {
+      recentEvents.push({
+        timestamp: new Date().toISOString(),
+        level: "info",
+        category: "sync-replayer",
+        message: `Pending local run spools: ${syncDiag.pendingSpools} (${syncDiag.totalPendingBytes} bytes)`,
+      });
+    }
+
+    return {
+      generatedAt: new Date().toISOString(),
+      app: {
+        version: DESKTOP_VERSION,
+        platform: this.options.platform ?? process.platform,
+        arch: process.arch,
+        ...(process.versions.electron ? { electronVersion: process.versions.electron } : {}),
+        nodeVersion: process.version,
+        hostname: os.hostname(),
+        deviceId: this.deviceId,
+        userDataDir: this.userDataDir,
+        locale: this.electron.app.getLocale?.() ?? "en",
+        themeSource: this.getEffectiveThemeSource(),
+        shouldUseDarkColors: this.electron.nativeTheme?.shouldUseDarkColors ?? false,
+        showTopChrome: this.getEffectiveShowTopChrome(),
+        zoomFactor: this.shellState.zoomFactor,
+      },
+      activeServerId: active?.id ?? null,
+      servers: this.serverManager.listServers().map((srv) => {
+        const wsClient = this.wsClients.get(srv.id);
+        const wsDiag = wsClient?.getDiagnostics();
+        const wsState = this.wsStates.get(srv.id) ?? "disconnected";
+        const computeEnabled =
+          this.computeEnabledByServer.get(srv.id) ?? this.wsClients.has(srv.id);
+        const bound = Boolean(this.serverManager.getNodeCredentials(srv.id));
+        const activeSlots = this.harnessManager.getActiveRunIdsForServer(srv.id).length;
+        const lastError = this.computeErrorByServer.get(srv.id) ?? wsDiag?.lastError;
+        return {
+          id: srv.id,
+          name: srv.name,
+          ...(srv.alias ? { alias: srv.alias } : {}),
+          url: srv.url,
+          ...(srv.envColor ? { envColor: srv.envColor } : {}),
+          trustLevel: srv.trustLevel,
+          hasPinnedCert: Boolean(srv.pinnedCertSpkiSha256),
+          bound,
+          computeEnabled,
+          wsState,
+          activeSlots,
+          ...(srv.serverVersion ? { serverVersion: srv.serverVersion } : {}),
+          ...(lastError ? { lastError: sanitizeDiagnosticMessage(lastError) } : {}),
+        };
+      }),
+      discovery: {
+        discoveredAt: discovery?.discovered_at ?? null,
+        availableCliCount: discovery
+          ? discovery.cli_agents.filter((a) => a.available).length
+          : 0,
+        readyCliCount: discovery
+          ? discovery.cli_agents.filter((a) => a.available && a.auth_ready).length
+          : 0,
+        onlineModelServers: discovery
+          ? discovery.local_models
+              .filter((m) => m.status === "online")
+              .map((m) => ({
+                engine: m.engine,
+                baseUrl: m.base_url,
+                modelCount: m.models.length,
+                ...(m.latency_ms !== undefined ? { latencyMs: m.latency_ms } : {}),
+              }))
+          : [],
+      },
+      recentEvents,
+    };
+  }
+
+  private async exportDiagnosticsReport(): Promise<ExportDiagnosticsResult> {
+    if (!this.electron.dialog?.showSaveDialog) {
+      return { canceled: true };
+    }
+    const isZh = this.isZhLocale();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const saveOpts = {
+      title: isZh ? "导出脱敏诊断报告" : "Export Redacted Diagnostics",
+      defaultPath: path.join(os.homedir(), `fdbase-desktop-diagnostics-${dateStamp}.json`),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    };
+    const parentWin =
+      this.baseWindow && !this.baseWindow.isDestroyed()
+        ? this.baseWindow
+        : this.mainWindow && !this.mainWindow.isDestroyed()
+          ? this.mainWindow
+          : null;
+    const result = parentWin
+      ? await this.electron.dialog.showSaveDialog(parentWin, saveOpts)
+      : await this.electron.dialog.showSaveDialog(saveOpts);
+    if (result.canceled || !result.filePath) {
+      return { canceled: true };
+    }
+    const snapshot = await this.buildDiagnosticsSnapshot();
+    fs.writeFileSync(result.filePath, `${JSON.stringify(snapshot, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return { canceled: false, filePath: result.filePath };
+  }
+
+  private async openUserDataDir(): Promise<boolean> {
+    if (!this.electron.shell.openPath) {
+      return false;
+    }
+    fs.mkdirSync(this.userDataDir, { recursive: true, mode: 0o700 });
+    const errMsg = await this.electron.shell.openPath(this.userDataDir);
+    return errMsg === "";
+  }
+
+  private isRevealPathAllowed(resolvedTarget: string): boolean {
+    const canonicalTarget = (() => {
+      try {
+        return fs.realpathSync(resolvedTarget);
+      } catch {
+        return path.resolve(resolvedTarget);
+      }
+    })();
+
+    const matchesOrInside = (allowedBase: string): boolean => {
+      const canonicalBase = (() => {
+        try {
+          return fs.realpathSync(allowedBase);
+        } catch {
+          return path.resolve(allowedBase);
+        }
+      })();
+      return (
+        canonicalTarget === canonicalBase ||
+        canonicalTarget.startsWith(canonicalBase + path.sep)
+      );
+    };
+
+    // 1. Any configured server's allowedRoots
+    for (const srv of this.serverManager.listServers()) {
+      for (const root of this.serverManager.getServerAllowedRoots(srv.id)) {
+        if (matchesOrInside(root)) {
+          return true;
+        }
+      }
+    }
+
+    // 2. Known Companion CLI target config paths & ~/.fdbase/ metadata files
+    for (const spec of COMPANION_TARGET_SPECS) {
+      const configFullPath = path.resolve(this.effectiveHomeDir, spec.configRelativePath);
+      if (canonicalTarget === configFullPath || canonicalTarget === path.dirname(configFullPath)) {
+        return true;
+      }
+    }
+    const fdbaseMetaDir = path.resolve(this.effectiveHomeDir, ".fdbase");
+    if (
+      canonicalTarget === path.join(fdbaseMetaDir, "desktop-active.json") ||
+      canonicalTarget === path.join(fdbaseMetaDir, "SKILL.md")
+    ) {
+      return true;
+    }
+
+    // 3. Desktop app data directory itself (and non-secret config files directly inside it)
+    const canonicalDataDir = (() => {
+      try {
+        return fs.realpathSync(this.userDataDir);
+      } catch {
+        return path.resolve(this.userDataDir);
+      }
+    })();
+    if (
+      canonicalTarget === canonicalDataDir ||
+      canonicalTarget === path.join(canonicalDataDir, "servers.json") ||
+      canonicalTarget === path.join(canonicalDataDir, "shell-state.json")
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  private getTrayDiscoverySummary(): TrayDiscoverySummary | undefined {
+    const discovery = this.computeNode.getLastDiscovery();
+    if (!discovery) {
+      return undefined;
+    }
+    const availableCliCount = discovery.cli_agents.filter((a) => a.available).length;
+    const readyCliCount = discovery.cli_agents.filter(
+      (a) => a.available && a.auth_ready,
+    ).length;
+    const onlineServers = discovery.local_models.filter((m) => m.status === "online");
+    const onlineModelCount = onlineServers.reduce((acc, m) => acc + m.models.length, 0);
+    const primary = onlineServers[0];
+    const isZh = this.isZhLocale();
+    const engineDisplayName = (engine: string): string => {
+      switch (engine) {
+        case "ollama":
+          return "Ollama";
+        case "lm_studio":
+          return "LM Studio";
+        case "vllm":
+          return "vLLM";
+        case "mlx":
+          return "MLX";
+        default:
+          return engine;
+      }
+    };
+    const primaryModelLabel = primary
+      ? isZh
+        ? `${engineDisplayName(primary.engine)}（${primary.models.length} 个模型）`
+        : `${engineDisplayName(primary.engine)} (${primary.models.length} model${primary.models.length === 1 ? "" : "s"})`
+      : undefined;
+    return {
+      availableCliCount,
+      readyCliCount,
+      onlineModelCount,
+      ...(primaryModelLabel ? { primaryModelLabel } : {}),
+    };
+  }
+
   private getTrayState() {
     const active = this.serverManager.getActiveServer();
     const locale = this.electron.app.getLocale?.();
+    const discoverySummary = this.getTrayDiscoverySummary();
     return {
       brandName: active?.brandName || this.options.brandName || "FDBase",
       servers: this.serverManager.listServers(),
       activeServerId: active?.id ?? null,
       computeNode: this.getComputeSnapshotForServer(active?.id ?? null),
       ...(locale ? { locale } : {}),
+      ...(discoverySummary ? { discoverySummary } : {}),
     };
   }
 
@@ -3332,134 +4995,6 @@ export class FDBaseDesktopApp {
       this.sendToServerView(active.id, IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE, snapshot);
     }
   }
-}
-
-/**
- * Creates a strict single-origin `FetchLike` that verifies the server's leaf X.509 SPKI SHA-256
- * fingerprint against `expectedFingerprint` (used for self-signed server probes & `fdb://pair` preview
- * when Electron partition `session.fetch` is not yet attached).
- */
-export function createSpkiPinnedFetch(expectedOrigin: string, expectedFingerprint: string): FetchLike {
-  const canonicalOrigin = new URL(expectedOrigin).origin;
-  const expectedFp = normalizeSpkiFingerprint(expectedFingerprint);
-
-  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" || parsed.origin !== canonicalOrigin) {
-      return Promise.reject(
-        new Error(`Pinned fetch rejected URL outside ${canonicalOrigin}`),
-      );
-    }
-
-    return new Promise<Response>((resolve, reject) => {
-      const reqHeaders: Record<string, string> = {};
-      if (init?.headers) {
-        if (init.headers instanceof Headers) {
-          init.headers.forEach((v, k) => {
-            reqHeaders[k] = v;
-          });
-        } else if (Array.isArray(init.headers)) {
-          for (const [k, v] of init.headers) {
-            reqHeaders[k] = v;
-          }
-        } else {
-          for (const [k, v] of Object.entries(init.headers)) {
-            if (typeof v === "string") {
-              reqHeaders[k] = v;
-            }
-          }
-        }
-      }
-
-      const verifyPeerSocket = (sock: unknown): boolean => {
-        const tlsSock = sock as {
-          getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer };
-        } | null;
-        const peerCert = tlsSock?.getPeerCertificate?.(true);
-        if (!peerCert?.raw) {
-          return false;
-        }
-        return computeCertSpkiSha256(peerCert.raw) === expectedFp;
-      };
-
-      const req = https.request(
-        {
-          protocol: parsed.protocol,
-          hostname: parsed.hostname,
-          port: parsed.port || 443,
-          path: `${parsed.pathname}${parsed.search}`,
-          method: init?.method || "GET",
-          headers: reqHeaders,
-          agent: false,
-          // Self-signed chains are explicitly verified against leaf SPKI SHA-256 below.
-          rejectUnauthorized: false,
-        },
-        (res) => {
-          if (!verifyPeerSocket(res.socket)) {
-            res.destroy();
-            reject(new Error("TLS SPKI fingerprint mismatch"));
-            return;
-          }
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer | string) => {
-            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-          });
-          res.on("end", () => {
-            const rawBody = Buffer.concat(chunks);
-            const headers = new Headers();
-            for (const [k, v] of Object.entries(res.headers)) {
-              if (typeof v === "string") {
-                headers.set(k, v);
-              } else if (Array.isArray(v)) {
-                headers.set(k, v.join(", "));
-              }
-            }
-            resolve(
-              new Response(rawBody, {
-                status: res.statusCode ?? 500,
-                statusText: res.statusMessage ?? "",
-                headers,
-              }),
-            );
-          });
-        },
-      );
-
-      req.on("socket", (socket) => {
-        socket.once("secureConnect", () => {
-          if (!verifyPeerSocket(socket)) {
-            req.destroy(new Error("TLS SPKI fingerprint mismatch"));
-          }
-        });
-      });
-
-      const onAbort = () => {
-        const abortErr = new Error("Request aborted");
-        abortErr.name = "AbortError";
-        req.destroy(abortErr);
-      };
-      if (init?.signal) {
-        if (init.signal.aborted) {
-          onAbort();
-          return;
-        }
-        init.signal.addEventListener("abort", onAbort, { once: true });
-        req.once("close", () => {
-          init.signal?.removeEventListener("abort", onAbort);
-        });
-      }
-
-      req.on("error", reject);
-
-      if (typeof init?.body === "string") {
-        req.write(init.body);
-      } else if (init?.body instanceof Uint8Array) {
-        req.write(Buffer.from(init.body));
-      }
-      req.end();
-    });
-  };
 }
 
 function sanitizeToolGroupsPatchInput(rawPatch: unknown): LocalCapabilitiesPatch {
@@ -3677,6 +5212,8 @@ export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> 
     Tray: electron.Tray,
     nativeImage: electron.nativeImage,
     nativeTheme: electron.nativeTheme,
+    screen: electron.screen,
+    clipboard: electron.clipboard,
     safeStorage: electron.safeStorage,
     shell: electron.shell,
     ipcMain: electron.ipcMain as unknown as ElectronRuntimeLike["ipcMain"],

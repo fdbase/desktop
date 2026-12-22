@@ -451,37 +451,64 @@ export function writeJsonLine(stream: Writable | null | undefined, payload: unkn
   }
 }
 
+export const MAX_NDJSON_LINE_BYTES = 8 * 1024 * 1024; // 8 MiB single-line OOM guard
+
 /**
  * Incrementally decodes UTF-8 NDJSON lines from a Readable stream, handling
- * split chunks and CRLF endings without corrupting multi-byte characters.
+ * split chunks and CRLF endings without corrupting multi-byte characters, and
+ * enforcing an 8 MiB single-line ceiling to prevent main-process OOM.
  */
 export function attachLineReader(
   stream: Readable | null | undefined,
   onLine: (line: string) => void,
+  options: { readonly maxLineBytes?: number } = {},
 ): void {
   if (!stream) {
     return;
   }
+  const maxLineBytes = Math.max(1024, Math.floor(options.maxLineBytes ?? MAX_NDJSON_LINE_BYTES));
   stream.setEncoding("utf8");
   let buffer = "";
+  let droppingOversizedLine = false;
 
   stream.on("data", (chunk: string | Buffer) => {
-    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (droppingOversizedLine) {
+      const nl = text.indexOf("\n");
+      if (nl === -1) {
+        return;
+      }
+      droppingOversizedLine = false;
+      buffer = text.slice(nl + 1);
+    } else {
+      buffer += text;
+    }
+
     let newlineIdx = buffer.indexOf("\n");
     while (newlineIdx !== -1) {
       const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
       buffer = buffer.slice(newlineIdx + 1);
-      if (line.length > 0) {
+      if (line.length > 0 && Buffer.byteLength(line, "utf8") <= maxLineBytes) {
         onLine(line);
       }
       newlineIdx = buffer.indexOf("\n");
     }
+
+    if (Buffer.byteLength(buffer, "utf8") > maxLineBytes) {
+      buffer = "";
+      droppingOversizedLine = true;
+    }
   });
 
   stream.on("end", () => {
+    if (droppingOversizedLine) {
+      droppingOversizedLine = false;
+      buffer = "";
+      return;
+    }
     const trailing = buffer.replace(/\r$/, "").trim();
     buffer = "";
-    if (trailing.length > 0) {
+    if (trailing.length > 0 && Buffer.byteLength(trailing, "utf8") <= maxLineBytes) {
       onLine(trailing);
     }
   });

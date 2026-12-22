@@ -182,6 +182,24 @@ export interface PendingSpoolEntry {
   readonly sizeBytes: number;
 }
 
+export interface SpoolRunMetadata {
+  readonly conversationId?: string;
+  readonly leaseEpoch?: number;
+  readonly externalMessageId?: string;
+  readonly billingMode?: string;
+}
+
+const SPOOL_META_MARKER = "__fdbase_spool_meta";
+
+function isSpoolMetaRecord(value: unknown): value is { [SPOOL_META_MARKER]: true } & SpoolRunMetadata {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    (value as Record<string, unknown>)[SPOOL_META_MARKER] === true
+  );
+}
+
 function assertSafeSpoolSegment(label: string, value: string): string {
   const trimmed = value.trim();
   if (!trimmed || trimmed === "." || trimmed === ".." || !SAFE_SEGMENT_RE.test(trimmed)) {
@@ -201,6 +219,8 @@ function assertSafeSpoolSegment(label: string, value: string): string {
 export class TransientRunSpool {
   readonly spoolDir: string;
   readonly maxBytes: number;
+  private readonly writeChains = new Map<string, Promise<unknown>>();
+  private readonly acknowledgedKeys = new Set<string>();
 
   constructor(options: TransientRunSpoolOptions) {
     if (!options.spoolDir || !options.spoolDir.trim()) {
@@ -210,39 +230,59 @@ export class TransientRunSpool {
     this.maxBytes = Math.max(1024, Math.floor(options.maxBytes ?? DEFAULT_SPOOL_MAX_BYTES));
   }
 
+  private spoolKey(serverId: string, runId: string): string {
+    return `${assertSafeSpoolSegment("serverId", serverId)}::${assertSafeSpoolSegment("runId", runId)}`;
+  }
+
+  private enqueue<T>(key: string, op: () => Promise<T>): Promise<T> {
+    const prev = this.writeChains.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(op);
+    this.writeChains.set(key, next);
+    next
+      .finally(() => {
+        if (this.writeChains.get(key) === next) {
+          this.writeChains.delete(key);
+        }
+      })
+      .catch(() => {});
+    return next;
+  }
+
   getSpoolPath(serverId: string, runId: string): string {
     const safeServer = assertSafeSpoolSegment("serverId", serverId);
     const safeRun = assertSafeSpoolSegment("runId", runId);
     return path.join(this.spoolDir, safeServer, `${safeRun}.ndjson`);
   }
 
-  async append(serverId: string, runId: string, event: LocalHarnessEvent): Promise<number> {
+  /**
+   * Persists lightweight run header metadata (`leaseEpoch`, `externalMessageId`, `billingMode`,
+   * `conversationId`) as the first NDJSON record so crash-recovery replay preserves exact server leases.
+   */
+  async writeHeader(serverId: string, runId: string, meta: SpoolRunMetadata): Promise<void> {
+    const key = this.spoolKey(serverId, runId);
+    this.acknowledgedKeys.delete(key);
     const filePath = this.getSpoolPath(serverId, runId);
-    const dirPath = path.dirname(filePath);
-    const line = `${JSON.stringify(event)}\n`;
-    const lineBytes = Buffer.byteLength(line, "utf8");
-
-    await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
-
-    let currentSize = 0;
-    try {
-      const stat = await fs.promises.stat(filePath);
-      currentSize = stat.size;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
+    await this.enqueue(key, async () => {
+      if (this.acknowledgedKeys.has(key)) {
+        return;
       }
-    }
+      const headerPayload: Record<string, unknown> = {
+        [SPOOL_META_MARKER]: true,
+        ...(meta.conversationId ? { conversationId: meta.conversationId } : {}),
+        ...(typeof meta.leaseEpoch === "number" && Number.isFinite(meta.leaseEpoch)
+          ? { leaseEpoch: Math.max(1, Math.floor(meta.leaseEpoch)) }
+          : {}),
+        ...(meta.externalMessageId ? { externalMessageId: meta.externalMessageId } : {}),
+        ...(meta.billingMode ? { billingMode: meta.billingMode } : {}),
+      };
+      const line = `${JSON.stringify(headerPayload)}\n`;
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      await fs.promises.appendFile(filePath, line, { encoding: "utf8", mode: 0o600 });
+    });
+  }
 
-    if (currentSize + lineBytes > this.maxBytes) {
-      throw new LocalHarnessError(
-        "SPOOL_LIMIT_EXCEEDED",
-        `Transient spool for run "${runId}" exceeded ${this.maxBytes} byte limit`,
-      );
-    }
-
-    await fs.promises.appendFile(filePath, line, { encoding: "utf8", mode: 0o600 });
-    return currentSize + lineBytes;
+  async append(serverId: string, runId: string, event: LocalHarnessEvent): Promise<number> {
+    return this.appendBatch(serverId, runId, [event]);
   }
 
   async appendBatch(
@@ -253,88 +293,126 @@ export class TransientRunSpool {
     if (events.length === 0) {
       return 0;
     }
+    const key = this.spoolKey(serverId, runId);
     const filePath = this.getSpoolPath(serverId, runId);
     const dirPath = path.dirname(filePath);
     const payload = events.map((ev) => JSON.stringify(ev)).join("\n") + "\n";
     const payloadBytes = Buffer.byteLength(payload, "utf8");
 
-    await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
-
-    let currentSize = 0;
-    try {
-      const stat = await fs.promises.stat(filePath);
-      currentSize = stat.size;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
+    return this.enqueue(key, async () => {
+      // Tombstone guard: never recreate an already-acknowledged spool file from a delayed batch.
+      if (this.acknowledgedKeys.has(key)) {
+        return 0;
       }
-    }
+      await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
 
-    if (currentSize + payloadBytes > this.maxBytes) {
-      throw new LocalHarnessError(
-        "SPOOL_LIMIT_EXCEEDED",
-        `Transient spool for run "${runId}" exceeded ${this.maxBytes} byte limit`,
-      );
-    }
+      let currentSize = 0;
+      try {
+        const stat = await fs.promises.stat(filePath);
+        currentSize = stat.size;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
 
-    await fs.promises.appendFile(filePath, payload, { encoding: "utf8", mode: 0o600 });
-    return currentSize + payloadBytes;
+      if (currentSize + payloadBytes > this.maxBytes) {
+        throw new LocalHarnessError(
+          "SPOOL_LIMIT_EXCEEDED",
+          `Transient spool for run "${runId}" exceeded ${this.maxBytes} byte limit`,
+        );
+      }
+
+      await fs.promises.appendFile(filePath, payload, { encoding: "utf8", mode: 0o600 });
+      return currentSize + payloadBytes;
+    });
   }
 
-  async readAll(serverId: string, runId: string): Promise<LocalHarnessEvent[]> {
+  async readAllWithMeta(
+    serverId: string,
+    runId: string,
+  ): Promise<{ readonly events: LocalHarnessEvent[]; readonly meta: SpoolRunMetadata }> {
     const filePath = this.getSpoolPath(serverId, runId);
     let raw: string;
     try {
       raw = await fs.promises.readFile(filePath, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return [];
+        return { events: [], meta: {} };
       }
       throw err;
     }
 
     const events: LocalHarnessEvent[] = [];
+    let meta: SpoolRunMetadata = {};
     for (const line of raw.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
       }
       try {
-        events.push(JSON.parse(trimmed) as LocalHarnessEvent);
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isSpoolMetaRecord(parsed)) {
+          meta = {
+            ...(parsed.conversationId ? { conversationId: parsed.conversationId } : {}),
+            ...(typeof parsed.leaseEpoch === "number" ? { leaseEpoch: parsed.leaseEpoch } : {}),
+            ...(parsed.externalMessageId ? { externalMessageId: parsed.externalMessageId } : {}),
+            ...(parsed.billingMode ? { billingMode: parsed.billingMode } : {}),
+          };
+          continue;
+        }
+        events.push(parsed as LocalHarnessEvent);
       } catch {
         // Ignore truncated trailing line on crash recovery.
       }
     }
+    return { events, meta };
+  }
+
+  async readAll(serverId: string, runId: string): Promise<LocalHarnessEvent[]> {
+    const { events } = await this.readAllWithMeta(serverId, runId);
     return events;
   }
 
   /**
-   * Immediately unlinks the transient spool file once remote persistence ACK arrives.
+   * Immediately marks the run acknowledged (blocking delayed appends from recreating
+   * the file), drains any queued write, and unlinks the transient spool file.
    */
   async acknowledge(serverId: string, runId: string): Promise<boolean> {
+    const key = this.spoolKey(serverId, runId);
+    this.acknowledgedKeys.add(key);
+    if (this.acknowledgedKeys.size > 2048) {
+      const oldest = this.acknowledgedKeys.values().next().value;
+      if (oldest) {
+        this.acknowledgedKeys.delete(oldest);
+      }
+    }
     const filePath = this.getSpoolPath(serverId, runId);
-    let removed = false;
-    try {
-      await fs.promises.unlink(filePath);
-      removed = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
 
-    // Best-effort cleanup of empty server directory.
-    try {
-      const serverDir = path.dirname(filePath);
-      const remaining = await fs.promises.readdir(serverDir);
-      if (remaining.length === 0) {
-        await fs.promises.rmdir(serverDir);
+    return this.enqueue(key, async () => {
+      let removed = false;
+      try {
+        await fs.promises.unlink(filePath);
+        removed = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
       }
-    } catch {
-      // Ignore cleanup race.
-    }
 
-    return removed;
+      // Best-effort cleanup of empty server directory.
+      try {
+        const serverDir = path.dirname(filePath);
+        const remaining = await fs.promises.readdir(serverDir);
+        if (remaining.length === 0) {
+          await fs.promises.rmdir(serverDir);
+        }
+      } catch {
+        // Ignore cleanup race.
+      }
+
+      return removed;
+    });
   }
 
   async listPending(serverId?: string): Promise<PendingSpoolEntry[]> {

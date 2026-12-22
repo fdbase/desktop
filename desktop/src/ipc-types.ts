@@ -171,12 +171,164 @@ export interface OidcLoginResult {
   readonly error?: string;
 }
 
+export type ThemeSourcePreference = "system" | "light" | "dark";
+
 export interface DesktopAppPreferences {
   readonly launchAtLogin: boolean;
   readonly minimizeToTray: boolean;
+  readonly themeSource?: ThemeSourcePreference;
+  readonly showTopChrome?: boolean;
 }
 
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
+
+export interface ServerCertInspectionResult {
+  readonly origin: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly subject: string;
+  readonly issuer: string;
+  readonly subjectAltName?: string;
+  readonly validFrom: string;
+  readonly validTo: string;
+  readonly fingerprint256: string;
+  readonly spkiSha256: string;
+  readonly selfSigned: boolean;
+  readonly hostnameMatch: boolean;
+}
+
+export interface ProbeServerOptions {
+  readonly pinnedCertSpkiSha256?: string;
+  readonly force?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface ServerComputeSummaryIPC {
+  readonly serverId: string;
+  readonly computeEnabled: boolean;
+  readonly wsState: "disconnected" | "connecting" | "connected" | "backoff" | "closing";
+  readonly bound: boolean;
+  readonly activeSlots: number;
+  readonly lastError?: string;
+}
+
+export interface DiagnosticEventEntry {
+  readonly timestamp: string;
+  readonly level: "info" | "warn" | "error";
+  readonly category: string;
+  readonly message: string;
+}
+
+export interface DesktopDiagnosticsSnapshot {
+  readonly generatedAt: string;
+  readonly app: {
+    readonly version: string;
+    readonly platform: string;
+    readonly arch: string;
+    readonly electronVersion?: string;
+    readonly nodeVersion: string;
+    readonly hostname: string;
+    readonly deviceId: string;
+    readonly userDataDir: string;
+    readonly locale: string;
+    readonly themeSource: ThemeSourcePreference;
+    readonly shouldUseDarkColors: boolean;
+    readonly showTopChrome: boolean;
+    readonly zoomFactor: number;
+  };
+  readonly activeServerId: string | null;
+  readonly servers: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly alias?: string;
+    readonly url: string;
+    readonly envColor?: ServerEnvColor;
+    readonly trustLevel: ServerTrustLevel;
+    readonly hasPinnedCert: boolean;
+    readonly bound: boolean;
+    readonly computeEnabled: boolean;
+    readonly wsState: "disconnected" | "connecting" | "connected" | "backoff" | "closing";
+    readonly activeSlots: number;
+    readonly serverVersion?: string;
+    readonly lastError?: string;
+  }[];
+  readonly discovery: {
+    readonly discoveredAt: string | null;
+    readonly availableCliCount: number;
+    readonly readyCliCount: number;
+    readonly onlineModelServers: readonly {
+      readonly engine: string;
+      readonly baseUrl: string;
+      readonly modelCount: number;
+      readonly latencyMs?: number;
+    }[];
+  };
+  readonly recentEvents: readonly DiagnosticEventEntry[];
+}
+
+export interface ExportDiagnosticsResult {
+  readonly canceled: boolean;
+  readonly filePath?: string;
+}
+
+export interface FindInPageOptions {
+  readonly forward?: boolean;
+  readonly findNext?: boolean;
+  readonly matchCase?: boolean;
+}
+
+export interface FindInPageResultIPC {
+  readonly activeMatchOrdinal: number;
+  readonly matches: number;
+  readonly finalUpdate: boolean;
+}
+
+export interface FindFocusEventIPC {
+  readonly lastQuery?: string;
+  readonly themeSource: ThemeSourcePreference;
+  readonly shouldUseDarkColors: boolean;
+  readonly locale: string;
+}
+
+export type ChromeActionKind =
+  | "back"
+  | "forward"
+  | "reload"
+  | "force-reload"
+  | "open-launcher"
+  | "open-prefs"
+  | "open-find"
+  | "switch-server";
+
+export interface ChromeActionInput {
+  readonly action: ChromeActionKind;
+  readonly serverId?: string;
+}
+
+export interface ChromeStateIPC {
+  readonly serverId: string | null;
+  readonly serverTitle: string;
+  readonly serverOrigin: string | null;
+  readonly envColor?: ServerEnvColor;
+  readonly hasPinnedCert: boolean;
+  readonly canGoBack: boolean;
+  readonly canGoForward: boolean;
+  readonly isLoading: boolean;
+  readonly computeEnabled: boolean;
+  readonly wsState: "disconnected" | "connecting" | "connected" | "backoff" | "closing";
+  readonly activeSlots: number;
+  readonly themeSource: ThemeSourcePreference;
+  readonly shouldUseDarkColors: boolean;
+  readonly locale: string;
+  readonly platform: string;
+}
+
+export type ShellRoutePath = "/" | "/confirm-pair" | "/offline" | "/preferences";
+
+export interface ShellRouteEventIPC {
+  readonly path: ShellRoutePath;
+  readonly tab?: string;
+}
 
 export interface ServerCapabilitiesConfigIPC {
   readonly serverId: string;

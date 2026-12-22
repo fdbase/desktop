@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it, beforeEach } from "node:test";
 import {
   clearLoginShellEnvCache,
+  DEFAULT_FALLBACK_PATH_ENTRIES,
   DEFAULT_LOGIN_SHELL_TIMEOUT_MS,
+  discoverDynamicToolchainPathEntries,
+  getLoginShellEnvDiagnostics,
   mergePathEntries,
   parseSentinelEnvOutput,
   resolveLoginShellEnv,
@@ -194,5 +200,62 @@ describe("env-path: resolveLoginShellEnv", () => {
     assert.equal(parts[1], "/custom/a");
     assert.equal(parts[2], "/usr/bin");
     assert.equal(parts.filter((p) => p === "/opt/homebrew/bin").length, 1);
+  });
+
+  it("falls back to non-interactive login shell (-l -c) when interactive shell (-i -l -c) times out", async () => {
+    const calls: Array<readonly string[]> = [];
+    const fallbackExec: ShellEnvExecutor = async (_shell, args) => {
+      calls.push(args);
+      if (args.includes("-i")) {
+        throw new Error("ETIMEDOUT: interactive zsh hung on oh-my-zsh");
+      }
+      const start = "__FDBASE_SHELL_ENV_START_test-uuid-2__";
+      const end = "__FDBASE_SHELL_ENV_END_test-uuid-2__";
+      return {
+        stdout: `${start}PATH=/opt/homebrew/bin:/Users/dev/custom-zprofile/bin:/usr/bin${end}`,
+        stderr: "",
+      };
+    };
+
+    const resolved = await resolveLoginShellEnv({
+      platform: "darwin",
+      homeDir: "/Users/dev",
+      baseEnv: { SHELL: "/bin/zsh", PATH: "/usr/bin:/bin" },
+      sentinelUuid: "test-uuid-2",
+      execShellImpl: fallbackExec,
+    });
+
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0]!.slice(0, 3), ["-i", "-l", "-c"]);
+    assert.deepEqual(calls[1]!.slice(0, 2), ["-l", "-c"]);
+    const parts = (resolved["PATH"] ?? "").split(":");
+    assert.ok(parts.includes("/Users/dev/custom-zprofile/bin"));
+    assert.ok(parts.includes("/Users/dev/Library/pnpm"));
+    assert.ok(parts.includes("/Users/dev/go/bin"));
+    assert.ok(parts.includes("/Applications/Ollama.app/Contents/Resources"));
+    assert.ok(DEFAULT_FALLBACK_PATH_ENTRIES.includes("~/Library/pnpm"));
+    assert.ok(DEFAULT_FALLBACK_PATH_ENTRIES.includes("~/.local/share/mise/shims"));
+  });
+
+  it("discovers latest nvm node bin directory without spawning a shell and records diagnostics", async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-env-nvm-"));
+    try {
+      fs.mkdirSync(path.join(fakeHome, ".nvm", "versions", "node", "v20.11.0", "bin"), {
+        recursive: true,
+      });
+      fs.mkdirSync(path.join(fakeHome, ".nvm", "versions", "node", "v22.14.0", "bin"), {
+        recursive: true,
+      });
+      const dynamic = discoverDynamicToolchainPathEntries(fakeHome, "darwin");
+      assert.equal(dynamic[0], path.join(fakeHome, ".nvm", "versions", "node", "v22.14.0", "bin"));
+
+      await resolveLoginShellEnv();
+      const diag = getLoginShellEnvDiagnostics();
+      assert.ok(diag);
+      assert.ok(diag.pathEntryCount > 0);
+      assert.ok(diag.resolvedAt.length > 0);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 });

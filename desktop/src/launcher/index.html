@@ -1,632 +1,83 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
     />
     <title>FDBase</title>
     <style>
       :root {
         --bg: #ffffff;
-        --surface: #fafafa;
-        --surface-card: #ffffff;
-        --border: #e8e8eb;
-        --border-control: #8c8c91;
-        --border-strong: #d4d4da;
         --ink: #09090b;
-        --ink-secondary: #323236;
-        --ink-muted: #505056;
-        --ink-faint: #64646b;
         --primary: #09090b;
-        --primary-hover: #27272a;
-        --ink-on-primary: #ffffff;
-        --brand-accent: #006fca;
-        --ok: #15803d;
-        --warn: #d97706;
-        --err: #ce2d32;
-        --drag-bg: rgba(255, 255, 255, 0.88);
       }
-
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme="light"]) {
           --bg: #0a0a0b;
-          --surface: #121213;
-          --surface-card: #171719;
-          --border: #262629;
-          --border-control: #6d6d73;
-          --border-strong: #38383d;
           --ink: #fafafa;
-          --ink-secondary: #d4d4d8;
-          --ink-muted: #b4b4ba;
-          --ink-faint: #94949b;
           --primary: #fafafa;
-          --primary-hover: #e4e4e7;
-          --ink-on-primary: #0a0a0b;
-          --brand-accent: #0a7de0;
-          --ok: #22c55e;
-          --warn: #f59e0b;
-          --err: #cb3c41;
-          --drag-bg: rgba(10, 10, 11, 0.88);
         }
       }
-
-      * {
-        box-sizing: border-box;
+      :root[data-theme="dark"] {
+        --bg: #0a0a0b;
+        --ink: #fafafa;
+        --primary: #fafafa;
       }
-
       html,
       body {
         margin: 0;
-        padding: 0;
-        height: 100%;
         background: var(--bg);
         color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC",
-          "Microsoft YaHei", sans-serif;
-        font-size: 14px;
-        line-height: 1.5;
-        -webkit-font-smoothing: antialiased;
-        user-select: none;
       }
-
-      .drag-bar {
-        position: fixed;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 38px;
-        z-index: 20;
-        background: var(--drag-bg);
-        -webkit-backdrop-filter: blur(12px);
-        backdrop-filter: blur(12px);
-        border-bottom: 1px solid transparent;
-        -webkit-app-region: drag;
-        transition: border-color 140ms ease;
-      }
-
-      body.prefs-scroll .drag-bar {
-        border-bottom-color: var(--border);
-      }
-
-      main {
-        min-height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 52px 24px 36px;
-      }
-
-      main.prefs-mode {
-        align-items: flex-start;
-      }
-
-      .stage {
-        width: 100%;
-        max-width: 460px;
-      }
-
-      .stage.wide {
-        max-width: 720px;
-      }
-
-      .brand-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        margin-bottom: 24px;
-      }
-
-      .brand-left {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        min-width: 0;
-      }
-
-      .brand-actions {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex-shrink: 0;
-      }
-
-      .brand-mark {
-        width: 24px;
-        height: 24px;
-        flex-shrink: 0;
-      }
-
-      h1 {
-        margin: 0;
-        font-size: 18px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
-      }
-
-      .form-row {
-        display: flex;
-        gap: 8px;
-      }
-
-      input[type="url"],
-      input[type="text"],
-      select {
-        flex: 1;
-        min-width: 0;
-        height: 36px;
-        padding: 0 10px;
-        border: 1px solid var(--border-control);
-        border-radius: 8px;
-        background: var(--surface-card);
-        color: var(--ink);
-        font-size: 13px;
-        user-select: text;
-        -webkit-app-region: no-drag;
-        transition: border-color 140ms ease, box-shadow 140ms ease;
-      }
-
-      input[type="url"]::placeholder,
-      input[type="text"]::placeholder {
-        color: var(--ink-faint);
-      }
-
-      input[type="url"]:focus-visible,
-      input[type="text"]:focus-visible,
-      select:focus-visible {
-        outline: 2px solid var(--primary);
-        outline-offset: 2px;
-        border-color: var(--primary);
-      }
-
-      button {
-        height: 36px;
-        padding: 0 14px;
-        border: 1px solid var(--border-strong);
-        border-radius: 8px;
-        background: var(--surface-card);
-        color: var(--ink);
-        font-size: 13px;
-        font-weight: 500;
-        cursor: pointer;
-        -webkit-app-region: no-drag;
-        transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
-      }
-
-      button:focus-visible,
-      input[type="checkbox"]:focus-visible {
-        outline: 2px solid var(--primary);
-        outline-offset: 2px;
-      }
-
-      button:hover:not(:disabled) {
-        background: var(--surface);
-        border-color: var(--border-control);
-      }
-
-      button:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-      }
-
-      button.primary {
-        border-color: var(--primary);
-        background: var(--primary);
-        color: var(--ink-on-primary);
-      }
-
-      button.primary:hover:not(:disabled) {
-        border-color: var(--primary-hover);
-        background: var(--primary-hover);
-      }
-
-      button.danger {
-        color: var(--err);
-        border-color: var(--err);
-        background: transparent;
-      }
-
-      button.danger:hover:not(:disabled) {
-        background: var(--surface);
-      }
-
-      button.compact {
-        height: 30px;
-        padding: 0 10px;
-        font-size: 12px;
-      }
-
-      button.ghost {
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--ink-secondary);
-        padding: 0 8px;
-        height: 30px;
-        font-size: 12px;
-      }
-
-      button.ghost:hover:not(:disabled) {
-        color: var(--ink);
-        background: var(--surface);
-      }
-
-      .status-line {
-        min-height: 22px;
-        margin-top: 10px;
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 8px;
-        font-size: 12px;
-        color: var(--ink-muted);
-      }
-
-      .status-line.err-text {
-        color: var(--err);
-      }
-
       .tabular {
         font-variant-numeric: tabular-nums;
       }
-
-      .dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        flex-shrink: 0;
-        background: var(--ink-muted);
-      }
-
-      .dot.ok,
-      .dot.personal {
-        background: var(--ok);
-      }
-
-      .dot.warn {
-        background: var(--warn);
-      }
-
-      .dot.err,
-      .dot.prod {
-        background: var(--err);
-      }
-
-      .dot.dev {
-        background: var(--ink-muted);
-      }
-
-      .badge {
-        display: inline-flex;
-        align-items: center;
-        height: 20px;
-        padding: 0 7px;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        background: var(--surface);
-        color: var(--ink-secondary);
-        font-size: 12px;
-        font-weight: 500;
-        flex-shrink: 0;
-      }
-
-      .badge.active {
-        border-color: var(--primary);
-        color: var(--ink);
-      }
-
-      .badge.ok {
-        border-color: var(--ok);
-        color: var(--ok);
-      }
-
-      .badge.warn {
-        border-color: var(--warn);
-        color: var(--warn);
-      }
-
-      .section {
-        margin-top: 20px;
-        border-top: 1px solid var(--border);
-      }
-
-      .section-heading {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        margin: 18px 0 6px;
-        font-size: 12px;
-        font-weight: 600;
-        color: var(--ink-muted);
-      }
-
-      .list-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        padding: 10px 4px;
-        border-bottom: 1px solid var(--border);
-      }
-
-      .list-row.stack {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 8px;
-        padding: 12px 4px;
-      }
-
-      .server-card-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-      }
-
-      .row-main {
-        flex: 1;
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        text-align: left;
-        background: transparent;
-        border: 1px solid transparent;
-        height: auto;
-        padding: 4px 6px;
-        border-radius: 8px;
-      }
-
-      .row-main:hover:not(:disabled) {
-        background: var(--surface);
-        border-color: var(--border);
-      }
-
-      .row-title-line {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        min-width: 0;
-      }
-
-      .row-title {
-        font-size: 13px;
-        font-weight: 500;
-        color: var(--ink);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-
-      .row-meta {
-        font-size: 12px;
-        color: var(--ink-muted);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        font-variant-numeric: tabular-nums;
-      }
-
-      .row-actions {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex-shrink: 0;
-      }
-
-      .icon-btn {
-        width: 30px;
-        height: 30px;
-        padding: 0;
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--ink-muted);
-        font-size: 16px;
-        line-height: 1;
-        flex-shrink: 0;
-      }
-
-      .icon-btn:hover:not(:disabled) {
-        color: var(--err);
-        background: var(--surface);
-        border-color: var(--border);
-      }
-
-      .local-list {
-        margin-top: 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-
-      .local-row {
-        padding: 8px 10px;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        font-size: 12px;
-      }
-
-      .local-row-info {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-width: 0;
-        font-variant-numeric: tabular-nums;
-      }
-
-      .local-row button {
-        height: 30px;
-        padding: 0 10px;
-        font-size: 12px;
-        flex-shrink: 0;
-      }
-
-      .kv-list {
-        margin: 16px 0 20px;
-        border-top: 1px solid var(--border);
-      }
-
-      .kv-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 12px;
-        padding: 10px 0;
-        border-bottom: 1px solid var(--border);
-        font-size: 13px;
-      }
-
-      .kv-key {
-        color: var(--ink-muted);
-        flex-shrink: 0;
-      }
-
-      .kv-val {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 12px;
-        font-variant-numeric: tabular-nums;
-        word-break: break-all;
-        text-align: right;
-      }
-
-      .actions-row {
-        display: flex;
-        justify-content: flex-end;
-        align-items: center;
-        gap: 8px;
-      }
-
-      .tabs-bar {
-        display: flex;
-        gap: 4px;
-        border-bottom: 1px solid var(--border);
-        margin-bottom: 16px;
-      }
-
-      .tab-btn {
-        height: 34px;
-        padding: 0 12px;
-        border: none;
-        border-bottom: 2px solid transparent;
-        border-radius: 6px 6px 0 0;
-        background: transparent;
-        color: var(--ink-muted);
-        font-size: 13px;
-        font-weight: 500;
-      }
-
-      .tab-btn:hover:not(:disabled) {
-        background: transparent;
-        color: var(--ink);
-        border-color: transparent;
-      }
-
-      .tab-btn.active {
-        color: var(--ink);
-        border-bottom-color: var(--primary);
-      }
-
-      .pref-controls {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-
-      .toggle-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        padding: 10px 0;
-        border-bottom: 1px solid var(--border);
-      }
-
-      .toggle-row label {
-        font-size: 13px;
-        color: var(--ink);
-        cursor: pointer;
-        flex: 1;
-      }
-
-      input[type="checkbox"] {
-        width: 16px;
-        height: 16px;
-        accent-color: var(--primary);
-        cursor: pointer;
-        -webkit-app-region: no-drag;
-      }
-
-      .inline-field {
-        width: 150px;
-        flex: none;
-      }
-
-      .inline-url-field {
-        min-width: 210px;
-        flex: 1;
-      }
-
-      .inline-select {
-        width: auto;
-        min-width: 112px;
-        flex: none;
-      }
-
-      .mono-path {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 12px;
-        color: var(--ink);
-        word-break: break-all;
-      }
-
-      .pin-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        font-size: 12px;
-        color: var(--ink-muted);
-      }
-
-      .hidden {
-        display: none !important;
+      :focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary);
       }
     </style>
+    <link rel="stylesheet" href="/launcher.css" />
   </head>
   <body>
-    <div class="drag-bar"></div>
+    <header class="shell-topbar" id="shell-topbar">
+      <div class="topbar-left">
+        <span id="topbar-title" class="topbar-title"></span>
+      </div>
+      <div class="topbar-right" id="topbar-right">
+        <button id="topbar-return-btn" class="ghost hidden" type="button"></button>
+        <button id="topbar-prefs-btn" class="ghost hidden" type="button"></button>
+        <button id="topbar-launcher-btn" class="ghost hidden" type="button"></button>
+        <button id="topbar-done-btn" class="primary compact hidden" type="button"></button>
+      </div>
+    </header>
+
     <main id="shell-main">
-      <section id="view-launcher" class="stage">
-        <div class="brand-row">
-          <div class="brand-left">
-            <svg class="brand-mark" viewBox="0 0 320 320" fill="none" aria-hidden="true">
-              <g transform="translate(-96 -96)">
-                <path
-                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                  fill="currentColor"
-                />
-                <path
-                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                  fill="var(--brand-accent)"
-                />
-              </g>
-            </svg>
-            <h1 id="launcher-title">Connect FDBase</h1>
-          </div>
-          <div class="brand-actions">
-            <button id="locale-toggle-btn" class="ghost" type="button" aria-label="Switch language">中</button>
-            <button id="open-prefs-btn" class="ghost" type="button">Preferences</button>
+      <!-- View 1: Launcher -->
+      <section id="view-launcher" class="stage" aria-labelledby="launcher-title">
+        <div class="launcher-hero">
+          <svg class="brand-mark" viewBox="0 0 320 320" fill="none" aria-hidden="true">
+            <g transform="translate(-96 -96)">
+              <path
+                d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                fill="currentColor"
+              />
+              <path
+                d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                fill="var(--brand-accent)"
+              />
+            </g>
+          </svg>
+          <div class="launcher-hero-text">
+            <h1 id="launcher-title">连接 FDBase 工作台</h1>
+            <p id="launcher-subtitle" class="hero-subtitle"></p>
           </div>
         </div>
 
-        <form id="connect-form" class="form-row" novalidate>
+        <form id="connect-form" class="connect-form" novalidate>
           <input
             id="server-url"
             type="url"
@@ -634,74 +85,124 @@
             spellcheck="false"
             placeholder="https://fdbase.example.com"
           />
-          <button id="connect-btn" class="primary" type="submit">Connect</button>
+          <button id="connect-btn" class="primary" type="submit">连接</button>
         </form>
 
         <div id="probe-status" class="status-line hidden" aria-live="polite">
           <span id="probe-dot" class="dot"></span>
           <span id="probe-text" class="tabular"></span>
-          <button id="probe-http-btn" class="compact hidden" type="button"></button>
         </div>
 
-        <div id="local-candidates" class="local-list hidden"></div>
+        <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
 
-        <div id="servers-section" class="section hidden"></div>
+        <div id="local-section" class="section-block hidden">
+          <div class="section-header">
+            <span id="local-section-label" class="section-label"></span>
+            <span id="local-section-hint" class="section-hint"></span>
+          </div>
+          <div id="local-candidates" class="list-surface"></div>
+        </div>
+
+        <div id="servers-section" class="section-block hidden"></div>
+
+        <div id="empty-guide" class="empty-guide hidden"></div>
       </section>
 
-      <section id="view-pair" class="stage hidden">
-        <div class="brand-row">
-          <h1 id="pair-title">Confirm Server Pairing</h1>
-        </div>
-        <div id="pair-kv" class="kv-list"></div>
-        <div id="pair-status" class="status-line hidden" aria-live="polite">
-          <span id="pair-dot" class="dot"></span>
-          <span id="pair-text"></span>
-        </div>
-        <div class="actions-row" style="margin-top: 16px">
-          <button id="pair-cancel-btn" type="button">Cancel</button>
-          <button id="pair-confirm-btn" class="primary" type="button">Trust &amp; Connect</button>
-        </div>
-      </section>
+      <!-- View 2: Confirm Pairing -->
+      <section id="view-pair" class="stage compact-stage hidden" aria-labelledby="pair-title">
+        <div class="paper-card">
+          <div class="card-head">
+            <div class="card-icon-badge" aria-hidden="true">
+              <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+            </div>
+            <div>
+              <h1 id="pair-title">确认配对服务器</h1>
+              <p id="pair-subtitle" class="card-subtitle"></p>
+            </div>
+          </div>
 
-      <section id="view-offline" class="stage hidden">
-        <div class="brand-row">
-          <h1 id="offline-title">Server Unreachable</h1>
-        </div>
-        <div id="offline-kv" class="kv-list"></div>
-        <div id="offline-status" class="status-line" aria-live="polite">
-          <span id="offline-dot" class="dot"></span>
-          <span id="offline-text"></span>
-        </div>
-        <div class="actions-row" style="margin-top: 16px">
-          <button id="offline-prefs-btn" type="button">Preferences</button>
-          <button id="offline-switch-btn" type="button">Switch Server</button>
-          <button id="offline-retry-btn" class="primary" type="button">Retry</button>
-        </div>
-      </section>
+          <div id="pair-kv" class="kv-list"></div>
+          <div id="pair-fp-wrap" class="hidden"></div>
 
-      <section id="view-preferences" class="stage wide hidden">
-        <div class="brand-row">
-          <h1 id="prefs-title">Desktop Preferences</h1>
-          <div class="actions-row">
-            <button id="prefs-locale-btn" class="ghost" type="button" aria-label="Switch language">中</button>
-            <button id="prefs-launcher-btn" class="compact" type="button">Servers</button>
-            <button id="prefs-back-btn" class="primary compact" type="button">Done</button>
+          <div id="pair-status" class="status-line hidden" aria-live="polite">
+            <span id="pair-dot" class="dot"></span>
+            <span id="pair-text" class="tabular"></span>
+          </div>
+
+          <div class="actions-split">
+            <button id="pair-cancel-btn" type="button">取消</button>
+            <button id="pair-confirm-btn" class="primary" type="button">信任并连接</button>
           </div>
         </div>
+      </section>
 
-        <div id="prefs-tabs" class="tabs-bar" role="tablist">
-          <button class="tab-btn active" data-tab="servers" role="tab" aria-selected="true" type="button">Servers</button>
-          <button class="tab-btn" data-tab="capabilities" role="tab" aria-selected="false" type="button">Local Capabilities</button>
-          <button class="tab-btn" data-tab="companion" role="tab" aria-selected="false" type="button">Harnesses &amp; Companion</button>
-          <button class="tab-btn" data-tab="app" role="tab" aria-selected="false" type="button">App</button>
+      <!-- View 3: Offline & Diagnostics -->
+      <section id="view-offline" class="stage compact-stage hidden" aria-labelledby="offline-title">
+        <div class="paper-card">
+          <div class="card-head">
+            <div class="card-icon-badge err" aria-hidden="true">
+              <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 2l20 20" />
+                <path d="M8.5 16.5a5 5 0 0 1 7 0" />
+                <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+                <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
+                <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
+                <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
+                <line x1="12" y1="20" x2="12.01" y2="20" />
+              </svg>
+            </div>
+            <div>
+              <h1 id="offline-title">连接已断开</h1>
+              <p id="offline-subtitle" class="card-subtitle"></p>
+            </div>
+          </div>
+
+          <div id="offline-kv" class="kv-list"></div>
+          <div id="offline-reason-wrap" class="hidden"></div>
+
+          <div class="offline-retry-bar">
+            <div class="offline-retry-left" aria-live="polite">
+              <span id="offline-dot" class="dot"></span>
+              <span id="offline-text" class="tabular"></span>
+            </div>
+            <button id="offline-pause-btn" class="ghost" type="button"></button>
+          </div>
+
+          <div id="offline-extra-actions" class="offline-extra-actions"></div>
+
+          <div class="actions-split">
+            <div class="actions-row">
+              <button id="offline-prefs-btn" type="button">偏好设置</button>
+              <button id="offline-switch-btn" type="button">切换工作台</button>
+            </div>
+            <button id="offline-retry-btn" class="primary" type="button">立即重试</button>
+          </div>
         </div>
+      </section>
 
-        <div id="prefs-panel-servers" role="tabpanel"></div>
-        <div id="prefs-panel-capabilities" role="tabpanel" class="hidden"></div>
-        <div id="prefs-panel-companion" role="tabpanel" class="hidden"></div>
-        <div id="prefs-panel-app" role="tabpanel" class="hidden"></div>
+      <!-- View 4: Native macOS Two-Column Preferences -->
+      <section id="view-preferences" class="prefs-shell hidden" aria-label="Desktop Preferences">
+        <aside class="prefs-sidebar">
+          <nav id="prefs-nav" class="prefs-nav" role="tablist" aria-orientation="vertical"></nav>
+          <div class="prefs-sidebar-foot">
+            <button id="prefs-add-server-btn" class="compact" type="button"></button>
+            <div id="prefs-sidebar-ver" class="prefs-sidebar-ver"></div>
+          </div>
+        </aside>
+        <div class="prefs-content" id="prefs-content">
+          <div id="prefs-panel-servers" class="prefs-pane" role="tabpanel"></div>
+          <div id="prefs-panel-capabilities" class="prefs-pane hidden" role="tabpanel"></div>
+          <div id="prefs-panel-engines" class="prefs-pane hidden" role="tabpanel"></div>
+          <div id="prefs-panel-companion" class="prefs-pane hidden" role="tabpanel"></div>
+          <div id="prefs-panel-general" class="prefs-pane hidden" role="tabpanel"></div>
+        </div>
       </section>
     </main>
-    <script src="fdb-app://shell/launcher.js" defer></script>
+
+    <div class="toast-host" id="toast-host" aria-live="polite"></div>
+    <script src="/launcher.js" defer></script>
   </body>
 </html>

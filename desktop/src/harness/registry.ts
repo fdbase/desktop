@@ -410,6 +410,17 @@ export class LocalHarnessManager {
     const serverId = request.serverId;
     const conversationId = request.conversationId;
     let spoolWriteChain = Promise.resolve();
+    if (this.spool && serverId) {
+      const spoolRef = this.spool;
+      spoolWriteChain = spoolRef
+        .writeHeader(serverId, runId, {
+          ...(conversationId ? { conversationId } : {}),
+          ...(request.leaseEpoch !== undefined ? { leaseEpoch: request.leaseEpoch } : {}),
+          ...(request.externalMessageId ? { externalMessageId: request.externalMessageId } : {}),
+          ...(request.billingMode ? { billingMode: request.billingMode } : {}),
+        })
+        .catch(() => {});
+    }
     const coalescer = new DeltaCoalescer({
       flushIntervalMs: this.coalesceIntervalMs,
       maxBufferBytes: this.coalesceMaxBytes,

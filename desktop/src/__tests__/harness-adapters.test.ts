@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { after, before, describe, it } from "node:test";
 import {
   ACP_ENGINE_SPECS,
+  attachLineReader,
   DeltaCoalescer,
   LocalHarnessError,
   LocalHarnessManager,
@@ -12,6 +14,7 @@ import {
   TransientRunSpool,
   type LocalHarnessEvent,
 } from "../harness/index.js";
+import { LocalRunSyncReplayer } from "../harness/sync-replayer.js";
 
 function writeExecutableScript(dir: string, filename: string, jsBody: string): string {
   const filePath = path.join(dir, filename);
@@ -728,5 +731,101 @@ setInterval(() => {}, 1000);
     const lateRes = await sm.resolvePermission({ requestId: "p1", behavior: "allow" });
     assert.equal(lateRes.accepted, false);
     assert.equal(lateRes.reason, "run_terminated");
+  });
+
+  it("TransientRunSpool preserves leaseEpoch/externalMessageId header, blocks post-ACK recreate race, and SyncReplayer pauses on 401", async () => {
+    const spool = new TransientRunSpool({
+      spoolDir: path.join(tmpRoot, "spool-meta-race-test"),
+    });
+
+    await spool.writeHeader("srv-meta", "run-meta-1", {
+      conversationId: "conv-77",
+      leaseEpoch: 5,
+      externalMessageId: "ext-msg-999",
+      billingMode: "byok_api",
+    });
+    await spool.append("srv-meta", "run-meta-1", {
+      runId: "run-meta-1",
+      serverId: "srv-meta",
+      conversationId: "conv-77",
+      seq: 1,
+      timestamp: new Date().toISOString(),
+      type: "text_delta",
+      text: "hello recovered",
+    });
+    await spool.append("srv-meta", "run-meta-1", {
+      runId: "run-meta-1",
+      serverId: "srv-meta",
+      conversationId: "conv-77",
+      seq: 2,
+      timestamp: new Date().toISOString(),
+      type: "done",
+      content: "hello recovered",
+    });
+
+    const { events, meta } = await spool.readAllWithMeta("srv-meta", "run-meta-1");
+    assert.equal(events.length, 2);
+    assert.equal(meta.leaseEpoch, 5);
+    assert.equal(meta.externalMessageId, "ext-msg-999");
+    assert.equal(meta.billingMode, "byok_api");
+
+    // Replay against a server returning 401 first (must pause, keep spool), then 200 (must sync with lease_epoch=5 and unlink).
+    let nextStatus = 401;
+    const syncedPayloads: Array<Record<string, unknown>> = [];
+    const replayer = new LocalRunSyncReplayer({
+      spool,
+      getServerOrigin: () => "https://srv.example.com",
+      fetchForServer: async (_sid, _url, init) => {
+        syncedPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+        return { ok: nextStatus === 200, status: nextStatus };
+      },
+      initialBackoffMs: 20,
+      maxBackoffMs: 40,
+    });
+
+    try {
+      const count401 = await replayer.replayPending("srv-meta");
+      assert.equal(count401, 0);
+      const diagPaused = await replayer.getDiagnostics();
+      assert.equal(diagPaused.pendingSpools, 1);
+      assert.equal(diagPaused.authPausedRuns, 1);
+
+      // Re-authenticated -> replay succeeds with exact preserved leaseEpoch & externalMessageId.
+      nextStatus = 200;
+      const count200 = await replayer.replayPending("srv-meta");
+      assert.equal(count200, 1);
+      assert.equal(syncedPayloads[1]?.["lease_epoch"], 5);
+      assert.equal(syncedPayloads[1]?.["external_message_id"], "ext-msg-999");
+      assert.equal(syncedPayloads[1]?.["billing_mode"], "byok_api");
+      assert.equal((await spool.listPending("srv-meta")).length, 0);
+
+      // Delayed appendBatch AFTER acknowledge MUST NOT recreate the deleted spool file.
+      await spool.appendBatch("srv-meta", "run-meta-1", [
+        {
+          runId: "run-meta-1",
+          serverId: "srv-meta",
+          seq: 3,
+          timestamp: new Date().toISOString(),
+          type: "text_delta",
+          text: "late ghost chunk",
+        },
+      ]);
+      assert.equal((await spool.listPending("srv-meta")).length, 0);
+    } finally {
+      replayer.dispose();
+    }
+  });
+
+  it("attachLineReader drops oversized lines above maxLineBytes without crashing and keeps reading valid lines", () => {
+    const stream = new PassThrough();
+    const lines: string[] = [];
+    attachLineReader(stream, (line) => lines.push(line), { maxLineBytes: 1024 });
+
+    stream.write('{"ok":1}\n');
+    stream.write("x".repeat(2048) + "\n");
+    stream.write('{"ok":2}\n');
+    stream.end();
+
+    assert.deepEqual(lines, ['{"ok":1}', '{"ok":2}']);
   });
 });

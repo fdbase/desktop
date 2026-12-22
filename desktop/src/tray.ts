@@ -2,6 +2,13 @@ import type { MenuItemConstructorOptions, NativeImage, Tray } from "electron";
 import type { ComputeNodeSnapshot } from "./compute-node.js";
 import type { ServerSummary } from "./servers.js";
 
+export interface TrayDiscoverySummary {
+  readonly availableCliCount: number;
+  readonly readyCliCount: number;
+  readonly onlineModelCount: number;
+  readonly primaryModelLabel?: string;
+}
+
 export interface TrayMenuState {
   readonly brandName: string;
   readonly servers: readonly ServerSummary[];
@@ -9,12 +16,19 @@ export interface TrayMenuState {
   readonly computeNode: ComputeNodeSnapshot;
   /** Optional OS locale (e.g. `"zh-CN"`, `"en-US"`). Defaults to `"en"`. */
   readonly locale?: string;
+  /** Optional local CLI / local model server discovery summary. */
+  readonly discoverySummary?: TrayDiscoverySummary;
+  /** Optional visibility hint for main window. */
+  readonly windowVisible?: boolean;
 }
 
 export interface TrayMenuActions {
   readonly onOpenWorkbench: () => void;
   readonly onOpenServerLauncher?: () => void;
   readonly onOpenPreferences?: () => void;
+  readonly onOpenLocalDiscovery?: () => void;
+  readonly onOpenDataDir?: () => void;
+  readonly onExportDiagnostics?: () => void;
   readonly onSwitchServer: (serverId: string) => void;
   readonly onToggleComputeNode: (enable: boolean) => void;
   readonly onQuit: () => void;
@@ -103,6 +117,50 @@ export function buildTrayMenuTemplate(
         ? "本机算力节点：已暂停"
         : "Local Compute Node: paused";
 
+  const discoveryItem: MenuItemConstructorOptions | null = state.discoverySummary
+    ? (() => {
+        const d = state.discoverySummary;
+        const cliText = isZh
+          ? `${d.availableCliCount} 个 CLI`
+          : `${d.availableCliCount} CLI${d.availableCliCount === 1 ? "" : "s"}`;
+        const modelText = d.primaryModelLabel
+          ? d.primaryModelLabel
+          : isZh
+            ? `${d.onlineModelCount} 个本地模型`
+            : `${d.onlineModelCount} local model${d.onlineModelCount === 1 ? "" : "s"}`;
+        const label = isZh
+          ? `本机引擎：${cliText} · ${modelText}`
+          : `Local Engines: ${cliText} · ${modelText}`;
+        return actions.onOpenLocalDiscovery
+          ? {
+              id: "discovery-summary",
+              label,
+              click: () => actions.onOpenLocalDiscovery?.(),
+            }
+          : {
+              id: "discovery-summary",
+              label,
+              enabled: false,
+            };
+      })()
+    : null;
+
+  const diagnosticsSubmenu: MenuItemConstructorOptions[] = [];
+  if (actions.onOpenDataDir) {
+    diagnosticsSubmenu.push({
+      id: "diagnostics:open-data-dir",
+      label: isZh ? "打开数据目录" : "Open Data Directory",
+      click: () => actions.onOpenDataDir?.(),
+    });
+  }
+  if (actions.onExportDiagnostics) {
+    diagnosticsSubmenu.push({
+      id: "diagnostics:export",
+      label: isZh ? "导出脱敏诊断报告…" : "Export Redacted Diagnostics…",
+      click: () => actions.onExportDiagnostics?.(),
+    });
+  }
+
   return [
     {
       id: "header",
@@ -121,6 +179,15 @@ export function buildTrayMenuTemplate(
       type: "submenu",
       submenu: serverSubmenu,
     },
+    ...(actions.onOpenServerLauncher
+      ? [
+          {
+            id: "connect-server",
+            label: isZh ? "连接新服务器…" : "Connect New Server…",
+            click: () => actions.onOpenServerLauncher?.(),
+          },
+        ]
+      : []),
     { type: "separator" },
     {
       id: "compute-status",
@@ -138,14 +205,29 @@ export function buildTrayMenuTemplate(
           : "Start Local Compute Node",
       click: () => actions.onToggleComputeNode(!computeRunning),
     },
-    ...(actions.onOpenPreferences
+    ...(discoveryItem ? [discoveryItem] : []),
+    ...(actions.onOpenPreferences || diagnosticsSubmenu.length > 0
       ? [
           { type: "separator" as const },
-          {
-            id: "open-preferences",
-            label: isZh ? "偏好设置…" : "Preferences…",
-            click: () => actions.onOpenPreferences?.(),
-          },
+          ...(actions.onOpenPreferences
+            ? [
+                {
+                  id: "open-preferences",
+                  label: isZh ? "偏好设置…" : "Preferences…",
+                  click: () => actions.onOpenPreferences?.(),
+                },
+              ]
+            : []),
+          ...(diagnosticsSubmenu.length > 0
+            ? [
+                {
+                  id: "diagnostics",
+                  label: isZh ? "诊断" : "Diagnostics",
+                  type: "submenu" as const,
+                  submenu: diagnosticsSubmenu,
+                },
+              ]
+            : []),
         ]
       : []),
     { type: "separator" },

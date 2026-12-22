@@ -2,10 +2,12 @@ import { execFile as nodeExecFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { clearLoginShellEnvCache } from "./env-path.js";
 import type { FetchLike } from "./servers.js";
 
-export const DEFAULT_CLI_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_CLI_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_DISCOVERY_CACHE_TTL_MS = 15_000;
 export const MAX_LOCAL_MODEL_PROBE_BYTES = 1024 * 1024; // 1 MiB cap
 const MAX_CLI_PROBE_BUFFER_BYTES = 64 * 1024; // 64 KiB cap
 
@@ -243,11 +245,21 @@ export interface DiscoveredCliAgent {
   readonly id: LocalCliAgentId;
   readonly display_name: string;
   readonly binary: string;
+  readonly resolved_path?: string;
   readonly available: boolean;
   readonly version?: string;
   readonly protocol: LocalCliAgentProtocol;
   readonly auth_ready: boolean;
   readonly capabilities: readonly string[];
+}
+
+export interface DiscoveredLocalModelDetail {
+  readonly name: string;
+  readonly size_bytes?: number;
+  readonly parameter_size?: string;
+  readonly quantization?: string;
+  readonly family?: string;
+  readonly modified_at?: string;
 }
 
 /**
@@ -262,6 +274,7 @@ export interface DiscoveredLocalModelServer {
   readonly status: "online" | "unreachable";
   readonly latency_ms?: number;
   readonly models: readonly string[];
+  readonly model_details?: readonly DiscoveredLocalModelDetail[];
 }
 
 export interface LocalIntelligenceDiscoveryResult {
@@ -306,6 +319,10 @@ export interface LocalDiscoveryOptions {
   readonly resolveBinaryImpl?: BinaryResolverImpl;
   readonly pathExistsImpl?: PathExistsImpl;
   readonly fetchImpl?: FetchLike;
+  /** Bypass short-TTL discovery cache and refresh login-shell env when true. */
+  readonly force?: boolean;
+  /** Override discovery cache TTL in ms (default 15000ms). */
+  readonly cacheTtlMs?: number;
 }
 
 /**
@@ -368,9 +385,10 @@ export function parseCliVersionOutput(stdout: string, stderr = ""): string | und
 }
 
 /**
- * Parses Ollama `GET /api/tags` JSON body into a deduplicated model name list.
+ * Parses Ollama `GET /api/tags` JSON body into detailed model metadata (size, parameter size,
+ * quantization, family, modified_at). Returns `null` if payload is not a valid Ollama tags response.
  */
-export function parseOllamaTagsModels(payload: unknown): string[] | null {
+export function parseOllamaTagsDetails(payload: unknown): DiscoveredLocalModelDetail[] | null {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return null;
   }
@@ -379,25 +397,82 @@ export function parseOllamaTagsModels(payload: unknown): string[] | null {
     return null;
   }
   const seen = new Set<string>();
-  const names: string[] = [];
+  const details: DiscoveredLocalModelDetail[] = [];
   for (const item of modelsField) {
     if (!item || typeof item !== "object") {
       continue;
     }
+    const obj = item as {
+      name?: unknown;
+      model?: unknown;
+      size?: unknown;
+      modified_at?: unknown;
+      details?: unknown;
+    };
     const rawName =
-      typeof (item as { name?: unknown }).name === "string"
-        ? (item as { name: string }).name
-        : typeof (item as { model?: unknown }).model === "string"
-          ? (item as { model: string }).model
+      typeof obj.name === "string"
+        ? obj.name
+        : typeof obj.model === "string"
+          ? obj.model
           : "";
     const clean = rawName.trim();
     if (!clean || CONTROL_CHAR_RE.test(clean) || seen.has(clean)) {
       continue;
     }
     seen.add(clean);
-    names.push(clean);
+    const subDetails =
+      obj.details && typeof obj.details === "object" && !Array.isArray(obj.details)
+        ? (obj.details as {
+            parameter_size?: unknown;
+            quantization_level?: unknown;
+            family?: unknown;
+          })
+        : null;
+    const paramSize =
+      typeof subDetails?.parameter_size === "string" &&
+      subDetails.parameter_size.trim() &&
+      !CONTROL_CHAR_RE.test(subDetails.parameter_size)
+        ? subDetails.parameter_size.trim().slice(0, 32)
+        : undefined;
+    const quant =
+      typeof subDetails?.quantization_level === "string" &&
+      subDetails.quantization_level.trim() &&
+      !CONTROL_CHAR_RE.test(subDetails.quantization_level)
+        ? subDetails.quantization_level.trim().slice(0, 32)
+        : undefined;
+    const family =
+      typeof subDetails?.family === "string" &&
+      subDetails.family.trim() &&
+      !CONTROL_CHAR_RE.test(subDetails.family)
+        ? subDetails.family.trim().slice(0, 48)
+        : undefined;
+    const modifiedAt =
+      typeof obj.modified_at === "string" &&
+      obj.modified_at.trim() &&
+      !CONTROL_CHAR_RE.test(obj.modified_at)
+        ? obj.modified_at.trim().slice(0, 64)
+        : undefined;
+
+    details.push({
+      name: clean,
+      ...(typeof obj.size === "number" && Number.isFinite(obj.size) && obj.size >= 0
+        ? { size_bytes: Math.floor(obj.size) }
+        : {}),
+      ...(paramSize ? { parameter_size: paramSize } : {}),
+      ...(quant ? { quantization: quant } : {}),
+      ...(family ? { family } : {}),
+      ...(modifiedAt ? { modified_at: modifiedAt } : {}),
+    });
   }
-  return names;
+  return details;
+}
+
+/**
+ * Parses Ollama `GET /api/tags` JSON body into a deduplicated model name list.
+ */
+export function parseOllamaTagsModels(payload: unknown): string[] | null {
+  const details = parseOllamaTagsDetails(payload);
+  return details ? details.map((d) => d.name) : null;
 }
 
 /**
@@ -627,7 +702,7 @@ export async function probeLocalCliAgents(
   const specs = options.cliSpecs ?? LOCAL_CLI_AGENT_SPECS;
   const timeoutMs = Math.max(
     100,
-    Math.min(5_000, Math.floor(options.cliTimeoutMs ?? DEFAULT_CLI_PROBE_TIMEOUT_MS)),
+    Math.min(10_000, Math.floor(options.cliTimeoutMs ?? DEFAULT_CLI_PROBE_TIMEOUT_MS)),
   );
   const env = options.env ?? (options.resolveEnvImpl ? await options.resolveEnvImpl() : process.env);
   const homeDir = options.homeDir ?? os.homedir();
@@ -679,6 +754,7 @@ export async function probeLocalCliAgents(
         id: spec.id,
         display_name: spec.displayName,
         binary: spec.binary,
+        resolved_path: resolvedBinary,
         available: true,
         ...(version ? { version } : {}),
         protocol: spec.protocol,
@@ -691,7 +767,7 @@ export async function probeLocalCliAgents(
   return results;
 }
 
-async function readResponseTextCapped(resp: Response, maxBytes: number): Promise<string | null> {
+export async function readResponseTextCapped(resp: Response, maxBytes: number): Promise<string | null> {
   if (!resp.body || typeof resp.body.getReader !== "function") {
     const text = await resp.text();
     return Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
@@ -759,16 +835,40 @@ async function isFDBaseControlPlaneOnOrigin(
   }
 }
 
+function resolveLoopbackOllamaOverride(env?: NodeJS.ProcessEnv): string | null {
+  const raw = (env?.["OLLAMA_HOST"] ?? "").trim();
+  if (!raw || CONTROL_CHAR_RE.test(raw)) {
+    return null;
+  }
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
+  try {
+    const validated = assertLoopbackProbeUrl(withScheme);
+    const parsed = new URL(validated);
+    return parsed.origin;
+  } catch {
+    // Non-loopback or malformed OLLAMA_HOST is silently ignored (strict SSRF defense).
+    return null;
+  }
+}
+
 /**
  * Safely probes common loopback (`127.0.0.1`) local inference servers
- * (Ollama :11434, LM Studio :1234, vLLM :8000, MLX :8080) with a strict 1.5s timeout.
+ * (Ollama :11434 or loopback OLLAMA_HOST, LM Studio :1234, vLLM :8000, MLX :8080) with a strict timeout.
  * Skips `:8080` MLX probe if an FDBase control plane responds to `/api/v1/healthz`.
- * Reports ONLY model name lists and online/unreachable status.
+ * Reports ONLY model name lists/details and online/unreachable status.
  */
 export async function probeLocalModelServers(
   options: LocalDiscoveryOptions = {},
 ): Promise<DiscoveredLocalModelServer[]> {
-  const specs = options.modelSpecs ?? LOCAL_MODEL_SERVER_SPECS;
+  const customOllamaOrigin =
+    !options.modelSpecs ? resolveLoopbackOllamaOverride(options.env ?? process.env) : null;
+  const specs = options.modelSpecs
+    ? options.modelSpecs
+    : customOllamaOrigin
+      ? LOCAL_MODEL_SERVER_SPECS.map((spec) =>
+          spec.engine === "ollama" ? { ...spec, baseUrl: customOllamaOrigin } : spec,
+        )
+      : LOCAL_MODEL_SERVER_SPECS;
   const timeoutMs = Math.max(
     50,
     Math.min(5_000, Math.floor(options.modelTimeoutMs ?? DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS)),
@@ -848,10 +948,15 @@ export async function probeLocalModelServers(
           };
         }
 
-        const models =
-          spec.protocol === "ollama"
-            ? parseOllamaTagsModels(parsedJson)
-            : parseOpenAIModelsList(parsedJson);
+        let models: string[] | null;
+        let modelDetails: DiscoveredLocalModelDetail[] | undefined;
+        if (spec.protocol === "ollama") {
+          const parsedDetails = parseOllamaTagsDetails(parsedJson);
+          models = parsedDetails ? parsedDetails.map((d) => d.name) : null;
+          modelDetails = parsedDetails ?? undefined;
+        } else {
+          models = parseOpenAIModelsList(parsedJson);
+        }
 
         if (models === null) {
           return {
@@ -872,6 +977,7 @@ export async function probeLocalModelServers(
           status: "online",
           latency_ms: Math.max(0, Date.now() - startedAt),
           models,
+          ...(modelDetails && modelDetails.length > 0 ? { model_details: modelDetails } : {}),
         };
       } catch {
         return {
@@ -891,21 +997,86 @@ export async function probeLocalModelServers(
   return results;
 }
 
+let cachedDiscoveryResult: LocalIntelligenceDiscoveryResult | null = null;
+let cachedDiscoveryAtMs = 0;
+let inflightDiscoveryPromise: Promise<LocalIntelligenceDiscoveryResult> | null = null;
+
+export function clearLocalDiscoveryCache(): void {
+  cachedDiscoveryResult = null;
+  cachedDiscoveryAtMs = 0;
+  inflightDiscoveryPromise = null;
+}
+
+function isCacheableDiscoveryCall(options: LocalDiscoveryOptions): boolean {
+  return (
+    options.cliSpecs === undefined &&
+    options.modelSpecs === undefined &&
+    options.env === undefined &&
+    options.homeDir === undefined &&
+    options.platform === undefined &&
+    options.execFileImpl === undefined &&
+    options.resolveBinaryImpl === undefined &&
+    options.pathExistsImpl === undefined &&
+    options.fetchImpl === undefined
+  );
+}
+
 /**
- * Runs read-only local CLI agent & loopback inference discovery in parallel.
+ * Runs read-only local CLI agent & loopback inference discovery in parallel,
+ * with in-flight deduplication and short-TTL caching for default runtime calls.
  */
 export async function discoverLocalIntelligence(
   options: LocalDiscoveryOptions = {},
 ): Promise<LocalIntelligenceDiscoveryResult> {
-  const [cliAgents, localModels] = await Promise.all([
-    probeLocalCliAgents(options),
-    probeLocalModelServers(options),
-  ]);
+  const cacheable = isCacheableDiscoveryCall(options);
+  const ttlMs = Math.max(0, Math.floor(options.cacheTtlMs ?? DEFAULT_DISCOVERY_CACHE_TTL_MS));
 
-  return {
-    discovered_at: new Date().toISOString(),
-    installed_agents: cliAgents.filter((agent) => agent.available),
-    cli_agents: cliAgents,
-    local_models: localModels,
+  if (cacheable && options.force) {
+    clearLoginShellEnvCache();
+    cachedDiscoveryResult = null;
+    cachedDiscoveryAtMs = 0;
+  }
+
+  if (cacheable && !options.force) {
+    if (cachedDiscoveryResult && Date.now() - cachedDiscoveryAtMs < ttlMs) {
+      return cachedDiscoveryResult;
+    }
+    if (inflightDiscoveryPromise) {
+      return inflightDiscoveryPromise;
+    }
+  }
+
+  const run = async (): Promise<LocalIntelligenceDiscoveryResult> => {
+    const resolvedEnv =
+      options.env ?? (options.resolveEnvImpl ? await options.resolveEnvImpl() : process.env);
+    const sharedOpts: LocalDiscoveryOptions = { ...options, env: resolvedEnv };
+    const [cliAgents, localModels] = await Promise.all([
+      probeLocalCliAgents(sharedOpts),
+      probeLocalModelServers(sharedOpts),
+    ]);
+
+    return {
+      discovered_at: new Date().toISOString(),
+      installed_agents: cliAgents.filter((agent) => agent.available),
+      cli_agents: cliAgents,
+      local_models: localModels,
+    };
   };
+
+  if (!cacheable) {
+    return run();
+  }
+
+  const pending = run();
+  inflightDiscoveryPromise = pending;
+  try {
+    const result = await pending;
+    cachedDiscoveryResult = result;
+    cachedDiscoveryAtMs = Date.now();
+    return result;
+  } finally {
+    if (inflightDiscoveryPromise === pending) {
+      inflightDiscoveryPromise = null;
+    }
+  }
 }

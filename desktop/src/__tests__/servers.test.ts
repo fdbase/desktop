@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   AesGcmSecretStore,
+  computeCertSpkiSha256,
+  createSpkiPinnedFetch,
   DEFAULT_LOCAL_SERVER_URL,
   ElectronSafeStorageSecretStore,
+  inspectServerTlsCertificate,
   normalizeUserServerUrl,
   ServerManager,
 } from "../servers.js";
@@ -299,6 +304,173 @@ test("ServerManager.probeServer extracts structured cause errorCode from network
     const resCert = await mgrCert.probeServer("https://selfsigned.local");
     assert.equal(resCert.reachable, false);
     assert.equal(resCert.errorCode, "CERT_SELF_SIGNED");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inspectServerTlsCertificate extracts leaf SPKI fingerprint and createSpkiPinnedFetch blocks mismatched certs BEFORE sending HTTP headers", async () => {
+  const dir = createTempDir("fdbase-servers-tls-");
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "2",
+      "-nodes",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1,DNS:localhost",
+    ],
+    { stdio: "pipe" },
+  );
+
+  const keyPem = fs.readFileSync(keyPath, "utf8");
+  const certPem = fs.readFileSync(certPath, "utf8");
+  const expectedSpki = computeCertSpkiSha256(certPem);
+
+  let receivedHttpRequests = 0;
+  let receivedAuthHeader: string | undefined;
+
+  const tlsServer = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    receivedHttpRequests += 1;
+    receivedAuthHeader = req.headers["authorization"];
+    if (req.url === "/api/v1/capabilities") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ server_version: "0.2.0", api_version: "v1", features: ["chat"] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+  const addr = tlsServer.address() as AddressInfo;
+  const origin = `https://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Read-only certificate inspection must send ZERO HTTP requests.
+    const inspected = await inspectServerTlsCertificate(origin, 3_000);
+    assert.equal(inspected.origin, origin);
+    assert.equal(inspected.hostname, "127.0.0.1");
+    assert.equal(inspected.port, addr.port);
+    assert.equal(inspected.spkiSha256, expectedSpki);
+    assert.equal(inspected.selfSigned, true);
+    assert.equal(inspected.hostnameMatch, true);
+    assert.equal(inspected.fingerprint256.length, 64);
+    assert.equal(receivedHttpRequests, 0, "inspectServerTlsCertificate must send ZERO HTTP bytes");
+
+    // 2. Mismatched SPKI pin MUST abort in TLS checkServerIdentity BEFORE sending Authorization header.
+    const wrongPin = "0".repeat(64);
+    const badFetch = createSpkiPinnedFetch(origin, wrongPin);
+    await assert.rejects(
+      () =>
+        badFetch(`${origin}/api/v1/capabilities`, {
+          headers: { Authorization: "Bearer secret_must_not_leak" },
+        }),
+      /TLS SPKI fingerprint mismatch/i,
+    );
+    assert.equal(receivedHttpRequests, 0, "mismatched pin must abort before any HTTP request is sent");
+    assert.equal(receivedAuthHeader, undefined);
+
+    // 3. Matching SPKI pin succeeds via ServerManager.probeServer({ pinnedCertSpkiSha256 }).
+    const mgr = new ServerManager({
+      configPath: path.join(dir, "servers.json"),
+      secretStore: new AesGcmSecretStore(),
+    });
+    const probeOk = await mgr.probeServer(origin, {
+      pinnedCertSpkiSha256: expectedSpki,
+      force: true,
+    });
+    assert.equal(probeOk.reachable, true);
+    assert.equal(probeOk.healthy, true);
+    assert.equal(probeOk.version, "0.2.0");
+    assert.ok(receivedHttpRequests >= 1);
+
+    // 4. Mismatched pin via probeServer reports structured TLS_PIN_MISMATCH.
+    const probeBad = await mgr.probeServer(origin, {
+      pinnedCertSpkiSha256: wrongPin,
+      force: true,
+    });
+    assert.equal(probeBad.reachable, false);
+    assert.equal(probeBad.errorCode, "TLS_PIN_MISMATCH");
+  } finally {
+    await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ServerManager.probeServer short-circuits transport errors, deduplicates inflight calls, and caches briefly", async () => {
+  const dir = createTempDir("fdbase-servers-cache-");
+  try {
+    let fetchCalls = 0;
+    const failFetch = (async () => {
+      fetchCalls += 1;
+      const err = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+      err.cause = { code: "ECONNREFUSED" };
+      throw err;
+    }) as typeof fetch;
+
+    const mgrFail = new ServerManager({
+      configPath: path.join(dir, "fail.json"),
+      secretStore: new AesGcmSecretStore(),
+      fetchImpl: failFetch,
+    });
+    const rFail = await mgrFail.probeServer("http://127.0.0.1:19998");
+    assert.equal(rFail.reachable, false);
+    assert.equal(rFail.errorCode, "ECONNREFUSED");
+    // Only Wave 1 (/capabilities + /brand) should run; no redundant /api/v1/healthz retry!
+    assert.equal(fetchCalls, 2);
+
+    // Verify in-flight deduplication and 8s cache.
+    let okCalls = 0;
+    const slowOkFetch = (async (input: RequestInfo | URL) => {
+      okCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      const url = String(input);
+      if (url.endsWith("/api/v1/capabilities")) {
+        return new Response(JSON.stringify({ server_version: "0.2.0", api_version: "v1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mgrOk = new ServerManager({
+      configPath: path.join(dir, "ok.json"),
+      secretStore: new AesGcmSecretStore(),
+      fetchImpl: slowOkFetch,
+    });
+    const [p1, p2] = await Promise.all([
+      mgrOk.probeServer("http://127.0.0.1:18080"),
+      mgrOk.probeServer("http://127.0.0.1:18080"),
+    ]);
+    assert.equal(p1.healthy, true);
+    assert.equal(p2.healthy, true);
+    assert.equal(okCalls, 2, "concurrent probes must coalesce into a single wave");
+
+    // Cached second call should not hit network.
+    const p3 = await mgrOk.probeServer("http://127.0.0.1:18080");
+    assert.equal(p3.healthy, true);
+    assert.equal(okCalls, 2);
+    assert.equal(mgrOk.getLastProbeResult("http://127.0.0.1:18080")?.healthy, true);
+
+    // force: true bypasses cache.
+    const p4 = await mgrOk.probeServer("http://127.0.0.1:18080", { force: true });
+    assert.equal(p4.healthy, true);
+    assert.equal(okCalls, 4);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

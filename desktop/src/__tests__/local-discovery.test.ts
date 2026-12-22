@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertLoopbackProbeUrl,
+  clearLocalDiscoveryCache,
   discoverLocalIntelligence,
   LOCAL_CLI_AGENT_SPECS,
   LOCAL_MODEL_SERVER_SPECS,
   parseCliVersionOutput,
+  parseOllamaTagsDetails,
   parseOllamaTagsModels,
   parseOpenAIModelsList,
   probeLocalCliAgents,
@@ -343,4 +345,79 @@ test("2026 discovery updates: agy uses login --status, gemini/qwen omit retired 
   });
   assert.equal(v1ModelsCalled, false);
   assert.equal(models[0]?.status, "unreachable");
+});
+
+test("discovery returns resolved_path, Ollama model_details, respects loopback OLLAMA_HOST, and ignores non-loopback OLLAMA_HOST", async () => {
+  clearLocalDiscoveryCache();
+
+  const details = parseOllamaTagsDetails({
+    models: [
+      {
+        name: "qwen2.5-coder:14b",
+        size: 9_123_456_789,
+        modified_at: "2026-12-20T00:00:00Z",
+        details: {
+          parameter_size: "14.8B",
+          quantization_level: "Q4_K_M",
+          family: "qwen2",
+        },
+      },
+    ],
+  });
+  assert.deepEqual(details, [
+    {
+      name: "qwen2.5-coder:14b",
+      size_bytes: 9_123_456_789,
+      parameter_size: "14.8B",
+      quantization: "Q4_K_M",
+      family: "qwen2",
+      modified_at: "2026-12-20T00:00:00Z",
+    },
+  ]);
+
+  const probedUrls: string[] = [];
+  const customFetch: FetchLike = async (input) => {
+    const url = String(input);
+    probedUrls.push(url);
+    if (url === "http://127.0.0.1:11435/api/tags") {
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: "llama3.3:70b",
+              size: 40_000_000_000,
+              details: { parameter_size: "70B", quantization_level: "Q4_0" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const res = await discoverLocalIntelligence({
+    env: { PATH: "/opt/homebrew/bin", OLLAMA_HOST: "127.0.0.1:11435" },
+    resolveBinaryImpl: async (bin) => (bin === "codex" ? "/opt/homebrew/bin/codex" : null),
+    execFileImpl: async () => ({ stdout: "codex 0.50.0\n", stderr: "" }),
+    pathExistsImpl: async () => false,
+    fetchImpl: customFetch,
+  });
+
+  const codex = res.installed_agents.find((a) => a.id === "codex");
+  assert.equal(codex?.resolved_path, "/opt/homebrew/bin/codex");
+
+  const ollama = res.local_models.find((m) => m.engine === "ollama");
+  assert.equal(ollama?.status, "online");
+  assert.equal(ollama?.base_url, "http://127.0.0.1:11435");
+  assert.equal(ollama?.model_details?.[0]?.parameter_size, "70B");
+
+  // Non-loopback OLLAMA_HOST MUST be ignored (falls back to default 127.0.0.1:11434).
+  probedUrls.length = 0;
+  await probeLocalModelServers({
+    env: { OLLAMA_HOST: "http://169.254.169.254:11434" },
+    fetchImpl: customFetch,
+  });
+  assert.equal(probedUrls.some((u) => u.includes("169.254.169.254")), false);
+  assert.equal(probedUrls.some((u) => u === "http://127.0.0.1:11434/api/tags"), true);
 });

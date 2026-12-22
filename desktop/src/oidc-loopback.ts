@@ -51,7 +51,18 @@ interface PendingOidcFlow {
 const DEFAULT_OIDC_TIMEOUT_MS = 5 * 60_000;
 const RE_PROVIDER_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
-function renderLoopbackHtml(ok: boolean, acceptLanguage?: string): string {
+export type OidcLoopbackErrorKind =
+  | "expired"
+  | "missing_params"
+  | "invalid_origin"
+  | "origin_mismatch"
+  | "exchange_failed";
+
+export function renderLoopbackHtml(
+  ok: boolean,
+  acceptLanguage?: string,
+  errorKind?: OidcLoopbackErrorKind,
+): string {
   const isZh = typeof acceptLanguage === "string" && acceptLanguage.toLowerCase().includes("zh");
   const lang = isZh ? "zh-CN" : "en";
   const title = ok
@@ -68,13 +79,52 @@ function renderLoopbackHtml(ok: boolean, acceptLanguage?: string): string {
     : isZh
       ? "无法完成登录"
       : "Sign-in could not be completed";
-  const body = ok
+
+  let body: string;
+  if (ok) {
+    body = isZh
+      ? "验证已完成。您可以关闭此标签页并返回 FDBase 桌面端。"
+      : "Authentication succeeded. You may close this tab and return to FDBase Desktop.";
+  } else {
+    switch (errorKind) {
+      case "expired":
+        body = isZh
+          ? "本次登录请求已过期或已完成。请返回 FDBase 桌面端重新发起登录。"
+          : "This sign-in session has expired or already completed. Return to FDBase Desktop to start again.";
+        break;
+      case "origin_mismatch":
+      case "invalid_origin":
+        body = isZh
+          ? "回调来源与当前目标服务器不匹配，已出于安全原因拒绝。请返回 FDBase 桌面端核对服务器地址后重试。"
+          : "The callback origin does not match the active server and was rejected for security. Return to FDBase Desktop and try again.";
+        break;
+      case "missing_params":
+        body = isZh
+          ? "回调参数不完整。请返回 FDBase 桌面端重试，或改用手动验证码完成登录。"
+          : "The sign-in callback was missing required parameters. Return to FDBase Desktop to retry or enter a manual code.";
+        break;
+      case "exchange_failed":
+      default:
+        body = isZh
+          ? "凭据交换未能通过服务器校验。请返回 FDBase 桌面端重试，或改用手动验证码完成登录。"
+          : "Credential exchange could not be verified by the server. Return to FDBase Desktop to retry or use a manual code.";
+        break;
+    }
+  }
+
+  const statusLabel = ok
     ? isZh
-      ? "您可以关闭此标签页并返回 FDBase 桌面端。"
-      : "You may close this tab and return to FDBase Desktop."
+      ? "验证通过"
+      : "Verified"
     : isZh
-      ? "请返回 FDBase 桌面端重试，或使用手动验证码完成登录。"
-      : "Please return to FDBase Desktop and try again.";
+      ? "验证未通过"
+      : "Verification Failed";
+
+  const statusIcon = ok
+    ? `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    : `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+
+  const brandMark = `<svg class="brand-mark" width="24" height="24" viewBox="0 0 320 320" fill="none" aria-hidden="true"><g transform="translate(-96 -96)"><path d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z" fill="currentColor"/><path d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z" fill="var(--brand-accent)"/></g></svg>`;
 
   return `<!doctype html>
 <html lang="${lang}">
@@ -83,21 +133,24 @@ function renderLoopbackHtml(ok: boolean, acceptLanguage?: string): string {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title>
 <style>
-:root{--bg:#ffffff;--ink:#09090b;--muted:#505056;--ok:#15803d;--err:#ce2d32;}
-@media (prefers-color-scheme:dark){:root{--bg:#0a0a0b;--ink:#fafafa;--muted:#b4b4ba;--ok:#22c55e;--err:#cb3c41;}}
-body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased;}
-.box{text-align:center;max-width:380px;padding:24px;}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-bottom:14px;background:${ok ? "var(--ok)" : "var(--err)"};}
-h2{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:-0.01em;}
-p{margin:0;font-size:13px;line-height:1.5;color:var(--muted);}
+:root{--bg:#ffffff;--surface:#fafafa;--border:#e6e6e8;--ink:#09090b;--muted:#505056;--brand-accent:#006fca;--ok:#15803d;--ok-bg:#f0fdf4;--ok-bd:#bbf7d0;--err:#ce2d32;--err-bg:#fef2f2;--err-bd:#fecaca;}
+@media (prefers-color-scheme:dark){:root{--bg:#0a0a0b;--surface:#121215;--border:#242428;--ink:#fafafa;--muted:#b4b4ba;--brand-accent:#0a7de0;--ok:#4ade80;--ok-bg:#052e16;--ok-bd:#166534;--err:#f87171;--err-bg:#3b0a0a;--err-bd:#7f1d1d;}}
+*{box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased;}
+.card{width:100%;max-width:400px;padding:28px 24px;border:1px solid var(--border);border-radius:12px;background:var(--surface);text-align:center;}
+.brand{display:inline-flex;align-items:center;gap:8px;margin-bottom:20px;font-size:13px;font-weight:600;letter-spacing:-0.01em;color:var(--ink);}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:500;margin-bottom:14px;border:1px solid ${ok ? "var(--ok-bd)" : "var(--err-bd)"};color:${ok ? "var(--ok)" : "var(--err)"};background:${ok ? "var(--ok-bg)" : "var(--err-bg)"};}
+h1{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:-0.015em;line-height:1.3;}
+p{margin:0;font-size:13px;line-height:1.55;color:var(--muted);}
 </style>
 </head>
 <body>
-<div class="box">
-  <span class="dot" aria-hidden="true"></span>
-  <h2>${heading}</h2>
+<main class="card">
+  <div class="brand">${brandMark}<span>FDBase Desktop</span></div>
+  <div><span class="badge">${statusIcon}<span>${statusLabel}</span></span></div>
+  <h1>${heading}</h1>
   <p>${body}</p>
-</div>
+</main>
 </body>
 </html>`;
 }
@@ -256,8 +309,12 @@ export class DesktopOidcLoopbackManager {
         : undefined;
     const flow = this.pending;
     if (!flow || flow.settled) {
-      res.writeHead(410, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLoopbackHtml(false, acceptLang));
+      res.writeHead(410, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(renderLoopbackHtml(false, acceptLang, "expired"));
       return;
     }
 
@@ -273,21 +330,33 @@ export class DesktopOidcLoopbackManager {
 
     // Strictly validate origin match when provided (and require origin to match expected server).
     if (!code || !rawOrigin) {
-      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLoopbackHtml(false, acceptLang));
+      res.writeHead(400, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(renderLoopbackHtml(false, acceptLang, "missing_params"));
       return;
     }
     let parsedOrigin: string;
     try {
       parsedOrigin = normalizeServerOrigin(rawOrigin);
     } catch {
-      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLoopbackHtml(false, acceptLang));
+      res.writeHead(400, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(renderLoopbackHtml(false, acceptLang, "invalid_origin"));
       return;
     }
     if (parsedOrigin !== flow.origin) {
-      res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderLoopbackHtml(false, acceptLang));
+      res.writeHead(403, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(renderLoopbackHtml(false, acceptLang, "origin_mismatch"));
       return;
     }
 
@@ -295,11 +364,15 @@ export class DesktopOidcLoopbackManager {
     res.writeHead(result.ok ? 200 : 400, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
       Connection: "close",
     });
-    res.end(renderLoopbackHtml(result.ok, acceptLang), () => {
-      this.finishPending(result);
-    });
+    res.end(
+      renderLoopbackHtml(result.ok, acceptLang, result.ok ? undefined : "exchange_failed"),
+      () => {
+        this.finishPending(result);
+      },
+    );
   }
 
   private async executeExchange(

@@ -12,6 +12,8 @@ export interface SharedCredentialStoreOptions {
   readonly homeDir?: string;
   /** Whether to prefer macOS OS Keychain via `security` CLI (defaults to `process.platform === "darwin"`). */
   readonly useMacKeychain?: boolean;
+  /** When true (e.g. unsigned/ad-hoc macOS dev builds), skip `security` CLI Keychain prompts and use 0600 file fallback. */
+  readonly preferFileFallback?: boolean;
   /** Optional custom command runner for deterministic tests without touching real OS Keychain. */
   readonly runSecurityCli?: (
     args: readonly string[],
@@ -69,7 +71,9 @@ export class SharedCredentialStore {
   constructor(options: SharedCredentialStoreOptions = {}) {
     this.homeDir = path.resolve(options.homeDir ?? os.homedir());
     this.credentialsFilePath = path.join(this.homeDir, ".fdbase", "credentials.json");
-    this.useMacKeychain = options.useMacKeychain ?? process.platform === "darwin";
+    this.useMacKeychain = options.preferFileFallback
+      ? false
+      : (options.useMacKeychain ?? process.platform === "darwin");
     this.runSecurityCli = options.runSecurityCli ?? defaultRunSecurityCli;
   }
 

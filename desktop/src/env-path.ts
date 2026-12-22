@@ -1,9 +1,12 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_LOGIN_SHELL_TIMEOUT_MS = 5_000;
+export const DEFAULT_NON_INTERACTIVE_SHELL_TIMEOUT_MS = 2_000;
+export const DEGRADED_ENV_CACHE_TTL_MS = 30_000;
 const MAX_SHELL_ENV_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MiB cap
 
 /**
@@ -24,12 +27,41 @@ export const SCRUBBED_ENV_KEYS: ReadonlySet<string> = new Set([
  */
 export const DEFAULT_FALLBACK_PATH_ENTRIES: readonly string[] = Object.freeze([
   "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
   "/usr/local/bin",
+  "/usr/local/sbin",
   "~/.local/bin",
   "~/.cargo/bin",
   "~/.volta/bin",
   "~/.bun/bin",
+  "~/Library/pnpm",
+  "~/.local/share/pnpm",
+  "~/.local/share/mise/shims",
+  "~/.asdf/shims",
+  "~/.pyenv/shims",
+  "~/.pyenv/bin",
+  "~/go/bin",
+  "/usr/local/go/bin",
+  "~/.npm-global/bin",
+  "~/.yarn/bin",
+  "~/.local/share/fnm/aliases/default/bin",
+  "~/Library/Application Support/fnm/aliases/default/bin",
+  "/Applications/Ollama.app/Contents/Resources",
 ]);
+
+export type LoginShellEnvSource =
+  | "interactive_login_shell"
+  | "login_shell"
+  | "fallback"
+  | "win32_base";
+
+export interface LoginShellEnvDiagnostics {
+  readonly resolvedFrom: LoginShellEnvSource;
+  readonly resolvedAt: string;
+  readonly pathEntryCount: number;
+  readonly degraded: boolean;
+  readonly shellPath?: string;
+}
 
 export interface ShellExecResult {
   readonly stdout: string;
@@ -67,6 +99,8 @@ export interface ResolveLoginShellEnvOptions {
 }
 
 let cachedDefaultEnv: Readonly<NodeJS.ProcessEnv> | null = null;
+let cachedDefaultEnvExpiresAt: number | null = null;
+let cachedDefaultDiagnostics: LoginShellEnvDiagnostics | null = null;
 let inflightDefaultPromise: Promise<NodeJS.ProcessEnv> | null = null;
 
 /**
@@ -74,7 +108,83 @@ let inflightDefaultPromise: Promise<NodeJS.ProcessEnv> | null = null;
  */
 export function clearLoginShellEnvCache(): void {
   cachedDefaultEnv = null;
+  cachedDefaultEnvExpiresAt = null;
+  cachedDefaultDiagnostics = null;
   inflightDefaultPromise = null;
+}
+
+/**
+ * Returns read-only, secret-free diagnostics from the latest cached login shell resolution.
+ */
+export function getLoginShellEnvDiagnostics(): LoginShellEnvDiagnostics | null {
+  return cachedDefaultDiagnostics ? { ...cachedDefaultDiagnostics } : null;
+}
+
+function compareSemverDirNames(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return b.localeCompare(a);
+}
+
+/**
+ * Zero-subprocess filesystem scan for version-managed toolchain bin directories
+ * (e.g. `~/.nvm/versions/node/<latest>/bin`) when interactive shell init timed out.
+ */
+export function discoverDynamicToolchainPathEntries(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!homeDir || platform === "win32") {
+    return [];
+  }
+  const extra: string[] = [];
+  const nvmVersionsDir = path.join(homeDir, ".nvm", "versions", "node");
+  try {
+    const entries = fs.readdirSync(nvmVersionsDir, { withFileTypes: true });
+    const versionDirs = entries
+      .filter((d) => d.isDirectory() && /^v?\d+/.test(d.name))
+      .map((d) => d.name)
+      .sort(compareSemverDirNames);
+    if (versionDirs.length > 0) {
+      const latestBin = path.join(nvmVersionsDir, versionDirs[0]!, "bin");
+      if (fs.existsSync(latestBin)) {
+        extra.push(latestBin);
+      }
+    }
+  } catch {
+    // `~/.nvm/versions/node` not present or unreadable.
+  }
+
+  const fnmNodeDirs = [
+    path.join(homeDir, "Library", "Application Support", "fnm", "node-versions"),
+    path.join(homeDir, ".local", "share", "fnm", "node-versions"),
+  ];
+  for (const fnmDir of fnmNodeDirs) {
+    try {
+      const entries = fs.readdirSync(fnmDir, { withFileTypes: true });
+      const versionDirs = entries
+        .filter((d) => d.isDirectory() && /^v?\d+/.test(d.name))
+        .map((d) => d.name)
+        .sort(compareSemverDirNames);
+      if (versionDirs.length > 0) {
+        const latestBin = path.join(fnmDir, versionDirs[0]!, "installation", "bin");
+        if (fs.existsSync(latestBin)) {
+          extra.push(latestBin);
+          break;
+        }
+      }
+    } catch {
+      // Ignore missing fnm dir.
+    }
+  }
+
+  return extra;
 }
 
 /**
@@ -253,6 +363,7 @@ function buildLoginShellArgs(
   shellPath: string,
   startSentinel: string,
   endSentinel: string,
+  interactive = true,
 ): string[] {
   const baseName = path.basename(shellPath).toLowerCase();
   // POSIX/fish/zsh/bash compatible command using env -0 with printf sentinels.
@@ -265,7 +376,10 @@ function buildLoginShellArgs(
     return ["-l", "-c", `printf '%s' '${startSentinel}'; env; printf '%s' '${endSentinel}'`];
   }
   if (baseName === "fish") {
-    return ["-l", "-i", "-c", command];
+    return interactive ? ["-l", "-i", "-c", command] : ["-l", "-c", command];
+  }
+  if (!interactive) {
+    return ["-l", "-c", command];
   }
   // Standard interactive login shell (-i -l -c) mirrors VS Code resolveUnixShellEnv
   // so macOS/Linux user rc profiles (~/.zshrc, ~/.zprofile, ~/.bash_profile) are sourced.
@@ -293,7 +407,10 @@ export async function resolveLoginShellEnv(
 ): Promise<NodeJS.ProcessEnv> {
   const cacheable = isDefaultCacheableCall(options);
   if (cacheable && !options.forceRefresh) {
-    if (cachedDefaultEnv) {
+    if (
+      cachedDefaultEnv &&
+      (cachedDefaultEnvExpiresAt === null || Date.now() < cachedDefaultEnvExpiresAt)
+    ) {
       return { ...cachedDefaultEnv };
     }
     if (inflightDefaultPromise) {
@@ -301,7 +418,7 @@ export async function resolveLoginShellEnv(
     }
   }
 
-  const run = async (): Promise<NodeJS.ProcessEnv> => {
+  const run = async (): Promise<{ env: NodeJS.ProcessEnv; diag: LoginShellEnvDiagnostics }> => {
     const platform = options.platform ?? process.platform;
     const baseEnv = options.baseEnv ?? process.env;
     const homeDir = options.homeDir ?? baseEnv["HOME"] ?? os.homedir();
@@ -312,33 +429,73 @@ export async function resolveLoginShellEnv(
     const sanitizedBase = sanitizeProcessEnv(baseEnv);
 
     if (platform === "win32") {
-      return sanitizedBase;
+      const pathEntries = (sanitizedBase["PATH"] ?? sanitizedBase["Path"] ?? "")
+        .split(";")
+        .filter((p) => p.trim().length > 0).length;
+      return {
+        env: sanitizedBase,
+        diag: {
+          resolvedFrom: "win32_base",
+          resolvedAt: new Date().toISOString(),
+          pathEntryCount: pathEntries,
+          degraded: false,
+        },
+      };
     }
 
     const shellPath = resolveDefaultUnixShell(platform, sanitizedBase, options.shellPath);
     const uuid = options.sentinelUuid ?? crypto.randomUUID();
     const startSentinel = `__FDBASE_SHELL_ENV_START_${uuid}__`;
     const endSentinel = `__FDBASE_SHELL_ENV_END_${uuid}__`;
-    const args = buildLoginShellArgs(shellPath, startSentinel, endSentinel);
     const executor = options.execShellImpl ?? defaultShellExecutor;
+    const execEnv: NodeJS.ProcessEnv = {
+      ...sanitizedBase,
+      // Prevent interactive shells from blocking on prompts or telemetry.
+      FDBASE_RESOLVING_SHELL_ENV: "1",
+      DISABLE_AUTO_UPDATE: "true",
+    };
 
     let shellEnv: NodeJS.ProcessEnv | null = null;
+    let resolvedFrom: LoginShellEnvSource = "fallback";
+
+    // 1. Try interactive login shell (`-i -l -c`) so ~/.zshrc / ~/.bashrc / ~/.zprofile all load.
     try {
-      const result = await executor(shellPath, args, {
+      const interactiveArgs = buildLoginShellArgs(shellPath, startSentinel, endSentinel, true);
+      const result = await executor(shellPath, interactiveArgs, {
         timeout: timeoutMs,
         maxBuffer: MAX_SHELL_ENV_BUFFER_BYTES,
-        env: {
-          ...sanitizedBase,
-          // Prevent interactive shells from blocking on prompts or telemetry.
-          FDBASE_RESOLVING_SHELL_ENV: "1",
-          DISABLE_AUTO_UPDATE: "true",
-        },
+        env: execEnv,
         shell: false,
       });
       shellEnv = parseSentinelEnvOutput(result.stdout, startSentinel, endSentinel);
+      if (shellEnv) {
+        resolvedFrom = "interactive_login_shell";
+      }
     } catch {
-      // Timed out or shell unavailable; fall back cleanly to sanitized baseEnv + fallback PATHs.
       shellEnv = null;
+    }
+
+    // 2. Fast fallback to non-interactive login shell (`-l -c`) when interactive rc profiles hang/fail
+    // (still captures Homebrew `brew shellenv` in `~/.zprofile` and `/etc/paths`).
+    if (!shellEnv) {
+      const baseName = path.basename(shellPath).toLowerCase();
+      if (baseName !== "csh" && baseName !== "tcsh") {
+        try {
+          const nonInteractiveArgs = buildLoginShellArgs(shellPath, startSentinel, endSentinel, false);
+          const result = await executor(shellPath, nonInteractiveArgs, {
+            timeout: Math.min(timeoutMs, DEFAULT_NON_INTERACTIVE_SHELL_TIMEOUT_MS),
+            maxBuffer: MAX_SHELL_ENV_BUFFER_BYTES,
+            env: execEnv,
+            shell: false,
+          });
+          shellEnv = parseSentinelEnvOutput(result.stdout, startSentinel, endSentinel);
+          if (shellEnv) {
+            resolvedFrom = "login_shell";
+          }
+        } catch {
+          shellEnv = null;
+        }
+      }
     }
 
     const mergedRaw: NodeJS.ProcessEnv = {
@@ -348,24 +505,47 @@ export async function resolveLoginShellEnv(
     delete mergedRaw["FDBASE_RESOLVING_SHELL_ENV"];
 
     const merged = sanitizeProcessEnv(mergedRaw);
+    const dynamicEntries = discoverDynamicToolchainPathEntries(homeDir, platform);
+    const fallbackWithDynamic =
+      dynamicEntries.length > 0
+        ? [...DEFAULT_FALLBACK_PATH_ENTRIES, ...dynamicEntries]
+        : DEFAULT_FALLBACK_PATH_ENTRIES;
     merged["PATH"] = mergePathEntries(
       shellEnv?.["PATH"],
       sanitizedBase["PATH"],
       homeDir,
       platform,
+      fallbackWithDynamic,
     );
 
-    return merged;
+    const pathEntryCount = merged["PATH"]
+      .split(":")
+      .filter((entry) => entry.trim().length > 0).length;
+
+    return {
+      env: merged,
+      diag: {
+        resolvedFrom,
+        resolvedAt: new Date().toISOString(),
+        pathEntryCount,
+        degraded: resolvedFrom === "fallback",
+        shellPath,
+      },
+    };
   };
 
   if (!cacheable) {
-    return run();
+    return (await run()).env;
   }
 
-  inflightDefaultPromise = run();
+  const pending = run();
+  inflightDefaultPromise = pending.then((res) => res.env);
   try {
-    const resolved = await inflightDefaultPromise;
+    const { env: resolved, diag } = await pending;
     cachedDefaultEnv = Object.freeze({ ...resolved });
+    cachedDefaultDiagnostics = diag;
+    // Degraded fallback results use a short 30s TTL so cold-start timeouts recover automatically.
+    cachedDefaultEnvExpiresAt = diag.degraded ? Date.now() + DEGRADED_ENV_CACHE_TTL_MS : null;
     return { ...resolved };
   } finally {
     inflightDefaultPromise = null;

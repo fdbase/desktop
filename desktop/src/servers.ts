@@ -1,12 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import tls from "node:tls";
 import type {
   CompanionSyncMode,
   DesktopAppPreferences,
   DesktopAppPreferencesPatch,
   LocalDevServerCandidate,
   LocalCapabilities,
+  ProbeServerOptions,
+  ServerCertInspectionResult,
   ServerEnvColor,
   ServerTrustLevel,
 } from "./ipc-types.js";
@@ -15,6 +19,8 @@ import { normalizeServerOrigin } from "./security.js";
 export const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
 export const ENCRYPTED_PREFIX = "enc:";
 export const DEFAULT_DESKTOP_CLIENT_VERSION = "0.2.0";
+export const DEFAULT_PROBE_CACHE_TTL_MS = 8_000;
+const PROBE_DISK_SAVE_THROTTLE_MS = 60_000;
 
 export type VersionSkewStatus = "compatible" | "upgrade_recommended" | "upgrade_required";
 
@@ -54,6 +60,279 @@ export function computeCertSpkiSha256(certPemOrDer: string | Buffer): string {
   const x509 = new crypto.X509Certificate(certPemOrDer);
   const spkiDer = x509.publicKey.export({ type: "spki", format: "der" });
   return crypto.createHash("sha256").update(spkiDer).digest("hex");
+}
+
+export type ServerTlsCertInspection = ServerCertInspectionResult;
+
+/**
+ * Pure read-only TLS certificate inspector for HTTPS servers (used to show self-signed
+ * certificate SPKI SHA-256 fingerprints for explicit human confirmation & pinning).
+ * Sends ZERO HTTP bytes and ZERO credentials; disconnects immediately after TLS handshake.
+ */
+export async function inspectServerTlsCertificate(
+  originOrUrl: string,
+  timeoutMs = 5_000,
+): Promise<ServerCertInspectionResult> {
+  const canonicalOrigin = normalizeUserServerUrl(originOrUrl);
+  const parsed = new URL(canonicalOrigin);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`TLS certificate inspection requires an https:// origin, got "${canonicalOrigin}"`);
+  }
+
+  const hostname = parsed.hostname;
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : 443;
+  const isIpLiteral = /^[\d.]+$/.test(hostname) || hostname.includes(":");
+  const boundedTimeout = Math.max(500, Math.min(15_000, Math.floor(timeoutMs)));
+
+  return new Promise<ServerCertInspectionResult>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, result?: ServerCertInspectionResult): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      if (err) {
+        reject(err);
+      } else if (result) {
+        resolve(result);
+      }
+    };
+
+    const socket = tls.connect(
+      {
+        host: hostname,
+        port,
+        ...(isIpLiteral ? {} : { servername: hostname }),
+        rejectUnauthorized: false,
+      },
+      () => {
+        try {
+          const peerCert = socket.getPeerCertificate(true);
+          if (!peerCert || !peerCert.raw || peerCert.raw.length === 0) {
+            finish(new Error("Remote server did not present a TLS certificate"));
+            return;
+          }
+          const x509 = new crypto.X509Certificate(peerCert.raw);
+          const spkiSha256 = computeCertSpkiSha256(peerCert.raw);
+          const fingerprint256 = x509.fingerprint256.replace(/:/g, "").toLowerCase();
+          const selfSigned = x509.subject === x509.issuer && x509.verify(x509.publicKey);
+          const hostnameCheckErr = tls.checkServerIdentity(hostname, peerCert);
+          const hostnameMatch = hostnameCheckErr === undefined;
+
+          finish(undefined, {
+            origin: canonicalOrigin,
+            hostname,
+            port,
+            subject: x509.subject,
+            issuer: x509.issuer,
+            ...(x509.subjectAltName ? { subjectAltName: x509.subjectAltName } : {}),
+            validFrom: x509.validFrom,
+            validTo: x509.validTo,
+            spkiSha256,
+            fingerprint256,
+            selfSigned,
+            hostnameMatch,
+          });
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        }
+      },
+    );
+
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error("TLS certificate inspection timed out");
+      timeoutErr.name = "TimeoutError";
+      finish(timeoutErr);
+    }, boundedTimeout);
+    timer.unref();
+
+    socket.once("error", (err) => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    });
+  });
+}
+
+/**
+ * Creates a strict single-origin `FetchLike` that verifies the server's leaf X.509 SPKI SHA-256
+ * fingerprint inside TLS `checkServerIdentity` BEFORE any HTTP request bytes or Authorization
+ * headers are transmitted (defeating MITM credential leakage).
+ */
+export function createSpkiPinnedFetch(expectedOrigin: string, expectedFingerprint: string): FetchLike {
+  const canonicalOrigin = new URL(expectedOrigin).origin;
+  const expectedFp = normalizeSpkiFingerprint(expectedFingerprint);
+
+  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" || parsed.origin !== canonicalOrigin) {
+      return Promise.reject(new Error(`Pinned fetch rejected URL outside ${canonicalOrigin}`));
+    }
+
+    return new Promise<Response>((resolve, reject) => {
+      const reqHeaders: Record<string, string> = {};
+      if (init?.headers) {
+        if (init.headers instanceof Headers) {
+          init.headers.forEach((v, k) => {
+            reqHeaders[k] = v;
+          });
+        } else if (Array.isArray(init.headers)) {
+          for (const [k, v] of init.headers) {
+            reqHeaders[k] = v;
+          }
+        } else {
+          for (const [k, v] of Object.entries(init.headers)) {
+            if (typeof v === "string") {
+              reqHeaders[k] = v;
+            }
+          }
+        }
+      }
+
+      const verifyCertBuffer = (raw?: Buffer): Error | undefined => {
+        if (!raw || raw.length === 0) {
+          const err = new Error("TLS SPKI fingerprint mismatch: missing peer certificate") as Error & {
+            code?: string;
+          };
+          err.code = "TLS_PIN_MISMATCH";
+          return err;
+        }
+        try {
+          const actual = computeCertSpkiSha256(raw);
+          if (actual !== expectedFp) {
+            const err = new Error("TLS SPKI fingerprint mismatch") as Error & { code?: string };
+            err.code = "TLS_PIN_MISMATCH";
+            return err;
+          }
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err : new Error("TLS SPKI verification failed");
+        }
+      };
+
+      const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(":");
+      const targetPort = parsed.port ? Number.parseInt(parsed.port, 10) : 443;
+
+      let settled = false;
+      const doneReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        init?.signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      };
+      const doneResolve = (resp: Response): void => {
+        if (settled) return;
+        settled = true;
+        init?.signal?.removeEventListener("abort", onAbort);
+        resolve(resp);
+      };
+
+      // Step 1: Establish TLS and verify leaf SPKI SHA-256 BEFORE creating http.ClientRequest.
+      // It is mathematically impossible for any HTTP request line or Authorization header to be sent on mismatch.
+      const tlsSocket = tls.connect({
+        host: parsed.hostname,
+        port: targetPort,
+        ...(isIpLiteral ? {} : { servername: parsed.hostname }),
+        rejectUnauthorized: false,
+      });
+
+      let activeReq: http.ClientRequest | null = null;
+      const onAbort = () => {
+        const abortErr = new Error("Request aborted");
+        abortErr.name = "AbortError";
+        if (activeReq) {
+          activeReq.destroy(abortErr);
+        }
+        tlsSocket.destroy(abortErr);
+        doneReject(abortErr);
+      };
+
+      if (init?.signal) {
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      tlsSocket.once("error", (err) => {
+        doneReject(err instanceof Error ? err : new Error(String(err)));
+      });
+
+      tlsSocket.once("secureConnect", () => {
+        if (settled) {
+          tlsSocket.destroy();
+          return;
+        }
+        const peerCert = tlsSocket.getPeerCertificate(true);
+        const checkErr = verifyCertBuffer(peerCert?.raw);
+        if (checkErr) {
+          tlsSocket.destroy();
+          doneReject(checkErr);
+          return;
+        }
+
+        // Step 2: Leaf SPKI pin verified! Reuse the authenticated TLS socket for the single HTTP request.
+        const singleUseAgent = new http.Agent({ keepAlive: false });
+        (singleUseAgent as http.Agent & { createConnection: () => tls.TLSSocket }).createConnection =
+          () => tlsSocket;
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: targetPort,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: init?.method || "GET",
+            headers: {
+              ...reqHeaders,
+              Connection: "close",
+            },
+            agent: singleUseAgent,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer | string) => {
+              chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+            });
+            res.on("end", () => {
+              const rawBody = Buffer.concat(chunks);
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (typeof v === "string") {
+                  headers.set(k, v);
+                } else if (Array.isArray(v)) {
+                  headers.set(k, v.join(", "));
+                }
+              }
+              doneResolve(
+                new Response(rawBody, {
+                  status: res.statusCode ?? 500,
+                  statusText: res.statusMessage ?? "",
+                  headers,
+                }),
+              );
+            });
+          },
+        );
+        activeReq = req;
+        req.on("error", (err) => {
+          doneReject(err instanceof Error ? err : new Error(String(err)));
+        });
+
+        if (typeof init?.body === "string") {
+          req.write(init.body);
+        } else if (init?.body instanceof Uint8Array) {
+          req.write(Buffer.from(init.body));
+        }
+        req.end();
+      });
+    });
+  };
 }
 
 function parseSemverTuple(raw: string): [number, number, number] | null {
@@ -438,6 +717,12 @@ export class ServerManager {
     minimizeToTray: true,
   };
   private servers: PersistedServerProfile[] = [];
+  private readonly inflightProbes = new Map<string, Promise<ServerProbeResult>>();
+  private readonly probeCache = new Map<
+    string,
+    { readonly result: ServerProbeResult; readonly cachedAtMs: number }
+  >();
+  private readonly lastProbeDiskSaveMs = new Map<string, number>();
 
   constructor(options: ServerManagerOptions) {
     this.configPath = options.configPath;
@@ -537,13 +822,24 @@ export class ServerManager {
     this.lockedCompanionServerId =
       requestedLocked && this.servers.some((s) => s.id === requestedLocked) ? requestedLocked : null;
     if (isRecord(parsed.preferences)) {
-      this.preferences = {
+      const loadedPrefs: Record<string, unknown> = {
         launchAtLogin: Boolean(parsed.preferences["launchAtLogin"]),
         minimizeToTray:
           parsed.preferences["minimizeToTray"] !== undefined
             ? Boolean(parsed.preferences["minimizeToTray"])
             : true,
       };
+      if (
+        parsed.preferences["themeSource"] === "system" ||
+        parsed.preferences["themeSource"] === "light" ||
+        parsed.preferences["themeSource"] === "dark"
+      ) {
+        loadedPrefs["themeSource"] = parsed.preferences["themeSource"];
+      }
+      if (typeof parsed.preferences["showTopChrome"] === "boolean") {
+        loadedPrefs["showTopChrome"] = parsed.preferences["showTopChrome"];
+      }
+      this.preferences = loadedPrefs as unknown as DesktopAppPreferences;
     }
   }
 
@@ -753,14 +1049,29 @@ export class ServerManager {
   }
 
   setAppPreferences(patch: DesktopAppPreferencesPatch): DesktopAppPreferences {
-    this.preferences = {
+    const patchRec = patch as unknown as Record<string, unknown>;
+    const nextRec: Record<string, unknown> = {
+      ...(this.preferences as unknown as Record<string, unknown>),
       launchAtLogin:
-        patch.launchAtLogin !== undefined ? Boolean(patch.launchAtLogin) : this.preferences.launchAtLogin,
+        patch.launchAtLogin !== undefined
+          ? Boolean(patch.launchAtLogin)
+          : this.preferences.launchAtLogin,
       minimizeToTray:
         patch.minimizeToTray !== undefined
           ? Boolean(patch.minimizeToTray)
           : this.preferences.minimizeToTray,
     };
+    if (
+      patchRec["themeSource"] === "system" ||
+      patchRec["themeSource"] === "light" ||
+      patchRec["themeSource"] === "dark"
+    ) {
+      nextRec["themeSource"] = patchRec["themeSource"];
+    }
+    if (typeof patchRec["showTopChrome"] === "boolean") {
+      nextRec["showTopChrome"] = patchRec["showTopChrome"];
+    }
+    this.preferences = nextRec as unknown as DesktopAppPreferences;
     this.save();
     return this.getAppPreferences();
   }
@@ -882,188 +1193,284 @@ export class ServerManager {
   }
 
   /**
-   * Concurrently probes an FDBase server's liveness (`/api/v1/healthz`, fallback `/healthz`,
-   * plus `/api/v1/health` for version metadata) and white-label brand (`/api/v1/brand`).
-   * If `idOrUrl` matches a saved server ID, cached `brandName` and `serverVersion`
-   * are automatically persisted.
+   * Returns the most recently cached probe result for a server ID or origin without network I/O.
+   */
+  getLastProbeResult(idOrUrl: string): ServerProbeResult | null {
+    const record = this.servers.find((s) => s.id === idOrUrl);
+    let targetOrigin: string;
+    try {
+      targetOrigin = record ? record.url : normalizeUserServerUrl(idOrUrl);
+    } catch {
+      return null;
+    }
+    const pin = record?.pinnedCertSpkiSha256 ?? "";
+    const exact = this.probeCache.get(`${targetOrigin}|${pin}`);
+    if (exact) {
+      return exact.result;
+    }
+    for (const [key, entry] of this.probeCache.entries()) {
+      if (key.startsWith(`${targetOrigin}|`)) {
+        return entry.result;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Concurrently probes an FDBase server's liveness (`/api/v1/capabilities`, fallback
+   * `/api/v1/healthz` -> `/healthz` + `/api/v1/health`) and white-label brand (`/api/v1/brand`).
+   * Features:
+   * - Single total timeout deadline (no stacked 3x5s hangs)
+   * - Immediate short-circuit on transport/TLS/timeout failures
+   * - Optional temporary SPKI pin (`pinnedCertSpkiSha256`) for self-signed pre-flight verification
+   * - In-flight deduplication and short 8s read-only cache (`force: true` bypasses cache)
+   * - Throttled disk writes when only `lastCheckedAt` changes
    */
   async probeServer(
     idOrUrl: string,
-    options: { timeoutMs?: number; apiToken?: string; fetchImpl?: FetchLike } = {},
+    options: ProbeServerOptions & {
+      apiToken?: string;
+      fetchImpl?: FetchLike;
+      cacheTtlMs?: number;
+    } = {},
   ): Promise<ServerProbeResult> {
     const record = this.servers.find((s) => s.id === idOrUrl);
     const targetOrigin = record ? record.url : normalizeUserServerUrl(idOrUrl);
+    const effectivePin = options.pinnedCertSpkiSha256?.trim()
+      ? normalizeSpkiFingerprint(options.pinnedCertSpkiSha256)
+      : record?.pinnedCertSpkiSha256;
+    const cacheKey = `${targetOrigin}|${effectivePin ?? ""}`;
+    const cacheTtlMs = Math.max(0, Math.floor(options.cacheTtlMs ?? DEFAULT_PROBE_CACHE_TTL_MS));
+    const useCache = !options.force && !options.fetchImpl && !options.apiToken;
+
+    if (useCache) {
+      const cached = this.probeCache.get(cacheKey);
+      if (cached && Date.now() - cached.cachedAtMs < cacheTtlMs) {
+        return cached.result;
+      }
+      const inflight = this.inflightProbes.get(cacheKey);
+      if (inflight) {
+        return inflight;
+      }
+    }
+
     const token =
       options.apiToken ??
       (record?.encryptedToken ? this.secretStore.decrypt(record.encryptedToken) : undefined);
-    const timeoutMs = options.timeoutMs ?? this.probeTimeoutMs;
-    const activeFetch = options.fetchImpl ?? this.fetchImpl;
-    const started = Date.now();
+    const timeoutMs = Math.max(50, Math.floor(options.timeoutMs ?? this.probeTimeoutMs));
+    const activeFetch =
+      options.fetchImpl ??
+      (effectivePin && targetOrigin.startsWith("https://")
+        ? createSpkiPinnedFetch(targetOrigin, effectivePin)
+        : this.fetchImpl);
 
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
+    const runProbe = async (): Promise<ServerProbeResult> => {
+      const started = Date.now();
+      const deadlineMs = started + timeoutMs;
+      const remainingTimeout = () => Math.max(50, deadlineMs - Date.now());
+
+      const headers: Record<string, string> = { Accept: "application/json" };
+      if (token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+
+      try {
+        // Wave 1: probe /api/v1/capabilities and /api/v1/brand concurrently while preserving transport errors.
+        const [capSettled, brandSettled] = await Promise.allSettled([
+          fetchJsonWithTimeout(
+            activeFetch,
+            `${targetOrigin}/api/v1/capabilities`,
+            headers,
+            remainingTimeout(),
+          ),
+          fetchJsonWithTimeout(
+            activeFetch,
+            `${targetOrigin}/api/v1/brand`,
+            headers,
+            remainingTimeout(),
+          ),
+        ]);
+
+        // Short-circuit immediately if BOTH requests failed at the transport/TLS/timeout layer
+        // instead of burning another full timeout cycle on `/api/v1/healthz`.
+        if (capSettled.status === "rejected" && brandSettled.status === "rejected") {
+          throw capSettled.reason;
+        }
+
+        const capResp = capSettled.status === "fulfilled" ? capSettled.value : null;
+        const brandResp = brandSettled.status === "fulfilled" ? brandSettled.value : null;
+
+        let capabilities: ServerCapabilitiesResponse | undefined;
+        if (capResp?.ok && isRecord(capResp.body) && isCapabilitiesPayload(capResp.body)) {
+          capabilities = parseCapabilitiesPayload(capResp.body);
+        }
+
+        let healthy = Boolean(capabilities);
+        let statusStr = capabilities ? "ok" : "";
+        let version = capabilities?.server_version;
+        let setupRequired = capabilities?.setup_required;
+        let oidcEnabled = capabilities?.oidc_enabled;
+
+        if (!capabilities) {
+          const initialHealthResp = await fetchJsonWithTimeout(
+            activeFetch,
+            `${targetOrigin}/api/v1/healthz`,
+            headers,
+            remainingTimeout(),
+          );
+
+          let healthResp = initialHealthResp;
+          if (healthResp.statusCode === 404 && Date.now() < deadlineMs) {
+            healthResp = await fetchJsonWithTimeout(
+              activeFetch,
+              `${targetOrigin}/healthz`,
+              headers,
+              remainingTimeout(),
+            );
+          }
+
+          const hasValidHealthJson =
+            healthResp.ok &&
+            isRecord(healthResp.body) &&
+            (typeof healthResp.body["status"] === "string" ||
+              typeof healthResp.body["ready"] === "boolean" ||
+              typeof healthResp.body["ok"] === "boolean");
+          healthy = hasValidHealthJson;
+          statusStr =
+            extractString(healthResp.body, "status") ??
+            (healthy ? "ok" : healthResp.ok ? "not_fdbase" : `http_${healthResp.statusCode}`);
+          version = extractString(healthResp.body, "version");
+
+          if (healthy && Date.now() < deadlineMs) {
+            const [infoResp, setupResp] = await Promise.all([
+              !version
+                ? fetchJsonWithTimeout(
+                    activeFetch,
+                    `${targetOrigin}/api/v1/health`,
+                    headers,
+                    remainingTimeout(),
+                  ).catch(() => null)
+                : Promise.resolve(null),
+              fetchJsonWithTimeout(
+                activeFetch,
+                `${targetOrigin}/api/v1/setup/status`,
+                headers,
+                remainingTimeout(),
+              ).catch(() => null),
+            ]);
+            if (infoResp?.ok && isRecord(infoResp.body)) {
+              version = extractString(infoResp.body, "version") ?? version;
+              if (!statusStr) {
+                statusStr = extractString(infoResp.body, "status") ?? "ok";
+              }
+            }
+            if (setupResp?.ok && isRecord(setupResp.body)) {
+              if (typeof setupResp.body["initialized"] === "boolean") {
+                setupRequired = !setupResp.body["initialized"];
+              }
+            }
+          }
+        }
+
+        let brand: BrandInfo | undefined;
+        if (brandResp?.ok && isRecord(brandResp.body)) {
+          const brandName = extractString(brandResp.body, "brandName");
+          if (brandName) {
+            brand = brandResp.body as unknown as BrandInfo;
+          }
+        }
+
+        const versionSkew = evaluateVersionSkew(this.desktopVersion, capabilities);
+        const latencyMs = Date.now() - started;
+
+        if (record) {
+          let metaChanged = false;
+          if (brand?.brandName && record.brandName !== brand.brandName) {
+            record.brandName = brand.brandName;
+            metaChanged = true;
+          }
+          if (version && record.serverVersion !== version) {
+            record.serverVersion = version;
+            metaChanged = true;
+          }
+          const nowMs = Date.now();
+          const hadPriorCheck = Boolean(record.lastCheckedAt);
+          record.lastCheckedAt = new Date(nowMs).toISOString();
+          const lastSavedMs = this.lastProbeDiskSaveMs.get(record.id) ?? 0;
+          if (metaChanged || !hadPriorCheck || nowMs - lastSavedMs >= PROBE_DISK_SAVE_THROTTLE_MS) {
+            record.updatedAt = record.lastCheckedAt;
+            this.lastProbeDiskSaveMs.set(record.id, nowMs);
+            this.save();
+          }
+        }
+
+        let unhealthyErrorCode: string | undefined;
+        let unhealthyError: string | undefined;
+        if (!healthy) {
+          if (statusStr === "not_fdbase") {
+            unhealthyErrorCode = "NOT_FDBASE";
+            unhealthyError = "Server responded, but is not an FDBase instance";
+          } else if (statusStr.startsWith("http_")) {
+            const httpCode = statusStr.slice("http_".length);
+            unhealthyErrorCode = `HTTP_${httpCode}`;
+            unhealthyError = `Server returned HTTP ${httpCode}`;
+          } else {
+            unhealthyErrorCode = "UNHEALTHY";
+            unhealthyError = `Server health check failed (${statusStr || "unknown"})`;
+          }
+        }
+
+        return {
+          reachable: true,
+          healthy,
+          url: targetOrigin,
+          status: statusStr,
+          ...(version ? { version } : {}),
+          ...(capabilities?.min_desktop_version
+            ? { minDesktopVersion: capabilities.min_desktop_version }
+            : {}),
+          ...(setupRequired !== undefined ? { setupRequired } : {}),
+          ...(oidcEnabled !== undefined ? { oidcEnabled } : {}),
+          ...(capabilities?.features ? { features: [...capabilities.features] } : {}),
+          versionSkew,
+          ...(capabilities ? { capabilities } : {}),
+          ...(brand?.brandName ? { brandName: brand.brandName } : {}),
+          ...(brand?.brandNameZh ? { brandNameZh: brand.brandNameZh } : {}),
+          ...(brand ? { brand } : {}),
+          latencyMs,
+          ...(unhealthyErrorCode ? { errorCode: unhealthyErrorCode } : {}),
+          ...(unhealthyError ? { error: unhealthyError } : {}),
+        };
+      } catch (err) {
+        const details = extractNetworkErrorDetails(err);
+        return {
+          reachable: false,
+          healthy: false,
+          url: targetOrigin,
+          status: "unreachable",
+          latencyMs: Date.now() - started,
+          ...(details.code ? { errorCode: details.code } : {}),
+          error: details.message,
+        };
+      }
+    };
+
+    if (!useCache) {
+      const res = await runProbe();
+      this.probeCache.set(cacheKey, { result: res, cachedAtMs: Date.now() });
+      return res;
     }
 
+    const promise = runProbe();
+    this.inflightProbes.set(cacheKey, promise);
     try {
-      // Probe /api/v1/capabilities (primary) and /api/v1/brand concurrently,
-      // falling back cleanly to /api/v1/healthz + /healthz + /api/v1/health + /api/v1/setup/status
-      // for older servers.
-      const [capResp, brandResp] = await Promise.all([
-        fetchJsonWithTimeout(
-          activeFetch,
-          `${targetOrigin}/api/v1/capabilities`,
-          headers,
-          timeoutMs,
-        ).catch(() => null),
-        fetchJsonWithTimeout(activeFetch, `${targetOrigin}/api/v1/brand`, headers, timeoutMs).catch(
-          () => null,
-        ),
-      ]);
-
-      let capabilities: ServerCapabilitiesResponse | undefined;
-      if (capResp?.ok && isRecord(capResp.body) && isCapabilitiesPayload(capResp.body)) {
-        capabilities = parseCapabilitiesPayload(capResp.body);
+      const res = await promise;
+      this.probeCache.set(cacheKey, { result: res, cachedAtMs: Date.now() });
+      return res;
+    } finally {
+      if (this.inflightProbes.get(cacheKey) === promise) {
+        this.inflightProbes.delete(cacheKey);
       }
-
-      let healthy = Boolean(capabilities);
-      let statusStr = capabilities ? "ok" : "";
-      let version = capabilities?.server_version;
-      let setupRequired = capabilities?.setup_required;
-      let oidcEnabled = capabilities?.oidc_enabled;
-
-      if (!capabilities) {
-        const initialHealthResp = await fetchJsonWithTimeout(
-          activeFetch,
-          `${targetOrigin}/api/v1/healthz`,
-          headers,
-          timeoutMs,
-        );
-
-        let healthResp = initialHealthResp;
-        if (healthResp.statusCode === 404) {
-          healthResp = await fetchJsonWithTimeout(
-            activeFetch,
-            `${targetOrigin}/healthz`,
-            headers,
-            timeoutMs,
-          );
-        }
-
-        const hasValidHealthJson =
-          healthResp.ok &&
-          isRecord(healthResp.body) &&
-          (typeof healthResp.body["status"] === "string" ||
-            typeof healthResp.body["ready"] === "boolean" ||
-            typeof healthResp.body["ok"] === "boolean");
-        healthy = hasValidHealthJson;
-        statusStr =
-          extractString(healthResp.body, "status") ??
-          (healthy ? "ok" : healthResp.ok ? "not_fdbase" : `http_${healthResp.statusCode}`);
-        version = extractString(healthResp.body, "version");
-
-        if (healthy) {
-          const [infoResp, setupResp] = await Promise.all([
-            !version
-              ? fetchJsonWithTimeout(
-                  activeFetch,
-                  `${targetOrigin}/api/v1/health`,
-                  headers,
-                  timeoutMs,
-                ).catch(() => null)
-              : Promise.resolve(null),
-            fetchJsonWithTimeout(
-              activeFetch,
-              `${targetOrigin}/api/v1/setup/status`,
-              headers,
-              timeoutMs,
-            ).catch(() => null),
-          ]);
-          if (infoResp?.ok && isRecord(infoResp.body)) {
-            version = extractString(infoResp.body, "version") ?? version;
-            if (!statusStr) {
-              statusStr = extractString(infoResp.body, "status") ?? "ok";
-            }
-          }
-          if (setupResp?.ok && isRecord(setupResp.body)) {
-            if (typeof setupResp.body["initialized"] === "boolean") {
-              setupRequired = !setupResp.body["initialized"];
-            }
-          }
-        }
-      }
-
-      let brand: BrandInfo | undefined;
-      if (brandResp?.ok && isRecord(brandResp.body)) {
-        const brandName = extractString(brandResp.body, "brandName");
-        if (brandName) {
-          brand = brandResp.body as unknown as BrandInfo;
-        }
-      }
-
-      const versionSkew = evaluateVersionSkew(this.desktopVersion, capabilities);
-      const latencyMs = Date.now() - started;
-
-      if (record) {
-        if (brand?.brandName) {
-          record.brandName = brand.brandName;
-        }
-        if (version) {
-          record.serverVersion = version;
-        }
-        record.lastCheckedAt = new Date().toISOString();
-        record.updatedAt = record.lastCheckedAt;
-        this.save();
-      }
-
-      let unhealthyErrorCode: string | undefined;
-      let unhealthyError: string | undefined;
-      if (!healthy) {
-        if (statusStr === "not_fdbase") {
-          unhealthyErrorCode = "NOT_FDBASE";
-          unhealthyError = "Server responded, but is not an FDBase instance";
-        } else if (statusStr.startsWith("http_")) {
-          const httpCode = statusStr.slice("http_".length);
-          unhealthyErrorCode = `HTTP_${httpCode}`;
-          unhealthyError = `Server returned HTTP ${httpCode}`;
-        } else {
-          unhealthyErrorCode = "UNHEALTHY";
-          unhealthyError = `Server health check failed (${statusStr || "unknown"})`;
-        }
-      }
-
-      return {
-        reachable: true,
-        healthy,
-        url: targetOrigin,
-        status: statusStr,
-        ...(version ? { version } : {}),
-        ...(capabilities?.min_desktop_version
-          ? { minDesktopVersion: capabilities.min_desktop_version }
-          : {}),
-        ...(setupRequired !== undefined ? { setupRequired } : {}),
-        ...(oidcEnabled !== undefined ? { oidcEnabled } : {}),
-        ...(capabilities?.features ? { features: [...capabilities.features] } : {}),
-        versionSkew,
-        ...(capabilities ? { capabilities } : {}),
-        ...(brand?.brandName ? { brandName: brand.brandName } : {}),
-        ...(brand?.brandNameZh ? { brandNameZh: brand.brandNameZh } : {}),
-        ...(brand ? { brand } : {}),
-        latencyMs,
-        ...(unhealthyErrorCode ? { errorCode: unhealthyErrorCode } : {}),
-        ...(unhealthyError ? { error: unhealthyError } : {}),
-      };
-    } catch (err) {
-      const details = extractNetworkErrorDetails(err);
-      return {
-        reachable: false,
-        healthy: false,
-        url: targetOrigin,
-        status: "unreachable",
-        latencyMs: Date.now() - started,
-        ...(details.code ? { errorCode: details.code } : {}),
-        error: details.message,
-      };
     }
   }
 
@@ -1078,11 +1485,10 @@ export class ServerManager {
     ];
     const probes = await Promise.all(
       candidates.map(async (item): Promise<LocalDevServerCandidate | null> => {
-        const result = await this.probeServer(item.url, { timeoutMs });
+        const result = await this.probeServer(item.url, { timeoutMs, force: true });
         if (!result.reachable || !result.healthy) {
           return null;
         }
-        // Require either brand metadata or version/status ok from FDBase healthz.
         return {
           url: item.url,
           port: item.port,
@@ -1243,6 +1649,9 @@ function extractNetworkErrorDetails(err: unknown): { code?: string; message: str
   }
   if (rawCode === "ENOTFOUND" || rawCode === "EAI_AGAIN" || /ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(combined)) {
     return { code: "ENOTFOUND", message: "Hostname could not be resolved (DNS error)" };
+  }
+  if (rawCode === "TLS_PIN_MISMATCH" || /TLS SPKI fingerprint mismatch/i.test(combined)) {
+    return { code: "TLS_PIN_MISMATCH", message: "TLS certificate SPKI fingerprint does not match pinned value" };
   }
   if (
     rawCode === "DEPTH_ZERO_SELF_SIGNED_CERT" ||

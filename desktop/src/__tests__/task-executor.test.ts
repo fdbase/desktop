@@ -178,6 +178,10 @@ test("local_file_read hard-blocks sensitive directories and credential files ins
       "config/credentials.json",
       "tls/server.pem",
       ".netrc",
+      ".fdbase/credentials.json",
+      "agent/auth.json",
+      "oauth/tokens.json",
+      "cli/oauth_creds.json",
     ];
 
     for (const rel of sensitiveRelativePaths) {

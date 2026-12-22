@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { CompanionSyncManager } from "../companion/sync.js";
+import { SharedCredentialStore } from "../companion/credentials.js";
+import { CompanionSyncManager, parseJsonOrJsonc } from "../companion/sync.js";
 
 describe("companion: CompanionSyncManager", () => {
   let homeDir = "";
@@ -202,5 +203,70 @@ describe("companion: CompanionSyncManager", () => {
     const res = await manager.sync({ serverUrl: "https://solo.fdbase.dev" });
     assert.equal(res.results.every((r) => r.status === "skipped"), true);
     assert.equal((await manager.readActiveServer())?.server_url, "https://solo.fdbase.dev");
+  });
+
+  it("preserves post-sync user MCP edits on unsync({ restoreBackup: true }) and parses OpenCode JSONC", async () => {
+    const claudePath = path.join(homeDir, ".claude.json");
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify({ mcpServers: { original_mcp: { command: "orig" } } }, null, 2),
+      "utf8",
+    );
+
+    const opencodeDir = path.join(homeDir, ".config", "opencode");
+    fs.mkdirSync(opencodeDir, { recursive: true });
+    const opencodePath = path.join(opencodeDir, "opencode.json");
+    fs.writeFileSync(
+      opencodePath,
+      `// OpenCode JSONC config with comments & trailing comma\n{\n  /* block comment */\n  "model": "openai/gpt-5",\n  "mcp": {\n    "user_tool": { "type": "local", "command": ["u"], },\n  },\n}\n`,
+      "utf8",
+    );
+
+    const parsedJsonc = parseJsonOrJsonc(fs.readFileSync(opencodePath, "utf8")) as Record<string, unknown>;
+    assert.equal(parsedJsonc["model"], "openai/gpt-5");
+
+    const syncRes = await manager.sync({
+      serverUrl: "https://hq.fdbase.dev",
+      targets: ["claude", "opencode"],
+    });
+    assert.deepEqual(
+      syncRes.results.map((r) => r.status),
+      ["synced", "synced"],
+    );
+
+    // User adds a NEW MCP server to .claude.json AFTER FDBase sync.
+    const claudeWithNewTool = JSON.parse(fs.readFileSync(claudePath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    claudeWithNewTool.mcpServers["added_after_sync"] = { command: "my-new-mcp" };
+    fs.writeFileSync(claudePath, JSON.stringify(claudeWithNewTool, null, 2), "utf8");
+
+    // Calling unsync({ restoreBackup: true }) MUST NOT wipe `added_after_sync`!
+    const unsyncRes = await manager.unsync({
+      targets: ["claude"],
+      restoreBackup: true,
+    });
+    assert.equal(unsyncRes.results[0]?.status, "unsynced");
+    const claudeAfterUnsync = JSON.parse(fs.readFileSync(claudePath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok(claudeAfterUnsync.mcpServers["original_mcp"]);
+    assert.ok(claudeAfterUnsync.mcpServers["added_after_sync"], "post-sync user MCP must be preserved");
+    assert.equal(claudeAfterUnsync.mcpServers["fdbase"], undefined);
+
+    // SharedCredentialStore with preferFileFallback: true skips `security` CLI completely.
+    let securityCliCalls = 0;
+    const credStore = new SharedCredentialStore({
+      homeDir,
+      preferFileFallback: true,
+      runSecurityCli: () => {
+        securityCliCalls += 1;
+        return { status: 0, stdout: "" };
+      },
+    });
+    const backend = credStore.setToken("https://hq.fdbase.dev", "pat_secret_123", "tok-1");
+    assert.equal(backend, "file");
+    assert.equal(securityCliCalls, 0);
+    assert.equal(credStore.getToken("https://hq.fdbase.dev"), "pat_secret_123");
   });
 });

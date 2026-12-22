@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+    />
+    <title>FDBase Chrome</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --surface: #fafafa;
+        --surface-hover: #f0f0f3;
+        --border: #e8e8eb;
+        --border-strong: #d4d4da;
+        --ink: #09090b;
+        --ink-secondary: #323236;
+        --ink-muted: #505056;
+        --primary: #09090b;
+        --ok: #15803d;
+        --warn: #b45309;
+        --err: #ce2d32;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --bg: #0a0a0b;
+          --surface: #121213;
+          --surface-hover: #1e1e22;
+          --border: #262629;
+          --border-strong: #34343a;
+          --ink: #fafafa;
+          --ink-secondary: #d4d4d8;
+          --ink-muted: #b4b4ba;
+          --primary: #fafafa;
+          --ok: #22c55e;
+          --warn: #f59e0b;
+          --err: #e5484d;
+        }
+      }
+
+      :root[data-theme="dark"] {
+        --bg: #0a0a0b;
+        --surface: #121213;
+        --surface-hover: #1e1e22;
+        --border: #262629;
+        --border-strong: #34343a;
+        --ink: #fafafa;
+        --ink-secondary: #d4d4d8;
+        --ink-muted: #b4b4ba;
+        --primary: #fafafa;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #e5484d;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        font-size: 12px;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+        user-select: none;
+      }
+
+      .chrome-bar {
+        width: 100%;
+        height: 36px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 10px 0 80px;
+        background: var(--bg);
+        border-bottom: 1px solid var(--border);
+        -webkit-app-region: drag;
+      }
+
+      body.platform-nonmac .chrome-bar {
+        padding-left: 10px;
+      }
+
+      .chrome-group {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        -webkit-app-region: no-drag;
+      }
+
+      .chrome-icon-btn {
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--ink-muted);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+
+      .chrome-icon-btn:hover:not(:disabled) {
+        background: var(--surface-hover);
+        color: var(--ink);
+      }
+
+      .chrome-icon-btn:disabled {
+        opacity: 0.35;
+        cursor: not-allowed;
+      }
+
+      .chrome-icon-btn:focus-visible,
+      .chrome-pill:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary);
+      }
+
+      .chrome-icon-btn svg,
+      .chrome-pill svg {
+        width: 14px;
+        height: 14px;
+        display: block;
+        flex-shrink: 0;
+      }
+
+      .chrome-pill {
+        height: 26px;
+        max-width: 320px;
+        padding: 0 9px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--surface);
+        color: var(--ink);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+        min-width: 0;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+
+      .chrome-pill:hover {
+        background: var(--surface-hover);
+        border-color: var(--border-strong);
+      }
+
+      .chrome-pill-title {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .chrome-status-pill {
+        height: 24px;
+        padding: 0 8px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--ink-secondary);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+
+      .chrome-status-pill:hover {
+        background: var(--surface-hover);
+        border-color: var(--border-strong);
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--ink-muted);
+      }
+
+      .dot.ok,
+      .dot.personal {
+        background: var(--ok);
+      }
+
+      .dot.warn {
+        background: var(--warn);
+      }
+
+      .dot.err,
+      .dot.prod {
+        background: var(--err);
+      }
+
+      .dot.dev {
+        background: var(--ink-muted);
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      .sep {
+        width: 1px;
+        height: 14px;
+        background: var(--border);
+        margin: 0 2px;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .chrome-icon-btn,
+        .chrome-pill,
+        .chrome-status-pill {
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="chrome-bar">
+      <div class="chrome-group">
+        <button id="chrome-back-btn" class="chrome-icon-btn" type="button" aria-label="Back" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+        </button>
+        <button id="chrome-fwd-btn" class="chrome-icon-btn" type="button" aria-label="Forward" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        </button>
+        <button id="chrome-reload-btn" class="chrome-icon-btn" type="button" aria-label="Reload">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" />
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+        </button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="chrome-server-btn" class="chrome-pill" type="button" aria-label="Switch workspace">
+          <span id="chrome-env-dot" class="dot hidden" aria-hidden="true"></span>
+          <span id="chrome-server-title" class="chrome-pill-title">FDBase</span>
+          <svg id="chrome-lock-icon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5" y="11" width="14" height="10" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="chrome-group">
+        <button id="chrome-compute-btn" class="chrome-status-pill hidden" type="button">
+          <span id="chrome-compute-dot" class="dot" aria-hidden="true"></span>
+          <span id="chrome-compute-label"></span>
+        </button>
+        <button id="chrome-find-btn" class="chrome-icon-btn" type="button" aria-label="Find in page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+        </button>
+        <button id="chrome-prefs-btn" class="chrome-icon-btn" type="button" aria-label="Preferences">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14" />
+            <line x1="4" y1="10" x2="4" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="12" />
+            <line x1="12" y1="8" x2="12" y2="3" />
+            <line x1="20" y1="21" x2="20" y2="16" />
+            <line x1="20" y1="12" x2="20" y2="3" />
+            <line x1="2" y1="14" x2="6" y2="14" />
+            <line x1="10" y1="8" x2="14" y2="8" />
+            <line x1="18" y1="16" x2="22" y2="16" />
+          </svg>
+        </button>
+      </div>
+    </header>
+    <script src="/chrome.js" defer></script>
+  </body>
+</html>

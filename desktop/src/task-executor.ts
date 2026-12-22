@@ -3,12 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AllowedRootsSnapshot, TaskExecutorStatusIPC } from "./ipc-types.js";
+import { readResponseTextCapped } from "./local-discovery.js";
 import type { FetchLike } from "./servers.js";
 
 export const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
 export const DEFAULT_OLLAMA_CHAT_PATH = "/api/chat";
 export const DEFAULT_OLLAMA_TAGS_PATH = "/api/tags";
 export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_OLLAMA_CHAT_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_TASK_TIMEOUT_MS = 30_000;
 export const DEFAULT_OLLAMA_PROBE_TIMEOUT_MS = 2_000;
 export const DEFAULT_MAX_SLOTS = 4;
@@ -26,6 +28,7 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".azure",
   ".gcloud",
   ".git-credentials",
+  ".fdbase",
 ]);
 
 const SENSITIVE_FILE_NAMES = new Set([
@@ -33,6 +36,9 @@ const SENSITIVE_FILE_NAMES = new Set([
   ".master.key",
   "master.key",
   "secret.key",
+  "auth.json",
+  "tokens.json",
+  "oauth_creds.json",
   "id_rsa",
   "id_rsa.pub",
   "id_ed25519",
@@ -1126,7 +1132,13 @@ export class LocalTaskExecutor {
       );
     }
 
-    const rawText = await resp.text();
+    const rawText = await readResponseTextCapped(resp, MAX_OLLAMA_CHAT_RESPONSE_BYTES);
+    if (rawText === null) {
+      throw new TaskExecutorError(
+        "OLLAMA_ERROR",
+        `Local Ollama response exceeded ${MAX_OLLAMA_CHAT_RESPONSE_BYTES} byte limit`,
+      );
+    }
     if (!resp.ok) {
       throw new TaskExecutorError(
         "OLLAMA_ERROR",

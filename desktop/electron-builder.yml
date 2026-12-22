@@ -19,6 +19,10 @@ files:
   - node_modules/ws/**/*
 
 asar: true
+asarUnpack:
+  - build/trayTemplate.png
+  - build/trayTemplate@2x.png
+  - build/icon.png
 afterPack: scripts/after-pack.mjs
 
 protocols:
@@ -31,7 +35,11 @@ mac:
   category: public.app-category.productivity
   hardenedRuntime: true
   gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
+    LSMinimumSystemVersion: "12.0"
+    NSHighResolutionCapable: true
     NSLocalNetworkUsageDescription: FDBase Desktop discovers and connects to FDBase servers and local inference runtimes on your local network.
     NSBonjourServices:
       - _fdbase._tcp
@@ -44,6 +52,20 @@ mac:
       arch:
         - arm64
         - x64
+
+dmg:
+  iconSize: 96
+  window:
+    width: 540
+    height: 380
+  contents:
+    - x: 140
+      y: 185
+      type: file
+    - x: 400
+      y: 185
+      type: link
+      path: /Applications
 
 win:
   target:

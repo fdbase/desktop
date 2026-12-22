@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   buildCapabilitiesMap,
   collectHostHardwareInfo,
   COMPUTE_HEARTBEAT_PATH,
   ComputeNodeDaemon,
+  ComputeNodeWSClient,
+  defaultWebSocketFactory,
   normalizeNodeSlug,
+  WS_CLOSE_CODE_TLS_PIN_MISMATCH,
   type ComputeNodeHeartbeatPayload,
+  type WebSocketLike,
 } from "../compute-node.js";
+import { computeCertSpkiSha256 } from "../servers.js";
 
 const GO_RESOURCE_SLUG_RE = /^[a-z][a-z0-9_-]{0,62}[a-z0-9]$|^[a-z]$/;
 
@@ -185,5 +195,181 @@ test("ComputeNodeDaemon heartbeats exact backend contract, handles backoff recov
   } finally {
     await daemon.stop();
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+});
+
+test("ComputeNodeWSClient supports Ping/Pong keepalive, exposes diagnostics, and stops reconnecting on TLS_PIN_MISMATCH", async () => {
+  class KeepaliveMockSocket implements WebSocketLike {
+    readyState = 0;
+    pingCount = 0;
+    terminated = false;
+    private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    private readonly pongListeners = new Set<() => void>();
+
+    send(_data: string): void {}
+    close(code?: number, reason?: string): void {
+      this.readyState = 3;
+      this.emit("close", { code, reason });
+    }
+    ping(): void {
+      this.pingCount += 1;
+    }
+    terminate(): void {
+      this.terminated = true;
+      this.readyState = 3;
+      this.emit("close", { code: 1006, reason: "pong_timeout" });
+    }
+    onPong(listener: () => void): void {
+      this.pongListeners.add(listener);
+    }
+    addEventListener(type: "open", listener: () => void): void;
+    addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+    addEventListener(type: "close", listener: (event: { code?: number; reason?: string }) => void): void;
+    addEventListener(type: "error", listener: (event: unknown) => void): void;
+    addEventListener(type: string, listener: (...args: never[]) => void): void {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type)!.add(listener as (...args: unknown[]) => void);
+    }
+    triggerOpen(): void {
+      this.readyState = 1;
+      this.emit("open");
+    }
+    triggerPong(): void {
+      for (const fn of this.pongListeners) fn();
+    }
+    triggerClose(code: number, reason: string): void {
+      this.readyState = 3;
+      this.emit("close", { code, reason });
+    }
+    private emit(type: string, ...args: unknown[]): void {
+      for (const fn of this.listeners.get(type) ?? []) fn(...args);
+    }
+  }
+
+  const sockets: KeepaliveMockSocket[] = [];
+  const errors: Array<{ code: string; message: string }> = [];
+
+  const client = new ComputeNodeWSClient({
+    serverUrl: "https://box.example.com",
+    slug: "desk-node",
+    nodeToken: "node_tok_abc",
+    pingIntervalMs: 100,
+    pongTimeoutMs: 60,
+    initialBackoffMs: 40,
+    maxBackoffMs: 80,
+    getLocalCapabilities: () => ({
+      localFiles: false,
+      browserAutomation: false,
+      localCliAgents: false,
+      localModelBridge: false,
+    }),
+    getAllowedRoots: () => [],
+    webSocketFactory: () => {
+      const s = new KeepaliveMockSocket();
+      sockets.push(s);
+      return s;
+    },
+    onError: (e) => errors.push(e),
+  });
+
+  try {
+    client.connect();
+    assert.equal(sockets.length, 1);
+    sockets[0]!.triggerOpen();
+    assert.equal(client.lifecycleState, "connected");
+
+    // Wait for first ping, reply with pong -> stays connected and records lastPongAt.
+    await new Promise((r) => setTimeout(r, 125));
+    assert.ok(sockets[0]!.pingCount >= 1);
+    sockets[0]!.triggerPong();
+    const diagOnline = client.getDiagnostics();
+    assert.equal(diagOnline.state, "connected");
+    assert.ok(diagOnline.lastConnectedAt);
+    assert.ok(diagOnline.lastPongAt);
+
+    // Do NOT reply to next ping -> socket must be terminated and enter backoff.
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(sockets[0]!.terminated, true);
+
+    // Wait for reconnect socket, then simulate terminal TLS_PIN_MISMATCH close.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(sockets.length >= 2);
+    const latestSock = sockets[sockets.length - 1]!;
+    latestSock.triggerClose(WS_CLOSE_CODE_TLS_PIN_MISMATCH, "tls_pin_mismatch");
+    assert.equal(client.lifecycleState, "disconnected");
+    assert.equal(client.getDiagnostics().lastError, "TLS_PIN_MISMATCH");
+    assert.equal(errors[0]?.code, "TLS_PIN_MISMATCH");
+  } finally {
+    client.disconnect();
+  }
+});
+
+test("defaultWebSocketFactory verifies SPKI pin BEFORE sending HTTP Upgrade or Bearer node_token", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-ws-pin-"));
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "2",
+      "-nodes",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { stdio: "pipe" },
+  );
+
+  let upgradeRequestsSeen = 0;
+  let leakedAuth: string | undefined;
+  const tlsServer = https.createServer({
+    key: fs.readFileSync(keyPath, "utf8"),
+    cert: fs.readFileSync(certPath, "utf8"),
+  });
+  tlsServer.on("upgrade", (req, sock) => {
+    upgradeRequestsSeen += 1;
+    leakedAuth = req.headers["authorization"];
+    sock.destroy();
+  });
+  tlsServer.on("request", (req, res) => {
+    upgradeRequestsSeen += 1;
+    leakedAuth = req.headers["authorization"];
+    res.writeHead(403);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+  const addr = tlsServer.address() as AddressInfo;
+  const wsUrl = `wss://127.0.0.1:${addr.port}/api/v1/compute-nodes/desk-1/ws`;
+  const actualPin = computeCertSpkiSha256(fs.readFileSync(certPath, "utf8"));
+  assert.equal(actualPin.length, 64);
+
+  try {
+    const closeInfo = await new Promise<{ code?: number; reason?: string }>((resolve) => {
+      const sock = defaultWebSocketFactory(wsUrl, {
+        headers: { Authorization: "Bearer super_secret_node_token_never_leak" },
+        pinnedCertSpkiSha256: "f".repeat(64),
+      });
+      sock.addEventListener("error", () => {});
+      sock.addEventListener("close", (ev) => resolve(ev));
+    });
+
+    assert.equal(closeInfo.code, WS_CLOSE_CODE_TLS_PIN_MISMATCH);
+    assert.equal(closeInfo.reason, "tls_pin_mismatch");
+    assert.equal(upgradeRequestsSeen, 0, "mismatched SPKI pin must abort BEFORE any HTTP Upgrade bytes flush");
+    assert.equal(leakedAuth, undefined);
+  } finally {
+    await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

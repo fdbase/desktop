@@ -1,8 +1,8 @@
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import WsWebSocket from "ws";
 import {
   DEFAULT_LOCAL_CAPABILITY_FLAGS,
@@ -17,6 +17,7 @@ import {
   discoverLocalIntelligence,
   getLocalCliAgentSpec,
   getLocalModelServerSpec,
+  readResponseTextCapped,
   resolveBinaryInPath,
   type DiscoveredCliAgent,
   type DiscoveredLocalModelServer,
@@ -25,7 +26,7 @@ import {
   type LocalModelEngineId,
 } from "./local-discovery.js";
 import { normalizeServerOrigin } from "./security.js";
-import type { FetchLike } from "./servers.js";
+import { computeCertSpkiSha256, normalizeSpkiFingerprint, type FetchLike } from "./servers.js";
 import {
   assertNoTraversalOrControlChars,
   assertNotSensitivePath,
@@ -39,6 +40,9 @@ import {
 export const COMPUTE_HEARTBEAT_PATH = "/api/v1/compute-nodes/heartbeat";
 export const COMPUTE_NODE_WS_PATH_PREFIX = "/api/v1/compute-nodes";
 export const DEFAULT_DISCOVERY_INTERVAL_MS = 60_000;
+export const DEFAULT_WS_PING_INTERVAL_MS = 25_000;
+export const DEFAULT_WS_PONG_TIMEOUT_MS = 10_000;
+export const WS_CLOSE_CODE_TLS_PIN_MISMATCH = 4495;
 export const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 
@@ -302,7 +306,7 @@ export interface ComputeNodeDaemonOptions {
   /** Fine-grained local permission switches (all default to `false`, fail-closed). */
   localCapabilities?: LocalCapabilitiesPatch;
   /** Optional custom discovery provider (defaults to read-only `discoverLocalIntelligence`). */
-  discoveryProvider?: () => Promise<LocalIntelligenceDiscoveryResult>;
+  discoveryProvider?: (options?: { readonly force?: boolean }) => Promise<LocalIntelligenceDiscoveryResult>;
   /** Minimum interval between automatic local intelligence refreshes during heartbeats (default 60s). */
   discoveryIntervalMs?: number;
   onStateChange?: (snapshot: ComputeNodeSnapshot) => void;
@@ -356,13 +360,16 @@ export class ComputeNodeDaemon {
   private readonly shutdownTimeoutMs: number;
   private readonly fetchImpl: FetchLike;
   private readonly hardwareProvider: () => HostHardwareInfo;
-  private readonly discoveryProvider: () => Promise<LocalIntelligenceDiscoveryResult>;
+  private readonly discoveryProvider: (options?: {
+    readonly force?: boolean;
+  }) => Promise<LocalIntelligenceDiscoveryResult>;
   private readonly discoveryIntervalMs: number;
   private readonly onStateChange?: (snapshot: ComputeNodeSnapshot) => void;
 
   private localCapabilities: LocalCapabilities;
   private lastDiscovery: LocalIntelligenceDiscoveryResult | null = null;
   private lastDiscoveryAtMs = 0;
+  private inflightDiscovery: Promise<LocalIntelligenceDiscoveryResult> | null = null;
 
   private state: DaemonLifecycleState = "stopped";
   private status: ComputeNodeStatus = "offline";
@@ -397,7 +404,12 @@ export class ComputeNodeDaemon {
     this.shutdownTimeoutMs = Math.max(100, Math.floor(options.shutdownTimeoutMs ?? 3_000));
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.discoveryProvider =
-      options.discoveryProvider ?? (() => discoverLocalIntelligence({ fetchImpl: this.fetchImpl }));
+      options.discoveryProvider ??
+      ((discoverOpts) =>
+        discoverLocalIntelligence({
+          fetchImpl: this.fetchImpl,
+          ...(discoverOpts?.force ? { force: true } : {}),
+        }));
     this.discoveryIntervalMs = Math.max(
       1_000,
       Math.floor(options.discoveryIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS),
@@ -476,14 +488,26 @@ export class ComputeNodeDaemon {
 
   /**
    * Performs read-only local CLI agent & loopback inference discovery and caches the result.
-   * Discovery results are ONLY included in control-plane heartbeats when the matching
-   * `localCapabilities` switch (`localCliAgents` / `localModelBridge`) is explicitly enabled.
+   * Deduplicates concurrent calls; pass `{ force: true }` to bypass short-TTL cache.
    */
-  async refreshLocalIntelligence(): Promise<LocalIntelligenceDiscoveryResult> {
-    const result = await this.discoveryProvider();
-    this.lastDiscovery = result;
-    this.lastDiscoveryAtMs = Date.now();
-    return result;
+  async refreshLocalIntelligence(options?: {
+    readonly force?: boolean;
+  }): Promise<LocalIntelligenceDiscoveryResult> {
+    if (!options?.force && this.inflightDiscovery) {
+      return this.inflightDiscovery;
+    }
+    const pending = this.discoveryProvider(options);
+    this.inflightDiscovery = pending;
+    try {
+      const result = await pending;
+      this.lastDiscovery = result;
+      this.lastDiscoveryAtMs = Date.now();
+      return result;
+    } finally {
+      if (this.inflightDiscovery === pending) {
+        this.inflightDiscovery = null;
+      }
+    }
   }
 
   getAllowedRootsSnapshot(): AllowedRootsSnapshot {
@@ -965,6 +989,9 @@ export interface WebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
+  ping?(): void;
+  terminate?(): void;
+  onPong?(listener: () => void): void;
   addEventListener(type: "open", listener: () => void): void;
   addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
   addEventListener(
@@ -972,6 +999,20 @@ export interface WebSocketLike {
     listener: (event: { code?: number; reason?: string }) => void,
   ): void;
   addEventListener(type: "error", listener: (event: unknown) => void): void;
+}
+
+export interface ComputeNodeWSDiagnostics {
+  readonly slug: string;
+  readonly wsUrl: string;
+  readonly state: WSClientLifecycleState;
+  readonly reconnectAttempts: number;
+  readonly activeRunIds: readonly string[];
+  readonly pendingRequestCount: number;
+  readonly lastConnectedAt?: string;
+  readonly lastPongAt?: string;
+  readonly lastCloseCode?: number;
+  readonly lastError?: string;
+  readonly nextRetryAt?: string;
 }
 
 export type WebSocketFactory = (
@@ -1516,6 +1557,12 @@ export interface ComputeNodeWSClientOptions {
   readonly getActiveSlots?: () => number;
   readonly initialBackoffMs?: number;
   readonly maxBackoffMs?: number;
+  /** WebSocket application keepalive ping interval in ms (default 25000ms; 0 disables). */
+  readonly pingIntervalMs?: number;
+  /** Max time to wait for a pong before terminating a half-open socket (default 10000ms). */
+  readonly pongTimeoutMs?: number;
+  /** Optional jitter ratio for exponential reconnect backoff (default 0.2 = +-20%). */
+  readonly backoffJitterRatio?: number;
   readonly allowInsecureRemoteWs?: boolean;
   readonly pinnedCertSpkiSha256?: string;
   readonly fetchImpl?: FetchLike;
@@ -1531,6 +1578,7 @@ export interface ComputeNodeWSClientOptions {
     signal: AbortSignal,
   ) => Promise<WSLocalLlmProxyResult>;
   readonly onStateChange?: (state: WSClientLifecycleState) => void;
+  readonly onError?: (info: { readonly code: string; readonly message: string }) => void;
   readonly onAuthRevoked?: (info: { readonly code: number; readonly reason: string }) => void;
 }
 
@@ -1539,58 +1587,79 @@ export interface ComputeNodeWSClientOptions {
  * headers are genuinely sent on the HTTP Upgrade handshake (Node's global WHATWG WebSocket
  * ignores non-standard `{ headers }` options, causing 401 failures; ADR-03).
  *
- * Also handles HTTP 401/403 upgrade rejections cleanly (mapped to terminal close codes 4401/4403)
- * and optional per-server self-signed SPKI SHA-256 certificate pinning.
+ * Security hardening:
+ * - Self-signed SPKI SHA-256 pinning is verified inside TLS `checkServerIdentity` BEFORE any
+ *   HTTP Upgrade request or `Authorization: Bearer <node_token>` header is transmitted.
+ * - HTTP 401/403 upgrade rejections map to terminal close codes 4401/4403.
+ * - SPKI pin mismatch maps to terminal close code 4495 (`tls_pin_mismatch`).
  */
 export const defaultWebSocketFactory: WebSocketFactory = (url, options) => {
-  const pinnedFp = options.pinnedCertSpkiSha256?.trim().toLowerCase();
+  const pinnedFp = options.pinnedCertSpkiSha256?.trim()
+    ? normalizeSpkiFingerprint(options.pinnedCertSpkiSha256)
+    : undefined;
   const isWss = url.startsWith("wss://");
+  let pinFailed = false;
+  let terminalCloseEmitted = false;
+  const closeListeners = new Set<(event: { code?: number; reason?: string }) => void>();
+  const openListeners = new Set<() => void>();
+  const pongListeners = new Set<() => void>();
+
   const wsOpts: Record<string, unknown> = {
     headers: { ...options.headers },
   };
   if (isWss && pinnedFp) {
-    // Allow self-signed chain through TLS handshake ONLY to immediately verify the exact
-    // leaf SPKI SHA-256 pin before any WebSocket frame is accepted or `open` fires.
-    wsOpts["rejectUnauthorized"] = false;
+    // Cork the TLS socket so ZERO HTTP Upgrade bytes (including Authorization: Bearer <node_token>)
+    // are ever written until leaf SPKI SHA-256 is verified synchronously on `secureConnect`.
+    const parsedWsUrl = new URL(url);
+    const targetHost = parsedWsUrl.hostname;
+    const targetPort = parsedWsUrl.port ? Number.parseInt(parsedWsUrl.port, 10) : 443;
+    const isIpLiteral = /^[\d.]+$/.test(targetHost) || targetHost.includes(":");
+
+    wsOpts["createConnection"] = () => {
+      const tlsSocket = tls.connect({
+        host: targetHost,
+        port: targetPort,
+        ...(isIpLiteral ? {} : { servername: targetHost }),
+        rejectUnauthorized: false,
+      });
+      tlsSocket.cork();
+      tlsSocket.once("secureConnect", () => {
+        try {
+          const peerCert = tlsSocket.getPeerCertificate(true);
+          if (!peerCert?.raw || peerCert.raw.length === 0) {
+            pinFailed = true;
+            const err = new Error("TLS SPKI fingerprint mismatch: missing peer certificate") as Error & {
+              code?: string;
+            };
+            err.code = "TLS_PIN_MISMATCH";
+            tlsSocket.destroy(err);
+            return;
+          }
+          const actualFp = computeCertSpkiSha256(peerCert.raw);
+          if (actualFp !== pinnedFp) {
+            pinFailed = true;
+            const err = new Error("TLS SPKI fingerprint mismatch") as Error & { code?: string };
+            err.code = "TLS_PIN_MISMATCH";
+            tlsSocket.destroy(err);
+            return;
+          }
+          tlsSocket.uncork();
+        } catch {
+          pinFailed = true;
+          const err = new Error("TLS SPKI verification failed") as Error & { code?: string };
+          err.code = "TLS_PIN_MISMATCH";
+          tlsSocket.destroy(err);
+        }
+      });
+      return tlsSocket;
+    };
   }
   const socket = new WsWebSocket(url, wsOpts as unknown as Record<string, unknown>);
-  const closeListeners = new Set<(event: { code?: number; reason?: string }) => void>();
-  const openListeners = new Set<() => void>();
-  let authCloseEmitted = false;
-  let pinFailed = false;
-
-  if (isWss && pinnedFp) {
-    socket.on("upgrade", () => {
-      try {
-        const rawSock = (
-          socket as unknown as {
-            _socket?: { getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer } };
-          }
-        )._socket;
-        const peerCert = rawSock?.getPeerCertificate?.(true);
-        if (!peerCert?.raw) {
-          pinFailed = true;
-          socket.terminate();
-          return;
-        }
-        const x509 = new crypto.X509Certificate(peerCert.raw);
-        const spkiDer = x509.publicKey.export({ type: "spki", format: "der" });
-        const actualFp = crypto.createHash("sha256").update(spkiDer).digest("hex");
-        if (actualFp !== pinnedFp) {
-          pinFailed = true;
-          socket.terminate();
-        }
-      } catch {
-        pinFailed = true;
-        socket.terminate();
-      }
-    });
-  }
 
   socket.on("unexpected-response", (_req, res) => {
     const status = res.statusCode ?? 0;
     if (status === 401 || status === 403) {
-      authCloseEmitted = true;
+      terminalCloseEmitted = true;
       const terminalCode = status === 401 ? 4401 : 4403;
       const reason = `http_${status}`;
       try {
@@ -1612,6 +1681,11 @@ export const defaultWebSocketFactory: WebSocketFactory = (url, options) => {
 
   socket.on("open", () => {
     if (pinFailed) {
+      try {
+        socket.terminate();
+      } catch {
+        // Ignore.
+      }
       return;
     }
     for (const fn of openListeners) {
@@ -1619,8 +1693,21 @@ export const defaultWebSocketFactory: WebSocketFactory = (url, options) => {
     }
   });
 
+  socket.on("pong", () => {
+    for (const fn of pongListeners) {
+      fn();
+    }
+  });
+
   socket.on("close", (code, reasonBuf) => {
-    if (authCloseEmitted) {
+    if (terminalCloseEmitted) {
+      return;
+    }
+    if (pinFailed) {
+      terminalCloseEmitted = true;
+      for (const fn of closeListeners) {
+        fn({ code: WS_CLOSE_CODE_TLS_PIN_MISMATCH, reason: "tls_pin_mismatch" });
+      }
       return;
     }
     const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf ?? "");
@@ -1638,6 +1725,15 @@ export const defaultWebSocketFactory: WebSocketFactory = (url, options) => {
     },
     close(code?: number, reason?: string) {
       socket.close(code, reason);
+    },
+    ping() {
+      socket.ping();
+    },
+    terminate() {
+      socket.terminate();
+    },
+    onPong(listener: () => void) {
+      pongListeners.add(listener);
     },
     addEventListener(type: string, listener: (...args: never[]) => void) {
       if (type === "open") {
@@ -1680,6 +1776,9 @@ export class ComputeNodeWSClient {
   private readonly getActiveSlots: () => number;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly pingIntervalMs: number;
+  private readonly pongTimeoutMs: number;
+  private readonly backoffJitterRatio: number;
   private readonly fetchImpl: FetchLike;
   private readonly webSocketFactory: WebSocketFactory;
   private readonly pinnedCertSpkiSha256?: string;
@@ -1687,6 +1786,7 @@ export class ComputeNodeWSClient {
   private readonly onRunCancel?: ComputeNodeWSClientOptions["onRunCancel"];
   private readonly onLocalLlmProxy?: ComputeNodeWSClientOptions["onLocalLlmProxy"];
   private readonly onStateChange?: (state: WSClientLifecycleState) => void;
+  private readonly onError?: (info: { readonly code: string; readonly message: string }) => void;
   private readonly onAuthRevoked?: (info: { readonly code: number; readonly reason: string }) => void;
 
   private ws: WebSocketLike | null = null;
@@ -1695,6 +1795,13 @@ export class ComputeNodeWSClient {
   private authRevokedEmitted = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastConnectedAt?: string;
+  private lastPongAt?: string;
+  private lastCloseCode?: number;
+  private lastError?: string;
+  private nextRetryAt?: string;
   private reqSeq = 0;
   private readonly activeRuns = new Map<string, AbortController>();
   private readonly spawnedHandles = new Map<string, SpawnedCliAgentHandle>();
@@ -1727,6 +1834,12 @@ export class ComputeNodeWSClient {
     this.getActiveSlots = options.getActiveSlots ?? (() => this.activeRuns.size);
     this.initialBackoffMs = Math.max(20, Math.floor(options.initialBackoffMs ?? 1_000));
     this.maxBackoffMs = Math.max(this.initialBackoffMs, Math.floor(options.maxBackoffMs ?? 30_000));
+    this.pingIntervalMs =
+      options.pingIntervalMs === 0
+        ? 0
+        : Math.max(100, Math.floor(options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS));
+    this.pongTimeoutMs = Math.max(50, Math.floor(options.pongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS));
+    this.backoffJitterRatio = Math.max(0, Math.min(0.5, options.backoffJitterRatio ?? 0.2));
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.pinnedCertSpkiSha256 = options.pinnedCertSpkiSha256;
@@ -1734,7 +1847,24 @@ export class ComputeNodeWSClient {
     this.onRunCancel = options.onRunCancel;
     this.onLocalLlmProxy = options.onLocalLlmProxy;
     this.onStateChange = options.onStateChange;
+    this.onError = options.onError;
     this.onAuthRevoked = options.onAuthRevoked;
+  }
+
+  getDiagnostics(): ComputeNodeWSDiagnostics {
+    return {
+      slug: this.slug,
+      wsUrl: this.wsUrl,
+      state: this.state,
+      reconnectAttempts: this.reconnectAttempts,
+      activeRunIds: this.activeRunIds,
+      pendingRequestCount: this.pendingRequests.size,
+      ...(this.lastConnectedAt ? { lastConnectedAt: this.lastConnectedAt } : {}),
+      ...(this.lastPongAt ? { lastPongAt: this.lastPongAt } : {}),
+      ...(this.lastCloseCode !== undefined ? { lastCloseCode: this.lastCloseCode } : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(this.nextRetryAt ? { nextRetryAt: this.nextRetryAt } : {}),
+    };
   }
 
   get url(): string {
@@ -1759,13 +1889,17 @@ export class ComputeNodeWSClient {
     }
     this.authRevokedEmitted = false;
     this.shouldReconnect = true;
+    this.nextRetryAt = undefined;
     this.clearReconnectTimer();
+    this.clearKeepaliveTimers();
     this.openSocket();
   }
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.nextRetryAt = undefined;
     this.clearReconnectTimer();
+    this.clearKeepaliveTimers();
     this.setState("closing");
     this.cancelAllRuns("ComputeNodeWSClient disconnected");
     this.rejectAllPendingRequests("ComputeNodeWSClient disconnected");
@@ -2113,8 +2247,8 @@ export class ComputeNodeWSClient {
         throw new WSFrameError(-32012, "SSRF_BLOCKED", "HTTP redirect blocked on local model bridge");
       }
 
-      const text = await resp.text();
-      if (Buffer.byteLength(text, "utf8") > MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES) {
+      const text = await readResponseTextCapped(resp, MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES);
+      if (text === null) {
         throw new WSFrameError(
           -32018,
           "RESPONSE_TOO_LARGE",
@@ -2164,9 +2298,26 @@ export class ComputeNodeWSClient {
         return;
       }
       this.reconnectAttempts = 0;
+      this.lastError = undefined;
+      this.nextRetryAt = undefined;
+      this.lastConnectedAt = new Date().toISOString();
       this.setState("connected");
+      this.startKeepalive(socket);
       this.registerCapabilities();
     });
+
+    if (typeof socket.onPong === "function") {
+      socket.onPong(() => {
+        if (this.ws !== socket) {
+          return;
+        }
+        this.lastPongAt = new Date().toISOString();
+        if (this.pongTimer !== null) {
+          clearTimeout(this.pongTimer);
+          this.pongTimer = null;
+        }
+      });
+    }
 
     socket.addEventListener("message", (event) => {
       if (this.ws !== socket) {
@@ -2185,14 +2336,26 @@ export class ComputeNodeWSClient {
     socket.addEventListener("close", (event) => {
       if (this.ws === socket) {
         this.ws = null;
+        this.clearKeepaliveTimers();
       }
       this.rejectAllPendingRequests("Reverse WebSocket closed");
 
       const code = event?.code;
       const reason = typeof event?.reason === "string" ? event.reason : "";
+      if (code !== undefined) {
+        this.lastCloseCode = code;
+      }
       if (isTerminalAuthCloseCode(code)) {
+        this.lastError = reason || `auth_revoked_${code}`;
         this.handleTerminalAuthRevocation(code, reason || "auth_revoked");
         return;
+      }
+      if (code === WS_CLOSE_CODE_TLS_PIN_MISMATCH || reason === "tls_pin_mismatch") {
+        this.handleTerminalPinMismatch("TLS certificate SPKI fingerprint mismatch");
+        return;
+      }
+      if (reason && code !== 1000) {
+        this.lastError = reason;
       }
 
       if (this.shouldReconnect) {
@@ -2203,11 +2366,29 @@ export class ComputeNodeWSClient {
     });
 
     socket.addEventListener("error", (err) => {
+      const errMsg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+      const errCode =
+        err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : "";
+      if (errCode === "TLS_PIN_MISMATCH" || /TLS SPKI fingerprint mismatch/i.test(errMsg)) {
+        if (this.ws === socket) {
+          this.ws = null;
+          this.clearKeepaliveTimers();
+        }
+        this.handleTerminalPinMismatch(errMsg || "TLS certificate SPKI fingerprint mismatch");
+        return;
+      }
+      if (errMsg) {
+        this.lastError = errMsg;
+      }
       const httpAuthCode = extractHttpAuthStatusFromWsError(err);
       if (httpAuthCode !== null) {
         if (this.ws === socket) {
           this.ws = null;
+          this.clearKeepaliveTimers();
         }
+        this.lastError = `http_${httpAuthCode}`;
         this.handleTerminalAuthRevocation(
           httpAuthCode === 401 ? 4401 : 4403,
           `http_${httpAuthCode}`,
@@ -2216,15 +2397,87 @@ export class ComputeNodeWSClient {
     });
   }
 
+  private handleTerminalPinMismatch(message: string): void {
+    this.shouldReconnect = false;
+    this.nextRetryAt = undefined;
+    this.lastError = "TLS_PIN_MISMATCH";
+    this.clearReconnectTimer();
+    this.clearKeepaliveTimers();
+    this.rejectAllPendingRequests(message);
+    this.setState("disconnected");
+    this.onError?.({ code: "TLS_PIN_MISMATCH", message });
+  }
+
   private handleTerminalAuthRevocation(code: number, reason: string): void {
     this.shouldReconnect = false;
+    this.nextRetryAt = undefined;
     this.clearReconnectTimer();
+    this.clearKeepaliveTimers();
     this.cancelAllRuns(`Authentication revoked (${code}: ${reason})`);
     this.rejectAllPendingRequests(`Authentication revoked (${code})`);
     this.setState("disconnected");
     if (!this.authRevokedEmitted) {
       this.authRevokedEmitted = true;
       this.onAuthRevoked?.({ code, reason });
+    }
+  }
+
+  private startKeepalive(socket: WebSocketLike): void {
+    this.clearKeepaliveTimers();
+    if (this.pingIntervalMs <= 0 || typeof socket.ping !== "function") {
+      return;
+    }
+    this.pingTimer = setInterval(() => {
+      if (this.ws !== socket || socket.readyState !== 1) {
+        this.clearKeepaliveTimers();
+        return;
+      }
+      if (this.pongTimer !== null) {
+        return;
+      }
+      try {
+        socket.ping?.();
+      } catch {
+        this.terminateStaleSocket(socket, "ping_send_failed");
+        return;
+      }
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.ws === socket) {
+          this.terminateStaleSocket(socket, "pong_timeout");
+        }
+      }, this.pongTimeoutMs);
+      if (typeof this.pongTimer === "object" && "unref" in this.pongTimer && typeof this.pongTimer.unref === "function") {
+        this.pongTimer.unref();
+      }
+    }, this.pingIntervalMs);
+    if (typeof this.pingTimer === "object" && "unref" in this.pingTimer && typeof this.pingTimer.unref === "function") {
+      this.pingTimer.unref();
+    }
+  }
+
+  private terminateStaleSocket(socket: WebSocketLike, reason: string): void {
+    this.lastError = reason;
+    this.clearKeepaliveTimers();
+    try {
+      if (typeof socket.terminate === "function") {
+        socket.terminate();
+      } else {
+        socket.close(4008, reason);
+      }
+    } catch {
+      // Ignore termination errors.
+    }
+  }
+
+  private clearKeepaliveTimers(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongTimer !== null) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
     }
   }
 
@@ -2236,12 +2489,19 @@ export class ComputeNodeWSClient {
     this.reconnectAttempts += 1;
     this.setState("backoff");
     const exponent = Math.max(0, this.reconnectAttempts - 1);
-    const delayMs = Math.min(
+    const baseDelayMs = Math.min(
       this.maxBackoffMs,
       this.initialBackoffMs * Math.pow(2, Math.min(exponent, 10)),
     );
+    const jitterFactor =
+      this.backoffJitterRatio > 0
+        ? 1 + (Math.random() * 2 - 1) * this.backoffJitterRatio
+        : 1;
+    const delayMs = Math.max(20, Math.round(baseDelayMs * jitterFactor));
+    this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.nextRetryAt = undefined;
       if (this.shouldReconnect) {
         this.openSocket();
       }

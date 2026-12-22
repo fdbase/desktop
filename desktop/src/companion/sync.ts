@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveLoginShellEnv } from "../env-path.js";
+import { resolveBinaryInPath } from "../local-discovery.js";
 
 export type CompanionTargetId = "claude" | "codex" | "agy" | "pi" | "opencode" | "dsh";
 
@@ -103,6 +105,8 @@ export interface CompanionStatusSnapshot {
   readonly activeFilePath: string;
   readonly skillFilePath: string;
   readonly activeServer: ActiveDesktopServerInfo | null;
+  readonly fdbaseBinaryFound?: boolean;
+  readonly fdbaseBinaryPath?: string;
   readonly targets: readonly CompanionTargetStatus[];
 }
 
@@ -134,8 +138,14 @@ export interface CompanionSyncResult {
 
 export interface CompanionUnsyncOptions {
   readonly targets?: readonly CompanionTargetId[];
-  /** If true and `<configPath>.fdbase.bak` exists, atomically restores the exact backup file. */
+  /**
+   * When true and `<configPath>.fdbase.bak` exists, restores the backup file ONLY if
+   * the user has not made post-sync edits outside the managed `fdbase` entry (otherwise
+   * performs safe surgical removal to avoid clobbering newly added MCP servers).
+   */
   readonly restoreBackup?: boolean;
+  /** Force restoring `<configPath>.fdbase.bak` verbatim even if post-sync user edits exist. */
+  readonly forceRestoreBackup?: boolean;
   /** If true, also deletes `~/.fdbase/desktop-active.json`. */
   readonly clearActiveServer?: boolean;
 }
@@ -148,8 +158,12 @@ export interface CompanionUnsyncResult {
 export interface CompanionSyncManagerOptions {
   /** Override user home directory (required for isolated unit tests). */
   readonly homeDir?: string;
-  /** Command binary name/path for `fdbase mcp` bridge (default `"fdbase"`). */
+  /** Command binary name/path for `fdbase mcp` bridge (default `"fdbase"`, auto-resolved on login PATH). */
   readonly fdbaseBinary?: string;
+  /** Optional login shell env provider for resolving `fdbase` absolute path on macOS GUI apps. */
+  readonly envProvider?: () => Promise<NodeJS.ProcessEnv>;
+  /** Optional binary resolver override for deterministic tests. */
+  readonly resolveBinaryImpl?: (binaryName: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
   /** Clock provider for deterministic timestamps in tests. */
   readonly now?: () => Date;
 }
@@ -200,13 +214,95 @@ async function pathExists(filePath: string): Promise<boolean> {
 async function atomicWriteFile(
   filePath: string,
   content: string,
-  mode = 0o600,
+  defaultMode = 0o600,
 ): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  let mode = defaultMode;
+  try {
+    const existingStat = await fs.promises.stat(filePath);
+    mode = existingStat.mode & 0o777;
+  } catch {
+    // New file -> use defaultMode (0o600).
+  }
   const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
-  await fs.promises.writeFile(tmpPath, content, { encoding: "utf8", mode });
-  await fs.promises.rename(tmpPath, filePath);
+  try {
+    await fs.promises.writeFile(tmpPath, content, { encoding: "utf8", mode });
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Parses standard JSON or JSONC (line/block comments + trailing commas, as used by OpenCode)
+ * without external dependencies.
+ */
+export function parseJsonOrJsonc(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // Fall through to comment/trailing-comma stripping for JSONC configs.
+  }
+  let stripped = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (inString) {
+      stripped += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      stripped += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    stripped += ch;
+    i += 1;
+  }
+  // Remove trailing commas before `}` or `]` outside strings.
+  const withoutTrailingCommas = stripped.replace(/,\s*([}\]])/g, "$1");
+  return JSON.parse(withoutTrailingCommas);
+}
+
+function stableCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableCanonicalJson(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalJson(obj[k])}`).join(",")}}`;
 }
 
 async function ensureAtomicBackup(configPath: string, backupPath: string): Promise<boolean> {
@@ -302,6 +398,12 @@ export class CompanionSyncManager {
   readonly activeFilePath: string;
   readonly skillFilePath: string;
   private readonly fdbaseBinary: string;
+  private readonly explicitBinaryProvided: boolean;
+  private readonly envProvider: () => Promise<NodeJS.ProcessEnv>;
+  private readonly resolveBinaryImpl: (
+    binaryName: string,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<string | null>;
   private readonly now: () => Date;
 
   constructor(options: CompanionSyncManagerOptions = {}) {
@@ -309,8 +411,49 @@ export class CompanionSyncManager {
     this.fdbaseDir = path.join(this.homeDir, ".fdbase");
     this.activeFilePath = path.join(this.fdbaseDir, "desktop-active.json");
     this.skillFilePath = path.join(this.fdbaseDir, "SKILL.md");
-    this.fdbaseBinary = (options.fdbaseBinary ?? "fdbase").trim() || "fdbase";
+    const explicit = options.fdbaseBinary?.trim();
+    this.explicitBinaryProvided = Boolean(explicit);
+    this.fdbaseBinary = explicit || "fdbase";
+    this.envProvider = options.envProvider ?? (() => resolveLoginShellEnv());
+    this.resolveBinaryImpl =
+      options.resolveBinaryImpl ?? ((bin, env) => resolveBinaryInPath(bin, env, process.platform));
     this.now = options.now ?? (() => new Date());
+  }
+
+  private async resolveEffectiveFdbaseBinary(): Promise<{
+    readonly binary: string;
+    readonly found: boolean;
+    readonly resolvedPath?: string;
+  }> {
+    if (this.explicitBinaryProvided) {
+      if (path.isAbsolute(this.fdbaseBinary)) {
+        const exists = await pathExists(this.fdbaseBinary);
+        return {
+          binary: this.fdbaseBinary,
+          found: exists,
+          resolvedPath: this.fdbaseBinary,
+        };
+      }
+      try {
+        const env = await this.envProvider();
+        const foundPath = await this.resolveBinaryImpl(this.fdbaseBinary, env);
+        return foundPath
+          ? { binary: foundPath, found: true, resolvedPath: foundPath }
+          : { binary: this.fdbaseBinary, found: false };
+      } catch {
+        return { binary: this.fdbaseBinary, found: false };
+      }
+    }
+    try {
+      const env = await this.envProvider();
+      const foundPath = await this.resolveBinaryImpl("fdbase", env);
+      if (foundPath) {
+        return { binary: foundPath, found: true, resolvedPath: foundPath };
+      }
+    } catch {
+      // Fall back to bare binary name.
+    }
+    return { binary: "fdbase", found: false };
   }
 
   getTargetSpec(id: CompanionTargetId): CompanionTargetSpec {
@@ -386,7 +529,10 @@ export class CompanionSyncManager {
     }
   }
 
-  private async inspectTarget(spec: CompanionTargetSpec): Promise<CompanionTargetStatus> {
+  private async inspectTarget(
+    spec: CompanionTargetSpec,
+    activeServer: ActiveDesktopServerInfo | null,
+  ): Promise<CompanionTargetStatus> {
     const configPath = path.join(this.homeDir, spec.configRelativePath);
     const backupPath = `${configPath}.fdbase.bak`;
 
@@ -406,10 +552,14 @@ export class CompanionSyncManager {
       try {
         const raw = await fs.promises.readFile(configPath, "utf8");
         if (spec.format === "toml-codex") {
-          synced = raw.includes(TOML_BLOCK_START) && raw.includes("[mcp_servers.fdbase]");
-          configuredServerUrl = extractCodexConfiguredUrl(raw);
+          synced =
+            raw.includes(TOML_BLOCK_START) &&
+            raw.includes(TOML_BLOCK_END) &&
+            raw.includes("[mcp_servers.fdbase]");
+          configuredServerUrl =
+            extractCodexConfiguredUrl(raw) ?? (synced ? activeServer?.server_url : undefined);
         } else if (spec.format === "json-opencode-mcp") {
-          const parsed = asPlainObject(JSON.parse(raw));
+          const parsed = asPlainObject(parseJsonOrJsonc(raw));
           const mcp = asPlainObject(parsed["mcp"]);
           const entry = mcp["fdbase"];
           if (entry && typeof entry === "object" && !Array.isArray(entry)) {
@@ -417,10 +567,12 @@ export class CompanionSyncManager {
             const envObj = asPlainObject((entry as Record<string, unknown>)["environment"]);
             if (typeof envObj["FDBASE_GATEWAY_URL"] === "string") {
               configuredServerUrl = envObj["FDBASE_GATEWAY_URL"];
+            } else if (activeServer?.server_url) {
+              configuredServerUrl = activeServer.server_url;
             }
           }
         } else {
-          const parsed = asPlainObject(JSON.parse(raw));
+          const parsed = asPlainObject(parseJsonOrJsonc(raw));
           const servers = asPlainObject(parsed["mcpServers"]);
           const entry = servers["fdbase"];
           if (entry && typeof entry === "object" && !Array.isArray(entry)) {
@@ -428,6 +580,8 @@ export class CompanionSyncManager {
             const envObj = asPlainObject((entry as Record<string, unknown>)["env"]);
             if (typeof envObj["FDBASE_GATEWAY_URL"] === "string") {
               configuredServerUrl = envObj["FDBASE_GATEWAY_URL"];
+            } else if (activeServer?.server_url) {
+              configuredServerUrl = activeServer.server_url;
             }
           }
         }
@@ -449,14 +603,19 @@ export class CompanionSyncManager {
   }
 
   async getStatus(): Promise<CompanionStatusSnapshot> {
-    const [activeServer, targets] = await Promise.all([
+    const [activeServer, binInfo] = await Promise.all([
       this.readActiveServer(),
-      Promise.all(COMPANION_TARGET_SPECS.map((spec) => this.inspectTarget(spec))),
+      this.resolveEffectiveFdbaseBinary(),
     ]);
+    const targets = await Promise.all(
+      COMPANION_TARGET_SPECS.map((spec) => this.inspectTarget(spec, activeServer)),
+    );
     return {
       activeFilePath: this.activeFilePath,
       skillFilePath: this.skillFilePath,
       activeServer,
+      fdbaseBinaryFound: binInfo.found,
+      ...(binInfo.resolvedPath ? { fdbaseBinaryPath: binInfo.resolvedPath } : {}),
       targets,
     };
   }
@@ -464,6 +623,7 @@ export class CompanionSyncManager {
   private async syncSingleTarget(
     spec: CompanionTargetSpec,
     _active: ActiveDesktopServerInfo,
+    fdbaseBinary: string,
   ): Promise<CompanionTargetActionResult> {
     const configPath = path.join(this.homeDir, spec.configRelativePath);
     const backupPath = `${configPath}.fdbase.bak`;
@@ -477,7 +637,7 @@ export class CompanionSyncManager {
           existing = await fs.promises.readFile(configPath, "utf8");
         }
         const stripped = stripCodexTomlBlock(existing).updated;
-        const block = buildCodexTomlBlock(this.fdbaseBinary);
+        const block = buildCodexTomlBlock(fdbaseBinary);
         const nextContent = stripped.trim().length > 0
           ? `${stripped.trimEnd()}\n\n${block}\n`
           : `${block}\n`;
@@ -487,13 +647,13 @@ export class CompanionSyncManager {
         if (await pathExists(configPath)) {
           const raw = await fs.promises.readFile(configPath, "utf8");
           if (raw.trim().length > 0) {
-            root = asPlainObject(JSON.parse(raw));
+            root = asPlainObject(parseJsonOrJsonc(raw));
           }
         }
         const mcp = asPlainObject(root["mcp"]);
         mcp["fdbase"] = {
           type: "local",
-          command: [this.fdbaseBinary, "mcp"],
+          command: [fdbaseBinary, "mcp"],
           enabled: true,
         };
         root["mcp"] = mcp;
@@ -503,12 +663,12 @@ export class CompanionSyncManager {
         if (await pathExists(configPath)) {
           const raw = await fs.promises.readFile(configPath, "utf8");
           if (raw.trim().length > 0) {
-            root = asPlainObject(JSON.parse(raw));
+            root = asPlainObject(parseJsonOrJsonc(raw));
           }
         }
         const mcpServers = asPlainObject(root["mcpServers"]);
         mcpServers["fdbase"] = {
-          command: this.fdbaseBinary,
+          command: fdbaseBinary,
           args: ["mcp"],
         };
         root["mcpServers"] = mcpServers;
@@ -543,9 +703,12 @@ export class CompanionSyncManager {
       await atomicWriteFile(this.skillFilePath, buildCompanionSkillMarkdown(activeServer), 0o600);
     }
 
+    const binInfo = await this.resolveEffectiveFdbaseBinary();
     const requestedIds = request.targets ? [...request.targets] : ALL_COMPANION_TARGET_IDS;
     const statusMap = new Map<CompanionTargetId, CompanionTargetStatus>();
-    for (const st of await Promise.all(COMPANION_TARGET_SPECS.map((s) => this.inspectTarget(s)))) {
+    for (const st of await Promise.all(
+      COMPANION_TARGET_SPECS.map((s) => this.inspectTarget(s, activeServer)),
+    )) {
       statusMap.set(st.id, st);
     }
 
@@ -563,7 +726,7 @@ export class CompanionSyncManager {
         });
         continue;
       }
-      results.push(await this.syncSingleTarget(spec, activeServer));
+      results.push(await this.syncSingleTarget(spec, activeServer, binInfo.binary));
     }
 
     return { activeServer, results };
@@ -572,12 +735,16 @@ export class CompanionSyncManager {
   private async unsyncSingleTarget(
     spec: CompanionTargetSpec,
     restoreBackup: boolean,
+    forceRestoreBackup: boolean,
   ): Promise<CompanionTargetActionResult> {
     const configPath = path.join(this.homeDir, spec.configRelativePath);
     const backupPath = `${configPath}.fdbase.bak`;
 
     try {
-      if (restoreBackup && (await pathExists(backupPath))) {
+      const hasConfig = await pathExists(configPath);
+      const hasBackup = await pathExists(backupPath);
+
+      const restoreFromBackup = async (): Promise<CompanionTargetActionResult> => {
         const backupContent = await fs.promises.readFile(backupPath, "utf8");
         await atomicWriteFile(configPath, backupContent, 0o600);
         await fs.promises.unlink(backupPath);
@@ -587,15 +754,25 @@ export class CompanionSyncManager {
           configPath,
           backupPath,
         };
+      };
+
+      if (hasBackup && (forceRestoreBackup || (restoreBackup && !hasConfig))) {
+        return restoreFromBackup();
       }
 
-      if (!(await pathExists(configPath))) {
+      if (!hasConfig) {
         return { id: spec.id, status: "skipped", configPath };
       }
 
       const raw = await fs.promises.readFile(configPath, "utf8");
       if (spec.format === "toml-codex") {
         const { updated, removed } = stripCodexTomlBlock(raw);
+        if (restoreBackup && hasBackup) {
+          const backupContent = await fs.promises.readFile(backupPath, "utf8");
+          if (updated.trimEnd() === backupContent.trimEnd()) {
+            return restoreFromBackup();
+          }
+        }
         if (!removed) {
           return { id: spec.id, status: "skipped", configPath };
         }
@@ -603,24 +780,62 @@ export class CompanionSyncManager {
         return { id: spec.id, status: "unsynced", configPath };
       }
 
-      const root = asPlainObject(JSON.parse(raw));
+      let root: Record<string, unknown>;
+      try {
+        root = asPlainObject(parseJsonOrJsonc(raw));
+      } catch (parseErr) {
+        // Current config is corrupted JSON; safely restore pre-FDBase backup if present.
+        if (hasBackup) {
+          return restoreFromBackup();
+        }
+        throw parseErr;
+      }
+
       if (spec.format === "json-opencode-mcp") {
         const mcp = asPlainObject(root["mcp"]);
-        if (!("fdbase" in mcp)) {
+        const hadFdbase = "fdbase" in mcp;
+        if (hadFdbase) {
+          delete mcp["fdbase"];
+          root["mcp"] = mcp;
+        }
+        if (restoreBackup && hasBackup) {
+          const backupRaw = await fs.promises.readFile(backupPath, "utf8");
+          try {
+            const backupObj = asPlainObject(parseJsonOrJsonc(backupRaw));
+            if (stableCanonicalJson(root) === stableCanonicalJson(backupObj)) {
+              return restoreFromBackup();
+            }
+          } catch {
+            // Backup unparseable; keep safe surgical removal.
+          }
+        }
+        if (!hadFdbase) {
           return { id: spec.id, status: "skipped", configPath };
         }
-        delete mcp["fdbase"];
-        root["mcp"] = mcp;
         await atomicWriteFile(configPath, `${JSON.stringify(root, null, 2)}\n`, 0o600);
         return { id: spec.id, status: "unsynced", configPath };
       }
 
       const servers = asPlainObject(root["mcpServers"]);
-      if (!("fdbase" in servers)) {
+      const hadFdbase = "fdbase" in servers;
+      if (hadFdbase) {
+        delete servers["fdbase"];
+        root["mcpServers"] = servers;
+      }
+      if (restoreBackup && hasBackup) {
+        const backupRaw = await fs.promises.readFile(backupPath, "utf8");
+        try {
+          const backupObj = asPlainObject(parseJsonOrJsonc(backupRaw));
+          if (stableCanonicalJson(root) === stableCanonicalJson(backupObj)) {
+            return restoreFromBackup();
+          }
+        } catch {
+          // Keep safe surgical removal.
+        }
+      }
+      if (!hadFdbase) {
         return { id: spec.id, status: "skipped", configPath };
       }
-      delete servers["fdbase"];
-      root["mcpServers"] = servers;
       await atomicWriteFile(configPath, `${JSON.stringify(root, null, 2)}\n`, 0o600);
       return { id: spec.id, status: "unsynced", configPath };
     } catch (err) {
@@ -636,11 +851,12 @@ export class CompanionSyncManager {
   async unsync(options: CompanionUnsyncOptions = {}): Promise<CompanionUnsyncResult> {
     const targetIds = options.targets ? [...options.targets] : ALL_COMPANION_TARGET_IDS;
     const restoreBackup = Boolean(options.restoreBackup);
+    const forceRestoreBackup = Boolean(options.forceRestoreBackup);
     const results: CompanionTargetActionResult[] = [];
 
     for (const id of targetIds) {
       const spec = this.getTargetSpec(id);
-      results.push(await this.unsyncSingleTarget(spec, restoreBackup));
+      results.push(await this.unsyncSingleTarget(spec, restoreBackup, forceRestoreBackup));
     }
 
     let clearedActiveServer = false;

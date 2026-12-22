@@ -6,12 +6,19 @@
  */
 import type {
   AllowedRootsSnapshot,
+  ChromeActionInput,
+  ChromeStateIPC,
   CompanionStatusIPC,
   CompanionSyncMode,
   CompanionSyncResultIPC,
   ContextBridgeLike,
   DesktopAppPreferences,
   DesktopAppPreferencesPatch,
+  DesktopDiagnosticsSnapshot,
+  ExportDiagnosticsResult,
+  FindFocusEventIPC,
+  FindInPageOptions,
+  FindInPageResultIPC,
   IpcRendererLike,
   LocalDevServerCandidate,
   LocalIntelligenceDiscoveryResult,
@@ -19,8 +26,12 @@ import type {
   LocalCapabilitiesPatch,
   OfflineShellState,
   PendingPairState,
+  ProbeServerOptions,
   SelectAllowedRootResult,
   ServerCapabilitiesConfigIPC,
+  ServerCertInspectionResult,
+  ServerComputeSummaryIPC,
+  ShellRouteEventIPC,
 } from "./ipc-types.js";
 import type { DesktopAppInfo } from "./preload.js";
 import type {
@@ -39,8 +50,11 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   REMOVE_SERVER: "fdbase:shell:servers:remove",
   SWITCH_SERVER: "fdbase:servers:switch",
   PROBE_SERVER: "fdbase:servers:probe",
+  INSPECT_SERVER_CERT: "fdbase:shell:server:inspect-cert",
+  GET_SERVERS_COMPUTE_SUMMARY: "fdbase:shell:servers:compute-summary",
   DETECT_LOCAL_DEV_SERVERS: "fdbase:shell:detect-local-dev",
   GET_PENDING_PAIR: "fdbase:shell:pair:get",
+  OPEN_PAIR_LINK: "fdbase:shell:pair:open-link",
   CONFIRM_PAIR: "fdbase:shell:pair:confirm",
   CANCEL_PAIR: "fdbase:shell:pair:cancel",
   GET_OFFLINE_STATE: "fdbase:shell:offline:get",
@@ -58,7 +72,19 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   UNSYNC_COMPANION: "fdbase:shell:companion:unsync",
   GET_APP_PREFERENCES: "fdbase:shell:preferences:get",
   SET_APP_PREFERENCES: "fdbase:shell:preferences:set",
+  GET_DIAGNOSTICS: "fdbase:shell:diagnostics:get",
+  EXPORT_DIAGNOSTICS: "fdbase:shell:diagnostics:export",
+  OPEN_DATA_DIR: "fdbase:shell:open-data-dir",
+  REVEAL_PATH: "fdbase:shell:reveal-path",
+  FIND_IN_PAGE: "fdbase:shell:find:query",
+  STOP_FIND_IN_PAGE: "fdbase:shell:find:stop",
+  CHROME_ACTION: "fdbase:shell:chrome:action",
+  GET_CHROME_STATE: "fdbase:shell:chrome:state",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
+  EVENT_FIND_RESULT: "fdbase:event:find-result",
+  EVENT_FIND_FOCUS: "fdbase:event:find-focus",
+  EVENT_CHROME_STATE: "fdbase:event:chrome-state",
+  EVENT_SHELL_ROUTE: "fdbase:event:shell-route",
 } as const);
 
 export interface ShellCompanionConfigIPC {
@@ -75,9 +101,15 @@ export interface FDBaseShellBridge {
   readonly updateServer: (serverId: string, patch: UpdateServerInput) => Promise<ServerSummary>;
   readonly removeServer: (serverId: string) => Promise<boolean>;
   readonly switchServer: (serverId: string) => Promise<ServerSummary>;
-  readonly probeServer: (serverIdOrUrl: string) => Promise<ServerProbeResult>;
+  readonly probeServer: (
+    serverIdOrUrl: string,
+    options?: ProbeServerOptions,
+  ) => Promise<ServerProbeResult>;
+  readonly inspectServerCert: (origin: string) => Promise<ServerCertInspectionResult>;
+  readonly getServersComputeSummary: () => Promise<ServerComputeSummaryIPC[]>;
   readonly detectLocalDevServers: () => Promise<LocalDevServerCandidate[]>;
   readonly getPendingPair: () => Promise<PendingPairState | null>;
+  readonly openPairLink: (rawFdbUrl: string) => Promise<boolean>;
   readonly confirmPair: () => Promise<ServerSummary | null>;
   readonly cancelPair: () => Promise<boolean>;
   readonly getOfflineState: () => Promise<OfflineShellState | null>;
@@ -97,7 +129,9 @@ export interface FDBaseShellBridge {
     serverId: string,
     dirPath: string,
   ) => Promise<AllowedRootsSnapshot>;
-  readonly discoverLocalIntelligence: () => Promise<LocalIntelligenceDiscoveryResult>;
+  readonly discoverLocalIntelligence: (options?: {
+    readonly force?: boolean;
+  }) => Promise<LocalIntelligenceDiscoveryResult>;
   readonly getCompanionConfig: () => Promise<ShellCompanionConfigIPC>;
   readonly setCompanionPolicy: (
     mode: CompanionSyncMode,
@@ -109,6 +143,18 @@ export interface FDBaseShellBridge {
   readonly setAppPreferences: (
     patch: DesktopAppPreferencesPatch,
   ) => Promise<DesktopAppPreferences>;
+  readonly getDiagnostics: () => Promise<DesktopDiagnosticsSnapshot>;
+  readonly exportDiagnostics: () => Promise<ExportDiagnosticsResult>;
+  readonly openDataDir: () => Promise<boolean>;
+  readonly revealPath: (targetPath: string) => Promise<boolean>;
+  readonly findInPage: (text: string, options?: FindInPageOptions) => Promise<boolean>;
+  readonly stopFindInPage: () => Promise<boolean>;
+  readonly onFindResult: (listener: (result: FindInPageResultIPC) => void) => () => void;
+  readonly onFindFocus: (listener: (payload: FindFocusEventIPC) => void) => () => void;
+  readonly getChromeState: () => Promise<ChromeStateIPC>;
+  readonly sendChromeAction: (input: ChromeActionInput) => Promise<boolean>;
+  readonly onChromeState: (listener: (state: ChromeStateIPC) => void) => () => void;
+  readonly onShellRoute: (listener: (route: ShellRouteEventIPC) => void) => () => void;
   readonly openExternal: (url: string) => Promise<boolean>;
 }
 
@@ -165,21 +211,56 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
       }
       return ipcRenderer.invoke(SHELL_IPC_CHANNELS.SWITCH_SERVER, serverId.trim()) as Promise<ServerSummary>;
     },
-    probeServer: (serverIdOrUrl: string) => {
+    probeServer: (serverIdOrUrl: string, options?: ProbeServerOptions) => {
       if (typeof serverIdOrUrl !== "string" || !serverIdOrUrl.trim()) {
         return Promise.reject(new Error("serverIdOrUrl must be a non-empty string"));
+      }
+      const cleanOpts: Record<string, unknown> = {};
+      if (options && typeof options === "object") {
+        if (typeof options.pinnedCertSpkiSha256 === "string" && options.pinnedCertSpkiSha256.trim()) {
+          cleanOpts["pinnedCertSpkiSha256"] = options.pinnedCertSpkiSha256.trim();
+        }
+        if (options.force !== undefined) {
+          cleanOpts["force"] = Boolean(options.force);
+        }
+        if (typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)) {
+          cleanOpts["timeoutMs"] = options.timeoutMs;
+        }
       }
       return ipcRenderer.invoke(
         SHELL_IPC_CHANNELS.PROBE_SERVER,
         serverIdOrUrl.trim(),
+        Object.keys(cleanOpts).length > 0 ? cleanOpts : undefined,
       ) as Promise<ServerProbeResult>;
     },
+    inspectServerCert: (origin: string) => {
+      if (typeof origin !== "string" || !origin.trim()) {
+        return Promise.reject(new Error("origin must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.INSPECT_SERVER_CERT,
+        origin.trim(),
+      ) as Promise<ServerCertInspectionResult>;
+    },
+    getServersComputeSummary: () =>
+      ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.GET_SERVERS_COMPUTE_SUMMARY,
+      ) as Promise<ServerComputeSummaryIPC[]>,
     detectLocalDevServers: () =>
       ipcRenderer.invoke(
         SHELL_IPC_CHANNELS.DETECT_LOCAL_DEV_SERVERS,
       ) as Promise<LocalDevServerCandidate[]>,
     getPendingPair: () =>
       ipcRenderer.invoke(SHELL_IPC_CHANNELS.GET_PENDING_PAIR) as Promise<PendingPairState | null>,
+    openPairLink: (rawFdbUrl: string) => {
+      if (typeof rawFdbUrl !== "string" || !rawFdbUrl.trim()) {
+        return Promise.reject(new Error("rawFdbUrl must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.OPEN_PAIR_LINK,
+        rawFdbUrl.trim(),
+      ) as Promise<boolean>;
+    },
     confirmPair: () =>
       ipcRenderer.invoke(SHELL_IPC_CHANNELS.CONFIRM_PAIR) as Promise<ServerSummary | null>,
     cancelPair: () =>
@@ -241,9 +322,10 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
         dirPath.trim(),
       ) as Promise<AllowedRootsSnapshot>;
     },
-    discoverLocalIntelligence: () =>
+    discoverLocalIntelligence: (options?: { readonly force?: boolean }) =>
       ipcRenderer.invoke(
         SHELL_IPC_CHANNELS.DISCOVER_LOCAL_INTELLIGENCE,
+        options && typeof options === "object" && options.force ? { force: true } : undefined,
       ) as Promise<LocalIntelligenceDiscoveryResult>,
     getCompanionConfig: () =>
       ipcRenderer.invoke(
@@ -269,6 +351,100 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
         SHELL_IPC_CHANNELS.SET_APP_PREFERENCES,
         patch && typeof patch === "object" ? patch : {},
       ) as Promise<DesktopAppPreferences>,
+    getDiagnostics: () =>
+      ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.GET_DIAGNOSTICS,
+      ) as Promise<DesktopDiagnosticsSnapshot>,
+    exportDiagnostics: () =>
+      ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.EXPORT_DIAGNOSTICS,
+      ) as Promise<ExportDiagnosticsResult>,
+    openDataDir: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.OPEN_DATA_DIR) as Promise<boolean>,
+    revealPath: (targetPath: string) => {
+      if (typeof targetPath !== "string" || !targetPath.trim()) {
+        return Promise.reject(new Error("targetPath must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.REVEAL_PATH,
+        targetPath.trim(),
+      ) as Promise<boolean>;
+    },
+    findInPage: (text: string, options?: FindInPageOptions) => {
+      if (typeof text !== "string") {
+        return Promise.reject(new Error("text must be a string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.FIND_IN_PAGE,
+        text,
+        options && typeof options === "object"
+          ? {
+              ...(options.forward !== undefined ? { forward: Boolean(options.forward) } : {}),
+              ...(options.findNext !== undefined ? { findNext: Boolean(options.findNext) } : {}),
+              ...(options.matchCase !== undefined ? { matchCase: Boolean(options.matchCase) } : {}),
+            }
+          : undefined,
+      ) as Promise<boolean>;
+    },
+    stopFindInPage: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.STOP_FIND_IN_PAGE) as Promise<boolean>,
+    onFindResult: (listener: (result: FindInPageResultIPC) => void) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === "object" && "matches" in payload) {
+          listener(payload as FindInPageResultIPC);
+        }
+      };
+      ipcRenderer.on(SHELL_IPC_CHANNELS.EVENT_FIND_RESULT, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SHELL_IPC_CHANNELS.EVENT_FIND_RESULT, wrapped);
+      };
+    },
+    onFindFocus: (listener: (payload: FindFocusEventIPC) => void) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === "object" && "themeSource" in payload) {
+          listener(payload as FindFocusEventIPC);
+        }
+      };
+      ipcRenderer.on(SHELL_IPC_CHANNELS.EVENT_FIND_FOCUS, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SHELL_IPC_CHANNELS.EVENT_FIND_FOCUS, wrapped);
+      };
+    },
+    getChromeState: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.GET_CHROME_STATE) as Promise<ChromeStateIPC>,
+    sendChromeAction: (input: ChromeActionInput) => {
+      if (!input || typeof input !== "object" || typeof input.action !== "string") {
+        return Promise.reject(new Error("sendChromeAction requires an action object"));
+      }
+      return ipcRenderer.invoke(SHELL_IPC_CHANNELS.CHROME_ACTION, {
+        action: input.action,
+        ...(typeof input.serverId === "string" && input.serverId.trim()
+          ? { serverId: input.serverId.trim() }
+          : {}),
+      }) as Promise<boolean>;
+    },
+    onChromeState: (listener: (state: ChromeStateIPC) => void) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === "object" && "serverTitle" in payload) {
+          listener(payload as ChromeStateIPC);
+        }
+      };
+      ipcRenderer.on(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, wrapped);
+      };
+    },
+    onShellRoute: (listener: (route: ShellRouteEventIPC) => void) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === "object" && "path" in payload) {
+          listener(payload as ShellRouteEventIPC);
+        }
+      };
+      ipcRenderer.on(SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, wrapped);
+      };
+    },
     openExternal: (url: string) => {
       if (typeof url !== "string" || !url.trim()) {
         return Promise.reject(new Error("url must be a non-empty string"));

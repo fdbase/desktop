@@ -126,9 +126,19 @@ test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench,
       activeServerId: "corp",
       computeNode: makeComputeSnapshot(false),
       locale: "zh-CN",
+      discoverySummary: {
+        availableCliCount: 2,
+        readyCliCount: 1,
+        onlineModelCount: 3,
+        primaryModelLabel: "Ollama（3 个模型）",
+      },
     },
     {
       onOpenWorkbench: () => {},
+      onOpenServerLauncher: () => calls.push("launcher"),
+      onOpenLocalDiscovery: () => calls.push("engines"),
+      onOpenDataDir: () => calls.push("data-dir"),
+      onExportDiagnostics: () => calls.push("export-diag"),
       onSwitchServer: () => {},
       onToggleComputeNode: () => {},
       onQuit: () => {},
@@ -136,6 +146,15 @@ test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench,
   );
   assert.equal(zhMenu.find((i) => i.id === "open-workbench")?.label, "打开工作台");
   assert.equal(zhMenu.find((i) => i.id === "compute-toggle")?.label, "启动本机算力节点");
+  assert.equal(zhMenu.find((i) => i.id === "connect-server")?.label, "连接新服务器…");
+  assert.ok(zhMenu.find((i) => i.id === "discovery-summary")?.label?.includes("2 个 CLI"));
+  const diagSub = zhMenu.find((i) => i.id === "diagnostics");
+  assert.ok(Array.isArray(diagSub?.submenu) && diagSub.submenu.length === 2);
+  zhMenu.find((i) => i.id === "connect-server")?.click?.({} as never, undefined, {} as never);
+  zhMenu.find((i) => i.id === "discovery-summary")?.click?.({} as never, undefined, {} as never);
+  diagSub.submenu[0]?.click?.({} as never, undefined, {} as never);
+  diagSub.submenu[1]?.click?.({} as never, undefined, {} as never);
+  assert.deepEqual(calls.slice(-4), ["launcher", "engines", "data-dir", "export-diag"]);
 
   const darwinEvents: string[] = [];
   let capturedTooltip = "";
