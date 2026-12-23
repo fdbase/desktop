@@ -197,6 +197,12 @@ export interface DesktopAppPreferences {
   readonly themeSource?: ThemeSourcePreference;
   readonly showTopChrome?: boolean;
   readonly quickCaptureEnabled?: boolean;
+  readonly notificationsEnabled?: boolean;
+  readonly notifyOnlyWhenUnfocused?: boolean;
+  readonly notifyApprovals?: boolean;
+  readonly notifyAgentEvents?: boolean;
+  readonly notifyMeetings?: boolean;
+  readonly notifyWatchFolder?: boolean;
 }
 
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
@@ -495,11 +501,20 @@ export interface ClearFileCacheResultIPC {
 
 // --- Native Notification Center ---
 
+export type NativeNotificationCategory =
+  | "approval"
+  | "agent"
+  | "meeting"
+  | "watch_folder"
+  | "general";
+
 export interface NotifyNativeInput {
   readonly title: string;
   readonly body: string;
   readonly routePath?: string;
   readonly tag?: string;
+  readonly category?: NativeNotificationCategory;
+  readonly force?: boolean;
 }
 
 // --- Watch Folder Shell IPC ---

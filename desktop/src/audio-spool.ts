@@ -180,6 +180,34 @@ function atomicWriteFile(targetPath: string, data: Buffer | string, isText = fal
   }
 }
 
+async function atomicWriteFileAsync(
+  targetPath: string,
+  data: Buffer | string,
+  isText = false,
+): Promise<void> {
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    if (isText && typeof data === "string") {
+      await fs.promises.writeFile(tmpPath, data, { encoding: "utf8", mode: 0o600 });
+    } else {
+      await fs.promises.writeFile(tmpPath, data, { mode: 0o600 });
+    }
+    try {
+      await fs.promises.chmod(tmpPath, 0o600);
+    } catch {
+      // Best-effort on non-POSIX filesystems.
+    }
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      await fs.promises.unlink(tmpPath);
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw err;
+  }
+}
+
 function isRegularNonSymlinkFile(filePath: string): boolean {
   try {
     const stat = fs.lstatSync(filePath);
@@ -362,6 +390,114 @@ export class MeetingAudioSpool {
     }
 
     return entry;
+  }
+
+  /**
+   * Non-blocking async variant of `saveRecording` so writing large (up to 150 MiB)
+   * meeting audio files never stalls Electron's main-process UI event loop.
+   */
+  async saveRecordingAsync(
+    serverId: string,
+    input: SaveSpooledAudioInput,
+  ): Promise<SpooledAudioEntry> {
+    if (!input || typeof input !== "object") {
+      throw new Error("Recording input must be an object");
+    }
+    const { safeServerId, dir } = this.getServerDir(serverId);
+    let id: string;
+    if (input.id !== undefined) {
+      if (!isValidSpooledRecordingId(input.id)) {
+        throw new Error("Invalid recording id: path traversal or unsupported characters");
+      }
+      id = input.id;
+    } else {
+      id = `rec-${Date.now().toString(36)}-${crypto.randomBytes(6).toString("hex")}`;
+    }
+
+    const buffer = decodeBase64Audio(input.audioBase64, this.maxRecordingBytes);
+    const mimeType = stripControlChars(input.mimeType || "audio/webm", 96) || "audio/webm";
+    const ext = extensionForAudioMime(mimeType);
+    const filename = `${id}${ext}`;
+    const title = stripControlChars(input.title || "Untitled Recording", 200) || "Untitled Recording";
+    const spaceSlug =
+      typeof input.spaceSlug === "string" && input.spaceSlug.trim()
+        ? stripControlChars(input.spaceSlug, 128)
+        : undefined;
+    const durationMs =
+      typeof input.durationMs === "number" &&
+      Number.isFinite(input.durationMs) &&
+      input.durationMs >= 0
+        ? Math.round(input.durationMs)
+        : undefined;
+    const captureMode: AudioCaptureMode =
+      input.captureMode === "system_and_mic" ? "system_and_mic" : "mic";
+
+    await fs.promises.mkdir(this.baseDir, { recursive: true, mode: 0o700 });
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+
+    const audioPath = this.resolveSafeChild(dir, filename);
+    const metaPath = this.resolveSafeChild(dir, `${id}.json`);
+
+    const entry: SpooledAudioEntry = {
+      id,
+      serverId: safeServerId,
+      title,
+      ...(spaceSlug ? { spaceSlug } : {}),
+      mimeType,
+      filename,
+      sizeBytes: buffer.length,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      captureMode,
+      createdAt: this.nextIsoTimestamp(),
+    };
+
+    await atomicWriteFileAsync(audioPath, buffer, false);
+    try {
+      await atomicWriteFileAsync(metaPath, `${JSON.stringify(entry, null, 2)}\n`, true);
+    } catch (err) {
+      try {
+        await fs.promises.unlink(audioPath);
+      } catch {
+        // Ignore rollback cleanup failure.
+      }
+      throw err;
+    }
+
+    return entry;
+  }
+
+  async readRecordingBytesAsync(
+    serverId: string,
+    id: string,
+  ): Promise<SpooledAudioBytesResult | null> {
+    const { dir } = this.getServerDir(serverId);
+    if (!isValidSpooledRecordingId(id)) {
+      return null;
+    }
+    const metaPath = this.resolveSafeChild(dir, `${id}.json`);
+    const entry = this.parseMetadataFile(dir, metaPath);
+    if (!entry) {
+      return null;
+    }
+    const audioPath = this.resolveSafeChild(dir, entry.filename);
+    try {
+      const stat = await fs.promises.lstat(audioPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return null;
+      }
+      if (stat.size > this.maxRecordingBytes) {
+        throw new Error(
+          `Spooled audio exceeds maximum spool size (${Math.round(this.maxRecordingBytes / (1024 * 1024))} MiB)`,
+        );
+      }
+      const buffer = await fs.promises.readFile(audioPath);
+      return { entry, buffer };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    }
   }
 
   listRecordings(serverId: string): SpooledAudioEntry[] {

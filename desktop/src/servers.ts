@@ -842,6 +842,18 @@ export class ServerManager {
       if (typeof parsed.preferences["quickCaptureEnabled"] === "boolean") {
         loadedPrefs["quickCaptureEnabled"] = parsed.preferences["quickCaptureEnabled"];
       }
+      for (const key of [
+        "notificationsEnabled",
+        "notifyOnlyWhenUnfocused",
+        "notifyApprovals",
+        "notifyAgentEvents",
+        "notifyMeetings",
+        "notifyWatchFolder",
+      ] as const) {
+        if (typeof parsed.preferences[key] === "boolean") {
+          loadedPrefs[key] = parsed.preferences[key];
+        }
+      }
       this.preferences = loadedPrefs as unknown as DesktopAppPreferences;
     }
   }
@@ -1076,6 +1088,18 @@ export class ServerManager {
     }
     if (typeof patchRec["quickCaptureEnabled"] === "boolean") {
       nextRec["quickCaptureEnabled"] = patchRec["quickCaptureEnabled"];
+    }
+    for (const key of [
+      "notificationsEnabled",
+      "notifyOnlyWhenUnfocused",
+      "notifyApprovals",
+      "notifyAgentEvents",
+      "notifyMeetings",
+      "notifyWatchFolder",
+    ] as const) {
+      if (typeof patchRec[key] === "boolean") {
+        nextRec[key] = patchRec[key];
+      }
     }
     this.preferences = nextRec as unknown as DesktopAppPreferences;
     this.save();

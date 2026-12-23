@@ -241,6 +241,7 @@ export interface SessionPartitionLike {
   readonly protocol?: ProtocolApiLike;
   clearStorageData?(): Promise<void>;
   fetch?(input: string, init?: RequestInit): Promise<Response>;
+  preconnect?(options: { readonly url: string; readonly numSockets?: number }): void;
   setCertificateVerifyProc?(
     proc:
       | ((
@@ -336,13 +337,18 @@ export interface DesktopCapturerApiLike {
 }
 
 export interface NotificationLike {
-  on(event: "click" | "close" | "show", listener: () => void): unknown;
+  on(event: "click" | "close" | "show" | "action", listener: (...args: unknown[]) => void): unknown;
   show(): void;
   close?(): void;
 }
 
 export interface NotificationConstructorLike {
-  new (options: { readonly title: string; readonly body: string; readonly silent?: boolean }): NotificationLike;
+  new (options: {
+    readonly title: string;
+    readonly body: string;
+    readonly silent?: boolean;
+    readonly actions?: readonly { readonly type: "button"; readonly text: string }[];
+  }): NotificationLike;
   isSupported?(): boolean;
 }
 
@@ -985,20 +991,38 @@ export class FDBaseDesktopApp {
       this.registerShellAppProtocolHandler();
       this.attachShellPartitionPermissions();
       this.installApplicationMenu();
-      this.trayController.init(this.getTrayState());
-      this.showOrCreateWindow();
-      this.watchFolderManager.startAll();
-      this.syncQuickCaptureShortcut();
 
       const active = this.serverManager.getActiveServer();
       if (active) {
         this.attachPartitionTlsPinning(active);
         this.attachServerPartitionPermissions(active);
-        void this.syncCompanionActiveServer(active);
-        void this.connectReverseWsForServer(active.id);
-        void this.probeServerWithPartition(active.id).then(() => this.refreshTray());
-        void this.syncReplayer.replayPending(active.id);
+        // Pre-warm DNS/TCP/TLS sockets before view loadURL to cut cold paint latency.
+        try {
+          const partSession = this.electron.session?.fromPartition(serverPartitionForId(active.id));
+          partSession?.preconnect?.({ url: active.url, numSockets: 2 });
+        } catch {
+          // Optional Electron 35 preconnect hint.
+        }
       }
+
+      this.trayController.init(this.getTrayState());
+      this.showOrCreateWindow();
+      this.syncQuickCaptureShortcut();
+
+      // Defer non-paint-critical background services until after the initial window starts painting.
+      const deferBg = setTimeout(() => {
+        if (this.isQuitting) return;
+        this.watchFolderManager.startAll();
+        const current = this.serverManager.getActiveServer();
+        if (current) {
+          void this.syncCompanionActiveServer(current);
+          void this.connectReverseWsForServer(current.id);
+          void this.probeServerWithPartition(current.id).then(() => this.refreshTray());
+          void this.syncReplayer.replayPending(current.id);
+        }
+      }, 120);
+      deferBg.unref();
+
       if (this.pendingDeepLink) {
         const queued = this.pendingDeepLink;
         this.pendingDeepLink = null;
@@ -1992,7 +2016,10 @@ export class FDBaseDesktopApp {
     const ViewCtor = this.electron.WebContentsView!;
     const preloadPath = this.options.shellPreloadPath ?? defaultShellPreloadPath();
     const view = new ViewCtor({
-      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
+      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION, {
+        spellcheck: false,
+        backgroundThrottling: true,
+      }),
     });
     view.setBackgroundColor?.(this.getWindowBackgroundColor());
     const wc = view.webContents as unknown as WebContentsLike;
@@ -2012,7 +2039,10 @@ export class FDBaseDesktopApp {
     const ViewCtor = this.electron.WebContentsView!;
     const preloadPath = this.options.shellPreloadPath ?? defaultShellPreloadPath();
     const view = new ViewCtor({
-      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
+      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION, {
+        spellcheck: false,
+        backgroundThrottling: true,
+      }),
     });
     view.setBackgroundColor?.(this.getWindowBackgroundColor());
     const wc = view.webContents as unknown as WebContentsLike;
@@ -2037,7 +2067,10 @@ export class FDBaseDesktopApp {
     const preloadPath =
       this.options.remotePreloadPath ?? this.options.preloadPath ?? defaultRemotePreloadPath();
     const view = new ViewCtor({
-      webPreferences: buildSecureWebPreferences(preloadPath, serverPartitionForId(server.id)),
+      webPreferences: buildSecureWebPreferences(preloadPath, serverPartitionForId(server.id), {
+        v8CacheOptions: "bypassHeatCheck",
+        backgroundThrottling: true,
+      }),
     });
     view.setBackgroundColor?.(this.getWindowBackgroundColor());
     const wc = view.webContents as unknown as WebContentsLike;
@@ -3290,6 +3323,7 @@ export class FDBaseDesktopApp {
                       body: ev.title ?? ev.description ?? ev.toolName,
                       routePath: "/approvals",
                       tag: `hitl-${ev.runId}`,
+                      category: "agent",
                     });
                   }
                   void client
@@ -3432,6 +3466,7 @@ export class FDBaseDesktopApp {
           body: event.title ?? event.description ?? event.toolName,
           routePath: "/approvals",
           tag: `hitl-${event.runId}`,
+          category: "agent",
         });
       }
       const trustLevel = server?.trustLevel ?? "standard";
@@ -3475,6 +3510,26 @@ export class FDBaseDesktopApp {
     if (event.type === "done" || event.type === "error") {
       this.clearPendingNoncesForRun(event.runId);
       this.syncPowerSaveBlocker();
+      const isZh = this.isZhLocale();
+      this.showNativeNotification(serverId, {
+        title:
+          event.type === "done"
+            ? isZh
+              ? "FDBase · AI 员工任务已完成"
+              : "FDBase · AI Agent Task Done"
+            : isZh
+              ? "FDBase · AI 员工任务异常"
+              : "FDBase · AI Agent Task Error",
+        body:
+          event.type === "done"
+            ? isZh
+              ? "后台本地任务已执行完毕，点击查看结果"
+              : "Local agent run completed. Click to view."
+            : event.message || (isZh ? "任务执行中断，点击查看详情" : "Agent run failed"),
+        routePath: "/hub",
+        tag: `agent-${event.runId}`,
+        category: "agent",
+      });
     }
   }
 
@@ -3936,12 +3991,12 @@ export class FDBaseDesktopApp {
     // --- Meeting Audio Spool & Native Notification Center (Remote Server IPC) ---
     this.electron.ipcMain.handle(
       IPC_CHANNELS.SPOOL_MEETING_AUDIO,
-      (event, rawInput): SpooledAudioEntry => {
+      async (event, rawInput): Promise<SpooledAudioEntry> => {
         const srv = assertServerSender(event);
         if (!rawInput || typeof rawInput !== "object") {
           throw new Error("Invalid spoolMeetingAudio payload");
         }
-        return this.audioSpool.saveRecording(srv.id, rawInput as SaveSpooledAudioInput);
+        return this.audioSpool.saveRecordingAsync(srv.id, rawInput as SaveSpooledAudioInput);
       },
     );
 
@@ -3972,6 +4027,25 @@ export class FDBaseDesktopApp {
           return false;
         }
         return this.audioSpool.deleteRecording(srv.id, rawId.trim());
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.SEND_TEST_NOTIFICATION,
+      (event): boolean => {
+        assertShellSender(event);
+        const active = this.serverManager.getActiveServer();
+        const isZh = this.isZhLocale();
+        return this.showNativeNotification(active?.id ?? "shell", {
+          title: isZh ? "FDBase 桌面通知已就绪" : "FDBase Notifications Ready",
+          body: isZh
+            ? "待我拍板、AI 员工、会议转写与热目录异常将通过系统通知直达。"
+            : "Approvals, AI Agent completions, meeting transcripts, and sync alerts will appear here.",
+          routePath: "/approvals",
+          tag: `test-${Date.now()}`,
+          category: "general",
+          force: true,
+        });
       },
     );
 
@@ -5598,6 +5672,31 @@ export class FDBaseDesktopApp {
     return true;
   }
 
+  private isNotificationCategoryAllowed(payload: NotifyNativeInput): boolean {
+    if (payload.force) {
+      return true;
+    }
+    const prefs = this.serverManager.getAppPreferences();
+    if (prefs.notificationsEnabled === false) {
+      return false;
+    }
+    if (prefs.notifyOnlyWhenUnfocused !== false && this.isMainWindowFocused()) {
+      return false;
+    }
+    switch (payload.category) {
+      case "approval":
+        return prefs.notifyApprovals !== false;
+      case "agent":
+        return prefs.notifyAgentEvents !== false;
+      case "meeting":
+        return prefs.notifyMeetings !== false;
+      case "watch_folder":
+        return prefs.notifyWatchFolder !== false;
+      default:
+        return true;
+    }
+  }
+
   showNativeNotification(serverId: string, payload: NotifyNativeInput): boolean {
     if (!this.electron.Notification) {
       return false;
@@ -5606,6 +5705,9 @@ export class FDBaseDesktopApp {
       typeof this.electron.Notification.isSupported === "function" &&
       !this.electron.Notification.isSupported()
     ) {
+      return false;
+    }
+    if (!this.isNotificationCategoryAllowed(payload)) {
       return false;
     }
     const cleanTitle = sanitizeNotificationText(payload?.title, 120);
@@ -5618,6 +5720,7 @@ export class FDBaseDesktopApp {
     const now = Date.now();
     const lastShown = this.notificationLastShownAt.get(rateKey);
     if (
+      !payload.force &&
       this.notificationRateLimitMs > 0 &&
       lastShown !== undefined &&
       now - lastShown < this.notificationRateLimitMs
@@ -5627,18 +5730,25 @@ export class FDBaseDesktopApp {
     this.notificationLastShownAt.set(rateKey, now);
 
     const safeRoute = sanitizeSafeHashRoute(payload?.routePath);
+    const isZh = this.isZhLocale();
+    const platform = this.options.platform ?? process.platform;
+    const openTarget = () => {
+      if (safeRoute && this.serverManager.getServer(serverId)) {
+        void this.navigateServerViewToHashRoute(serverId, safeRoute);
+      } else {
+        this.showOrCreateWindow();
+      }
+    };
     try {
       const notif = new this.electron.Notification({
         title: cleanTitle,
         body: cleanBody,
+        ...(platform === "darwin" && safeRoute
+          ? { actions: [{ type: "button", text: isZh ? "立即查看" : "Open" }] }
+          : {}),
       });
-      notif.on("click", () => {
-        if (safeRoute) {
-          void this.navigateServerViewToHashRoute(serverId, safeRoute);
-        } else {
-          this.showOrCreateWindow();
-        }
-      });
+      notif.on("click", openTarget);
+      notif.on("action", openTarget);
       notif.show();
       return true;
     } catch {
@@ -5682,7 +5792,7 @@ export class FDBaseDesktopApp {
     server: ServerSummary,
     recordingId: string,
   ): Promise<RetrySpooledAudioResult> {
-    const loaded = this.audioSpool.readRecordingBytes(server.id, recordingId);
+    const loaded = await this.audioSpool.readRecordingBytesAsync(server.id, recordingId);
     if (!loaded) {
       return { ok: false, id: recordingId, error: "Spooled recording not found" };
     }
@@ -5728,6 +5838,14 @@ export class FDBaseDesktopApp {
         // 2xx ACK is sufficient even if body is empty.
       }
       this.audioSpool.deleteRecording(server.id, entry.id);
+      const isZh = this.isZhLocale();
+      this.showNativeNotification(server.id, {
+        title: isZh ? "FDBase · 离线录音已上传转写" : "FDBase · Offline Recording Uploaded",
+        body: entry.title,
+        routePath: "/meetings",
+        tag: `spool-ok-${entry.id}`,
+        category: "meeting",
+      });
       return { ok: true, id: entry.id, ...(meeting !== undefined ? { meeting } : {}) };
     } catch (err) {
       return {

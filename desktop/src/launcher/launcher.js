@@ -3564,6 +3564,125 @@
     );
     panel.appendChild(behGrp);
 
+    // 1b. Desktop Notifications
+    const notifTitle = document.createElement("div");
+    notifTitle.className = "group-title";
+    notifTitle.textContent = currentLocale === "zh" ? "桌面通知" : "Desktop Notifications";
+    panel.appendChild(notifTitle);
+
+    const notifGrp = document.createElement("div");
+    notifGrp.className = "settings-group";
+    const isZhUI = currentLocale === "zh";
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "开启系统原生通知" : "Enable native notifications",
+        isZhUI ? "审批、AI 员工长任务、会议转写与热目录异常通过 macOS 通知中心推送" : "Deliver approvals, AI agent runs, transcripts, and sync alerts via OS notifications",
+        prefs.notificationsEnabled !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notificationsEnabled: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "仅在后台或未聚焦时提醒" : "Notify only when unfocused",
+        isZhUI ? "你正在看 FDBase 窗口时不打扰，切到其他 App 时再弹系统通知" : "Avoid interrupting you while FDBase is already in focus",
+        prefs.notifyOnlyWhenUnfocused !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notifyOnlyWhenUnfocused: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "待我拍板与审批提醒" : "Pending approvals",
+        isZhUI ? "有新审批单到达时立即通知，点击直达审批台" : "Alert when a new approval needs your decision",
+        prefs.notifyApprovals !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notifyApprovals: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "AI 员工完成与权限请求" : "AI agent completions & HITL",
+        isZhUI ? "后台长任务跑完或需要人工确认本机工具权限时提醒" : "Alert when an agent run finishes or requests local tool approval",
+        prefs.notifyAgentEvents !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notifyAgentEvents: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "会议录音与转写完成" : "Meeting transcription ready",
+        isZhUI ? "会议音频上传转写或纪要生成完毕后提醒查看" : "Alert when a meeting recording finishes transcribing",
+        prefs.notifyMeetings !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notifyMeetings: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+    notifGrp.appendChild(
+      createSettingsToggleRow(
+        isZhUI ? "热目录同步异常提醒" : "Watch folder sync alerts",
+        isZhUI ? "本地热目录上传失败或连接中断时通知" : "Alert when a watched folder fails to sync",
+        prefs.notifyWatchFolder !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ notifyWatchFolder: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
+
+    if (typeof shellApi.sendTestNotification === "function") {
+      const testRow = document.createElement("div");
+      testRow.className = "settings-row";
+      const testCopy = document.createElement("div");
+      testCopy.className = "row-copy";
+      const testLbl = document.createElement("div");
+      testLbl.className = "row-label";
+      testLbl.textContent = isZhUI ? "测试系统通知" : "Test Notification";
+      const testSub = document.createElement("div");
+      testSub.className = "row-sub";
+      testSub.textContent = isZhUI
+        ? "立刻发送一条原生系统通知，验证 macOS 通知权限是否已开启"
+        : "Send an immediate native notification to verify OS permission";
+      testCopy.appendChild(testLbl);
+      testCopy.appendChild(testSub);
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "compact";
+      testBtn.textContent = isZhUI ? "发送测试通知" : "Send Test";
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        try {
+          const ok = await shellApi.sendTestNotification();
+          showToast(
+            ok
+              ? isZhUI
+                ? "已发送系统测试通知"
+                : "Test notification sent"
+              : isZhUI
+                ? "当前环境不支持或未授权系统通知"
+                : "OS notifications unavailable",
+            { kind: ok ? "ok" : "err" },
+          );
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+      testRow.appendChild(testCopy);
+      testRow.appendChild(testBtn);
+      notifGrp.appendChild(testRow);
+    }
+    panel.appendChild(notifGrp);
+
     // 2. Appearance & Language
     const appTitle = document.createElement("div");
     appTitle.className = "group-title";

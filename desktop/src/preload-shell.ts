@@ -89,6 +89,7 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   REMOVE_WATCH_FOLDER: "fdbase:shell:watch-folders:remove",
   TOGGLE_WATCH_FOLDER: "fdbase:shell:watch-folders:toggle",
   SYNC_WATCH_FOLDER_NOW: "fdbase:shell:watch-folders:sync-now",
+  SEND_TEST_NOTIFICATION: "fdbase:shell:notify-test",
   FIND_IN_PAGE: "fdbase:shell:find:query",
   STOP_FIND_IN_PAGE: "fdbase:shell:find:stop",
   CHROME_ACTION: "fdbase:shell:chrome:action",
@@ -167,6 +168,7 @@ export interface FDBaseShellBridge {
   readonly removeWatchFolder: (id: string) => Promise<boolean>;
   readonly toggleWatchFolder: (id: string, enabled: boolean) => Promise<WatchFolderConfig>;
   readonly syncWatchFolderNow: (id: string) => Promise<WatchFolderSyncResult>;
+  readonly sendTestNotification: () => Promise<boolean>;
   readonly findInPage: (text: string, options?: FindInPageOptions) => Promise<boolean>;
   readonly stopFindInPage: () => Promise<boolean>;
   readonly onFindResult: (listener: (result: FindInPageResultIPC) => void) => () => void;
@@ -528,6 +530,8 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
         id.trim(),
       ) as Promise<WatchFolderSyncResult>;
     },
+    sendTestNotification: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.SEND_TEST_NOTIFICATION) as Promise<boolean>,
   });
 }
 

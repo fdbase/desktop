@@ -31,13 +31,25 @@ export type SecureWebPreferences = typeof SECURE_WEB_PREFERENCES;
  * Security flags from SECURE_WEB_PREFERENCES are applied last so callers cannot
  * accidentally weaken isolation.
  */
+export interface ExtraWebPreferencesOptions {
+  readonly spellcheck?: boolean;
+  readonly backgroundThrottling?: boolean;
+  readonly v8CacheOptions?: "none" | "code" | "bypassHeatCheck" | "bypassHeatCheckAndEagerCompile";
+}
+
 export function buildSecureWebPreferences(
   preloadPath?: string,
   partition?: string,
+  extra?: ExtraWebPreferencesOptions,
 ): WebPreferences {
   const prefs: WebPreferences = {
     ...(preloadPath ? { preload: preloadPath } : {}),
     ...(partition ? { partition } : {}),
+    ...(extra?.spellcheck !== undefined ? { spellcheck: extra.spellcheck } : {}),
+    ...(extra?.backgroundThrottling !== undefined
+      ? { backgroundThrottling: extra.backgroundThrottling }
+      : {}),
+    ...(extra?.v8CacheOptions ? { v8CacheOptions: extra.v8CacheOptions } : {}),
     ...SECURE_WEB_PREFERENCES,
   };
   return prefs;

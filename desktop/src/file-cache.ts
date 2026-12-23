@@ -115,6 +115,7 @@ export class LocalFileCache {
   readonly baseDir: string;
   readonly maxBytesPerServer: number;
   readonly maxSingleFileBytes: number;
+  private readonly indexCache = new Map<string, CacheIndexSchema>();
 
   constructor(options: LocalFileCacheOptions) {
     this.baseDir = path.resolve(options.baseDir);
@@ -137,34 +138,47 @@ export class LocalFileCache {
   }
 
   private loadIndex(serverId: string): CacheIndexSchema {
+    const cacheKey = sanitizeServerCacheDirName(serverId);
+    const cached = this.indexCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
     const idxPath = this.getIndexPath(serverId);
     try {
       if (!fs.existsSync(idxPath)) {
-        return { version: 1, entries: {} };
+        const empty: CacheIndexSchema = { version: 1, entries: {} };
+        this.indexCache.set(cacheKey, empty);
+        return empty;
       }
       const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8")) as Partial<CacheIndexSchema>;
       if (parsed && parsed.entries && typeof parsed.entries === "object") {
-        return { version: 1, entries: { ...parsed.entries } };
+        const loaded: CacheIndexSchema = { version: 1, entries: { ...parsed.entries } };
+        this.indexCache.set(cacheKey, loaded);
+        return loaded;
       }
     } catch {
       // Corrupt index resets cleanly.
     }
-    return { version: 1, entries: {} };
+    const fallback: CacheIndexSchema = { version: 1, entries: {} };
+    this.indexCache.set(cacheKey, fallback);
+    return fallback;
   }
 
-  private saveIndex(serverId: string, index: CacheIndexSchema): void {
+  private async saveIndexAsync(serverId: string, index: CacheIndexSchema): Promise<void> {
+    const cacheKey = sanitizeServerCacheDirName(serverId);
+    this.indexCache.set(cacheKey, index);
     const dir = this.getServerDir(serverId);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
     const idxPath = this.getIndexPath(serverId);
     const tmpPath = `${idxPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(index, null, 2)}\n`, {
+    await fs.promises.writeFile(tmpPath, `${JSON.stringify(index, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
-    fs.renameSync(tmpPath, idxPath);
+    await fs.promises.rename(tmpPath, idxPath);
   }
 
-  private evictIfNeeded(serverId: string, index: CacheIndexSchema): void {
+  private async evictIfNeededAsync(serverId: string, index: CacheIndexSchema): Promise<void> {
     const serverDir = this.getServerDir(serverId);
     const entries = Object.values(index.entries).sort(
       (a, b) => a.lastAccessedAt - b.lastAccessedAt,
@@ -177,7 +191,7 @@ export class LocalFileCache {
       const absPath = path.resolve(serverDir, item.relPath);
       if (absPath.startsWith(`${serverDir}${path.sep}`)) {
         try {
-          fs.rmSync(path.dirname(absPath), { recursive: true, force: true });
+          await fs.promises.rm(path.dirname(absPath), { recursive: true, force: true });
         } catch {
           // Ignore individual cleanup failure.
         }
@@ -202,17 +216,21 @@ export class LocalFileCache {
     const existing = index.entries[key];
     if (existing) {
       const existingAbs = path.resolve(serverDir, existing.relPath);
-      if (existingAbs.startsWith(`${serverDir}${path.sep}`) && fs.existsSync(existingAbs)) {
-        const stat = fs.statSync(existingAbs);
-        if (stat.isFile()) {
-          index.entries[key] = { ...existing, lastAccessedAt: Date.now() };
-          this.saveIndex(serverId, index);
-          return {
-            localPath: existingAbs,
-            fromCache: true,
-            sizeBytes: stat.size,
-            sha256: existing.sha256,
-          };
+      if (existingAbs.startsWith(`${serverDir}${path.sep}`)) {
+        try {
+          const stat = await fs.promises.stat(existingAbs);
+          if (stat.isFile()) {
+            index.entries[key] = { ...existing, lastAccessedAt: Date.now() };
+            await this.saveIndexAsync(serverId, index);
+            return {
+              localPath: existingAbs,
+              fromCache: true,
+              sizeBytes: stat.size,
+              sha256: existing.sha256,
+            };
+          }
+        } catch {
+          // Missing on disk; fall through to re-download.
         }
       }
       delete index.entries[key];
@@ -230,11 +248,11 @@ export class LocalFileCache {
 
     const computedSha = crypto.createHash("sha256").update(res.buffer).digest("hex");
     const entryDir = path.join(serverDir, key);
-    fs.mkdirSync(entryDir, { recursive: true, mode: 0o700 });
+    await fs.promises.mkdir(entryDir, { recursive: true, mode: 0o700 });
     const targetPath = path.join(entryDir, safeName);
     const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, res.buffer, { mode: 0o600 });
-    fs.renameSync(tmpPath, targetPath);
+    await fs.promises.writeFile(tmpPath, res.buffer, { mode: 0o600 });
+    await fs.promises.rename(tmpPath, targetPath);
 
     index.entries[key] = {
       key,
@@ -245,8 +263,8 @@ export class LocalFileCache {
       sourceUrl: safeUrl,
       lastAccessedAt: Date.now(),
     };
-    this.evictIfNeeded(serverId, index);
-    this.saveIndex(serverId, index);
+    await this.evictIfNeededAsync(serverId, index);
+    await this.saveIndexAsync(serverId, index);
 
     return {
       localPath: targetPath,
@@ -298,6 +316,11 @@ export class LocalFileCache {
   clear(serverId?: string): ClearFileCacheResultIPC {
     const before = this.getStats(serverId);
     const target = serverId ? this.getServerDir(serverId) : this.baseDir;
+    if (serverId) {
+      this.indexCache.delete(sanitizeServerCacheDirName(serverId));
+    } else {
+      this.indexCache.clear();
+    }
     try {
       if (fs.existsSync(target)) {
         fs.rmSync(target, { recursive: true, force: true });

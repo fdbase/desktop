@@ -12,6 +12,9 @@ directories:
 files:
   - dist/**/*
   - "!dist/__tests__/**"
+  - "!dist/**/*.map"
+  - "!dist/**/*.d.ts"
+  - "!dist/.preload-cjs/**"
   - build/trayTemplate.png
   - build/trayTemplate@2x.png
   - build/icon.png

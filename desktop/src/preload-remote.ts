@@ -487,6 +487,10 @@ export function createRemotePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseR
           ...(typeof payload.tag === "string" && payload.tag.trim()
             ? { tag: payload.tag.trim() }
             : {}),
+          ...(typeof payload.category === "string" && payload.category.trim()
+            ? { category: payload.category.trim() }
+            : {}),
+          ...(payload.force ? { force: true } : {}),
         }) as Promise<boolean>;
       } catch (err) {
         return Promise.reject(err);
