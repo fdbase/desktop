@@ -346,6 +346,7 @@ async fn main() -> Result<()> {
             let client = ComputeNodeClient::new(cfg.clone(), token)?;
             client.set_local_capabilities(caps).await;
             client.set_allowed_roots(validated_roots).await;
+            client.attach_default_harness_dispatcher().await;
 
             // Offboarding hook wipes stored credential from keystore on 4401/4403/4495
             let creds_wipe = creds.clone();

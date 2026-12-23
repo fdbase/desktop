@@ -257,6 +257,7 @@ pub struct AddWatchFolderInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchFolderSyncResult {
+    pub folder_id: String,
     pub ok: bool,
     pub uploaded: usize,
     pub skipped: usize,
@@ -325,13 +326,15 @@ impl WatchUploader for SpaceVfsUploader {
                 "{}/api/v1/spaces/{}/uploads/init",
                 self.server_origin, payload.space_slug
             );
-            let mut req = self.client.post(&init_url).json(&serde_json::json!({
-                "path": payload.rel_path,
-                "size_bytes": payload.bytes.len(),
-                "mime_type": payload.mime_type,
-                "blake3": payload.fingerprint.blake3_hex,
-                "chunk_hashes": payload.fingerprint.chunk_hashes,
-            }));
+            let mut req = self
+                .client
+                .post(&init_url)
+                .header("X-FDBase-Blake3", &payload.fingerprint.blake3_hex)
+                .json(&serde_json::json!({
+                    "path": payload.rel_path,
+                    "size_bytes": payload.bytes.len(),
+                    "mime_type": payload.mime_type,
+                }));
             if let Some(ref tok) = self.bearer_token {
                 req = req.bearer_auth(tok);
             }
@@ -370,9 +373,11 @@ impl WatchUploader for SpaceVfsUploader {
             for part_idx in 0..total_parts {
                 let start = part_idx * part_size;
                 let end = (start + part_size).min(payload.bytes.len());
+                // FDBase server `/api/v1/spaces/{slug}/uploads/{upload_id}/parts/{part}` is 1-indexed.
+                let part_num = part_idx + 1;
                 let part_url = format!(
                     "{}/api/v1/spaces/{}/uploads/{}/parts/{}",
-                    self.server_origin, payload.space_slug, upload_id, part_idx
+                    self.server_origin, payload.space_slug, upload_id, part_num
                 );
                 let mut p_req = self
                     .client
@@ -385,10 +390,10 @@ impl WatchUploader for SpaceVfsUploader {
                 let p_resp = p_req
                     .send()
                     .await
-                    .map_err(|e| EdgeError::WatchFolder(format!("part {part_idx} failed: {e}")))?;
+                    .map_err(|e| EdgeError::WatchFolder(format!("part {part_num} failed: {e}")))?;
                 if !p_resp.status().is_success() {
                     return Err(EdgeError::WatchFolder(format!(
-                        "upload part {part_idx} HTTP {}",
+                        "upload part {part_num} HTTP {}",
                         p_resp.status()
                     )));
                 }
@@ -398,7 +403,7 @@ impl WatchUploader for SpaceVfsUploader {
                 "{}/api/v1/spaces/{}/uploads/{}/complete",
                 self.server_origin, payload.space_slug, upload_id
             );
-            let mut c_req = self.client.post(&complete_url).json(&serde_json::json!({}));
+            let mut c_req = self.client.post(&complete_url);
             if let Some(ref tok) = self.bearer_token {
                 c_req = c_req.bearer_auth(tok);
             }
@@ -432,6 +437,7 @@ pub struct WatchFolderManager {
     max_file_bytes: u64,
     configs: RwLock<Vec<WatchFolderConfig>>,
     watchers: Mutex<HashMap<String, ActiveWatcherHandle>>,
+    sync_lock: Mutex<()>,
 }
 
 impl WatchFolderManager {
@@ -458,6 +464,7 @@ impl WatchFolderManager {
             max_file_bytes: DEFAULT_MAX_WATCH_FILE_BYTES,
             configs: RwLock::new(loaded),
             watchers: Mutex::new(HashMap::new()),
+            sync_lock: Mutex::new(()),
         }))
     }
 
@@ -538,6 +545,47 @@ impl WatchFolderManager {
         Ok(false)
     }
 
+    pub async fn toggle(
+        self: &Arc<Self>,
+        id: &str,
+        enabled: bool,
+    ) -> EdgeResult<Option<WatchFolderConfig>> {
+        let updated = {
+            let mut guard = self.configs.write().await;
+            let Some(item) = guard.iter_mut().find(|c| c.id == id) else {
+                return Ok(None);
+            };
+            item.enabled = enabled;
+            let snap = item.clone();
+            self.persist_configs(&guard)?;
+            snap
+        };
+        if enabled {
+            let _ = self.start_watching(id).await;
+        } else {
+            self.stop_watching(id).await;
+        }
+        let mut out = updated;
+        out.watching = self.watchers.lock().await.contains_key(&out.id);
+        Ok(Some(out))
+    }
+
+    pub async fn start_all_enabled(self: &Arc<Self>) {
+        let enabled_ids: Vec<String> = {
+            let guard = self.configs.read().await;
+            guard
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        for id in enabled_ids {
+            if let Err(err) = self.start_watching(&id).await {
+                warn!(%id, %err, "failed to start persisted watch folder");
+            }
+        }
+    }
+
     pub async fn start_watching(self: &Arc<Self>, id: &str) -> EdgeResult<()> {
         let cfg = {
             let guard = self.configs.read().await;
@@ -613,6 +661,7 @@ impl WatchFolderManager {
     /// security blacklist, hashes files with BLAKE3 + FastCDC, uploads changed files, and
     /// persists the updated `0600` manifest.
     pub async fn sync_folder(&self, id: &str) -> EdgeResult<WatchFolderSyncResult> {
+        let _sync_guard = self.sync_lock.lock().await;
         let cfg = {
             let guard = self.configs.read().await;
             guard
@@ -751,6 +800,7 @@ impl WatchFolderManager {
         }
 
         Ok(WatchFolderSyncResult {
+            folder_id: cfg.id,
             ok: failed == 0,
             uploaded,
             skipped,

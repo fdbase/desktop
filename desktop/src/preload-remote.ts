@@ -3,11 +3,14 @@
  * NEVER exposes cross-server CRUD, `addAllowedRoot`, or base64 `spoolMeetingAudio`.
  */
 import type {
-  AllowedRootsSnapshot, AudioDeviceInfo, BindNodeCredentialsInput, ComputeNodeSnapshot,
-  ContextBridgeLike, DesktopAppInfo, IpcRendererLike, LocalCapabilities, LocalCapabilitiesPatch,
-  LocalIntelligenceDiscoveryResult, NativeRecordingStartInput, NativeRecordingStatus,
-  NativeRecordingStopResult, NodeBindingStatus, NotifyNativeInput, OidcLoginResult,
-  RecordingLevelFrame, SelectAllowedRootResult, ServerMetaIPC, ServerSummary, SpooledAudioEntry,
+  AllowedRootsSnapshot, AudioDeviceInfo, BindNodeCredentialsInput, CacheOpenFileInput,
+  CacheOpenFileResult, CompanionStatus, CompanionSyncInput, CompanionSyncResult,
+  ComputeNodeSnapshot, ContextBridgeLike, DesktopAppInfo, FileCacheStats, IpcRendererLike,
+  LocalCapabilities, LocalCapabilitiesPatch, LocalIntelligenceDiscoveryResult,
+  LocalPermissionResponseInput, LocalRunEvent, LocalRunStartInput, LocalRunStartResult,
+  LocalRunSyncStatus, NativeRecordingStartInput, NativeRecordingStatus, NativeRecordingStopResult,
+  NodeBindingStatus, NotifyNativeInput, OidcLoginResult, RecordingLevelFrame,
+  SelectAllowedRootResult, ServerMetaIPC, ServerSummary, SpooledAudioEntry,
 } from "./ipc-types.js";
 import type { ParsedFDBDeepLink } from "./security.js";
 
@@ -52,15 +55,28 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   DISCOVER_LOCAL_INTELLIGENCE: "fdbase:discover-local-intelligence",
   BIND_NODE_CREDENTIALS: "fdbase:compute:bind-credentials",
   GET_NODE_BINDING_STATUS: "fdbase:compute:binding-status",
+  START_LOCAL_RUN: "fdbase:local-run:start",
+  STEER_LOCAL_RUN: "fdbase:local-run:steer",
+  CANCEL_LOCAL_RUN: "fdbase:local-run:cancel",
+  RESPOND_LOCAL_PERMISSION: "fdbase:local-run:permission",
+  GET_COMPANION_STATUS: "fdbase:companion:status",
+  SYNC_COMPANION: "fdbase:companion:sync",
+  UNSYNC_COMPANION: "fdbase:companion:unsync",
+  CACHE_AND_OPEN_FILE: "fdbase:file-cache:open",
+  GET_FILE_CACHE_STATS: "fdbase:file-cache:stats",
+  CLEAR_FILE_CACHE: "fdbase:file-cache:clear",
   GET_AUDIO_DEVICES: "fdbase:audio:devices",
   START_NATIVE_RECORDING: "fdbase:audio:start",
   STOP_NATIVE_RECORDING: "fdbase:audio:stop",
   LIST_SPOOLED_AUDIO: "fdbase:audio:spool-list",
+  RETRY_SPOOLED_AUDIO: "fdbase:audio:spool-retry",
   DELETE_SPOOLED_AUDIO: "fdbase:audio:spool-delete",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
   NOTIFY_NATIVE: "fdbase:notify:native",
   EVENT_DEEP_LINK: "fdbase:event:deep-link",
   EVENT_COMPUTE_STATE: "fdbase:event:compute-state",
+  EVENT_LOCAL_RUN_EVENT: "fdbase:event:local-run",
+  EVENT_LOCAL_RUN_SYNC_STATUS: "fdbase:event:local-run-sync",
   EVENT_RECORDING_LEVEL: "fdbase:event:recording-level",
   EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state",
 } as const);
@@ -84,11 +100,24 @@ export interface FDBaseRemoteDesktopBridge {
   readonly discoverLocalIntelligence: () => Promise<LocalIntelligenceDiscoveryResult>;
   readonly bindNodeCredentials: (input: BindNodeCredentialsInput) => Promise<NodeBindingStatus>;
   readonly getNodeBindingStatus: () => Promise<NodeBindingStatus>;
+  readonly startLocalRun: (input: LocalRunStartInput) => Promise<LocalRunStartResult>;
+  readonly steerLocalRun: (runId: string, prompt: string) => Promise<boolean>;
+  readonly cancelLocalRun: (runId: string, reason?: string) => Promise<boolean>;
+  readonly respondLocalPermission: (input: LocalPermissionResponseInput) => Promise<boolean>;
+  readonly onLocalRunEvent: (listener: (ev: LocalRunEvent) => void) => () => void;
+  readonly onLocalRunSyncStatus: (listener: (st: LocalRunSyncStatus) => void) => () => void;
+  readonly getCompanionStatus: () => Promise<CompanionStatus>;
+  readonly syncCompanion: (input?: CompanionSyncInput) => Promise<CompanionSyncResult>;
+  readonly unsyncCompanion: (targets?: readonly string[]) => Promise<CompanionSyncResult>;
+  readonly cacheAndOpenFile: (input: CacheOpenFileInput) => Promise<CacheOpenFileResult>;
+  readonly getFileCacheStats: () => Promise<FileCacheStats>;
+  readonly clearFileCache: () => Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>;
   readonly getAudioDevices: () => Promise<readonly AudioDeviceInfo[]>;
   readonly startNativeRecording: (input?: NativeRecordingStartInput) => Promise<NativeRecordingStatus>;
   readonly stopNativeRecording: () => Promise<NativeRecordingStopResult>;
   readonly onRecordingLevel: (listener: (frame: RecordingLevelFrame) => void) => () => void;
   readonly listSpooledAudio: () => Promise<readonly SpooledAudioEntry[]>;
+  readonly retrySpooledAudio: (id: string) => Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly error?: string }>;
   readonly deleteSpooledAudio: (id: string) => Promise<boolean>;
   readonly openExternal: (url: string) => Promise<boolean>;
   readonly notifyNative: (payload: NotifyNativeInput) => Promise<boolean>;
@@ -124,6 +153,18 @@ export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDes
     discoverLocalIntelligence: () => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE) as Promise<LocalIntelligenceDiscoveryResult>,
     bindNodeCredentials: (i) => safe(() => ipc.invoke(C.BIND_NODE_CREDENTIALS, { slug: reqStr(i?.slug, "slug"), nodeToken: reqStr(i?.nodeToken, "nodeToken") }) as Promise<NodeBindingStatus>),
     getNodeBindingStatus: () => ipc.invoke(C.GET_NODE_BINDING_STATUS) as Promise<NodeBindingStatus>,
+    startLocalRun: (i) => safe(() => ipc.invoke(C.START_LOCAL_RUN, { ...i, runId: reqStr(i?.runId, "runId"), engine: reqStr(i?.engine, "engine"), prompt: reqStr(i?.prompt, "prompt") }) as Promise<LocalRunStartResult>),
+    steerLocalRun: (r, p) => safe(() => ipc.invoke(C.STEER_LOCAL_RUN, reqStr(r, "runId"), reqStr(p, "prompt")) as Promise<boolean>),
+    cancelLocalRun: (r, reason) => safe(() => ipc.invoke(C.CANCEL_LOCAL_RUN, reqStr(r, "runId"), reason) as Promise<boolean>),
+    respondLocalPermission: (i) => safe(() => ipc.invoke(C.RESPOND_LOCAL_PERMISSION, { ...i, runId: reqStr(i?.runId, "runId"), requestId: reqStr(i?.requestId, "requestId") }) as Promise<boolean>),
+    onLocalRunEvent: (fn) => sub(C.EVENT_LOCAL_RUN_EVENT, "runId", fn),
+    onLocalRunSyncStatus: (fn) => sub(C.EVENT_LOCAL_RUN_SYNC_STATUS, "runId", fn),
+    getCompanionStatus: () => ipc.invoke(C.GET_COMPANION_STATUS) as Promise<CompanionStatus>,
+    syncCompanion: (i) => ipc.invoke(C.SYNC_COMPANION, i ?? {}) as Promise<CompanionSyncResult>,
+    unsyncCompanion: (t) => ipc.invoke(C.UNSYNC_COMPANION, t) as Promise<CompanionSyncResult>,
+    cacheAndOpenFile: (i) => safe(() => ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<CacheOpenFileResult>),
+    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<FileCacheStats>,
+    clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
     getAudioDevices: () => ipc.invoke(C.GET_AUDIO_DEVICES) as Promise<readonly AudioDeviceInfo[]>,
     startNativeRecording: (i) => ipc.invoke(C.START_NATIVE_RECORDING, {
       ...(i?.title?.trim() ? { title: i.title.trim() } : {}),
@@ -135,6 +176,7 @@ export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDes
     stopNativeRecording: () => ipc.invoke(C.STOP_NATIVE_RECORDING) as Promise<NativeRecordingStopResult>,
     onRecordingLevel: (fn) => sub(C.EVENT_RECORDING_LEVEL, "rmsLinear", fn),
     listSpooledAudio: () => ipc.invoke(C.LIST_SPOOLED_AUDIO) as Promise<readonly SpooledAudioEntry[]>,
+    retrySpooledAudio: (id) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly error?: string }>),
     deleteSpooledAudio: (id) => safe(() => ipc.invoke(C.DELETE_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<boolean>),
     openExternal: (u) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
     notifyNative: (p) => safe(() => ipc.invoke(C.NOTIFY_NATIVE, {

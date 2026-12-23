@@ -3,11 +3,13 @@
  */
 import type {
   AddServerInput, AddWatchFolderShellInput, AddWatchFolderShellResult, AllowedRootsSnapshot,
-  ChromeActionInput, ChromeStateIPC, ContextBridgeLike, DesktopAppInfo, DesktopAppPreferences,
-  DesktopAppPreferencesPatch, IpcRendererLike, LocalCapabilities, LocalCapabilitiesPatch,
+  ChromeActionInput, ChromeStateIPC, CompanionConfigIPC, CompanionPolicyMode, CompanionSyncResult,
+  ContextBridgeLike, DesktopAppInfo, DesktopAppPreferences, DesktopAppPreferencesPatch,
+  DiagnosticsSnapshotIPC, FileCacheStats, IpcRendererLike, LocalCapabilities, LocalCapabilitiesPatch,
   LocalIntelligenceDiscoveryResult, OfflineShellState, PendingPairState, ProbeServerOptions,
-  SelectAllowedRootResult, ServerCertInspectionResult, ServerProbeResult, ServerSummary,
-  ShellRouteEventIPC, UpdateServerInput, WatchFolderConfig, WatchFolderSyncResult,
+  SelectAllowedRootResult, ServerCapabilitiesIPC, ServerCertInspectionResult, ServerComputeSummaryIPC,
+  ServerProbeResult, ServerSummary, ShellRouteEventIPC, UpdateServerInput, WatchFolderConfig,
+  WatchFolderSyncResult,
 } from "./ipc-types.js";
 
 export const SHELL_IPC_CHANNELS = Object.freeze({
@@ -30,6 +32,10 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   SET_SERVER_LOCAL_CAPABILITIES: "fdbase:shell:server:tool-groups:set",
   SELECT_SERVER_ALLOWED_ROOT: "fdbase:shell:server:allowed-roots:select",
   REMOVE_SERVER_ALLOWED_ROOT: "fdbase:shell:server:allowed-roots:remove",
+  GET_SERVER_CAPABILITIES: "fdbase:shell:server:capabilities:get",
+  SET_SERVER_COMPUTE_ENABLED: "fdbase:shell:server:compute:set-enabled",
+  GET_SERVERS_COMPUTE_SUMMARY: "fdbase:shell:servers:compute-summary",
+  DETECT_LOCAL_DEV_SERVERS: "fdbase:shell:servers:detect-local",
   DISCOVER_LOCAL_INTELLIGENCE: "fdbase:shell:discover-local-intelligence",
   GET_APP_PREFERENCES: "fdbase:shell:preferences:get",
   SET_APP_PREFERENCES: "fdbase:shell:preferences:set",
@@ -39,6 +45,16 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   ADD_WATCH_FOLDER: "fdbase:shell:watch-folders:add",
   REMOVE_WATCH_FOLDER: "fdbase:shell:watch-folders:remove",
   SYNC_WATCH_FOLDER_NOW: "fdbase:shell:watch-folders:sync-now",
+  TOGGLE_WATCH_FOLDER: "fdbase:shell:watch-folders:toggle",
+  GET_COMPANION_CONFIG: "fdbase:shell:companion:config",
+  SET_COMPANION_POLICY: "fdbase:shell:companion:policy:set",
+  SYNC_COMPANION: "fdbase:shell:companion:sync",
+  UNSYNC_COMPANION: "fdbase:shell:companion:unsync",
+  GET_FILE_CACHE_STATS: "fdbase:shell:file-cache:stats",
+  CLEAR_FILE_CACHE: "fdbase:shell:file-cache:clear",
+  SEND_TEST_NOTIFICATION: "fdbase:shell:notify:test",
+  GET_DIAGNOSTICS: "fdbase:shell:diagnostics:get",
+  EXPORT_DIAGNOSTICS: "fdbase:shell:diagnostics:export",
   CHROME_ACTION: "fdbase:shell:chrome:action",
   GET_CHROME_STATE: "fdbase:shell:chrome:state",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
@@ -66,7 +82,11 @@ export interface FDBaseShellBridge {
   readonly setServerLocalCapabilities: (serverId: string, patch: LocalCapabilitiesPatch) => Promise<LocalCapabilities>;
   readonly selectServerAllowedRoot: (serverId: string) => Promise<SelectAllowedRootResult>;
   readonly removeServerAllowedRoot: (serverId: string, dirPath: string) => Promise<AllowedRootsSnapshot>;
-  readonly discoverLocalIntelligence: () => Promise<LocalIntelligenceDiscoveryResult>;
+  readonly getServerCapabilities: (serverId: string) => Promise<ServerCapabilitiesIPC>;
+  readonly setServerComputeEnabled: (serverId: string, enabled: boolean) => Promise<ServerCapabilitiesIPC>;
+  readonly getServersComputeSummary: () => Promise<ServerComputeSummaryIPC[]>;
+  readonly detectLocalDevServers: () => Promise<ServerProbeResult[]>;
+  readonly discoverLocalIntelligence: (opts?: { readonly force?: boolean }) => Promise<LocalIntelligenceDiscoveryResult>;
   readonly getAppPreferences: () => Promise<DesktopAppPreferences>;
   readonly setAppPreferences: (patch: DesktopAppPreferencesPatch) => Promise<DesktopAppPreferences>;
   readonly openDataDir: () => Promise<boolean>;
@@ -75,6 +95,16 @@ export interface FDBaseShellBridge {
   readonly addWatchFolder: (input: AddWatchFolderShellInput) => Promise<AddWatchFolderShellResult>;
   readonly removeWatchFolder: (id: string) => Promise<boolean>;
   readonly syncWatchFolderNow: (id: string) => Promise<WatchFolderSyncResult>;
+  readonly toggleWatchFolder: (id: string, enabled: boolean) => Promise<WatchFolderConfig>;
+  readonly getCompanionConfig: () => Promise<CompanionConfigIPC>;
+  readonly setCompanionPolicy: (mode: CompanionPolicyMode, lockedServerId?: string | null) => Promise<CompanionConfigIPC>;
+  readonly syncCompanion: (serverId?: string) => Promise<CompanionSyncResult>;
+  readonly unsyncCompanion: () => Promise<CompanionSyncResult>;
+  readonly getFileCacheStats: () => Promise<FileCacheStats>;
+  readonly clearFileCache: () => Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>;
+  readonly sendTestNotification: () => Promise<boolean>;
+  readonly getDiagnostics: () => Promise<DiagnosticsSnapshotIPC>;
+  readonly exportDiagnostics: () => Promise<{ readonly canceled: boolean; readonly path?: string }>;
   readonly getChromeState: () => Promise<ChromeStateIPC>;
   readonly sendChromeAction: (input: ChromeActionInput) => Promise<boolean>;
   readonly onChromeState: (listener: (state: ChromeStateIPC) => void) => () => void;
@@ -115,7 +145,11 @@ export function createShellPreloadBridge(ipc: IpcRendererLike): FDBaseShellBridg
     setServerLocalCapabilities: (id, p) => safe(() => ipc.invoke(C.SET_SERVER_LOCAL_CAPABILITIES, reqStr(id, "serverId"), p ?? {}) as Promise<LocalCapabilities>),
     selectServerAllowedRoot: (id) => safe(() => ipc.invoke(C.SELECT_SERVER_ALLOWED_ROOT, reqStr(id, "serverId")) as Promise<SelectAllowedRootResult>),
     removeServerAllowedRoot: (id, d) => safe(() => ipc.invoke(C.REMOVE_SERVER_ALLOWED_ROOT, reqStr(id, "serverId"), reqStr(d, "dirPath")) as Promise<AllowedRootsSnapshot>),
-    discoverLocalIntelligence: () => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE) as Promise<LocalIntelligenceDiscoveryResult>,
+    getServerCapabilities: (id) => safe(() => ipc.invoke(C.GET_SERVER_CAPABILITIES, reqStr(id, "serverId")) as Promise<ServerCapabilitiesIPC>),
+    setServerComputeEnabled: (id, e) => safe(() => ipc.invoke(C.SET_SERVER_COMPUTE_ENABLED, reqStr(id, "serverId"), Boolean(e)) as Promise<ServerCapabilitiesIPC>),
+    getServersComputeSummary: () => ipc.invoke(C.GET_SERVERS_COMPUTE_SUMMARY) as Promise<ServerComputeSummaryIPC[]>,
+    detectLocalDevServers: () => ipc.invoke(C.DETECT_LOCAL_DEV_SERVERS) as Promise<ServerProbeResult[]>,
+    discoverLocalIntelligence: (o) => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE, o) as Promise<LocalIntelligenceDiscoveryResult>,
     getAppPreferences: () => ipc.invoke(C.GET_APP_PREFERENCES) as Promise<DesktopAppPreferences>,
     setAppPreferences: (p) => ipc.invoke(C.SET_APP_PREFERENCES, p ?? {}) as Promise<DesktopAppPreferences>,
     openDataDir: () => ipc.invoke(C.OPEN_DATA_DIR) as Promise<boolean>,
@@ -124,6 +158,16 @@ export function createShellPreloadBridge(ipc: IpcRendererLike): FDBaseShellBridg
     addWatchFolder: (i) => safe(() => ipc.invoke(C.ADD_WATCH_FOLDER, { ...i, serverId: reqStr(i?.serverId, "serverId"), spaceSlug: reqStr(i?.spaceSlug, "spaceSlug") }) as Promise<AddWatchFolderShellResult>),
     removeWatchFolder: (id) => safe(() => ipc.invoke(C.REMOVE_WATCH_FOLDER, reqStr(id, "id")) as Promise<boolean>),
     syncWatchFolderNow: (id) => safe(() => ipc.invoke(C.SYNC_WATCH_FOLDER_NOW, reqStr(id, "id")) as Promise<WatchFolderSyncResult>),
+    toggleWatchFolder: (id, e) => safe(() => ipc.invoke(C.TOGGLE_WATCH_FOLDER, reqStr(id, "id"), Boolean(e)) as Promise<WatchFolderConfig>),
+    getCompanionConfig: () => ipc.invoke(C.GET_COMPANION_CONFIG) as Promise<CompanionConfigIPC>,
+    setCompanionPolicy: (m, l) => ipc.invoke(C.SET_COMPANION_POLICY, m, l ?? null) as Promise<CompanionConfigIPC>,
+    syncCompanion: (id) => ipc.invoke(C.SYNC_COMPANION, id) as Promise<CompanionSyncResult>,
+    unsyncCompanion: () => ipc.invoke(C.UNSYNC_COMPANION) as Promise<CompanionSyncResult>,
+    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<FileCacheStats>,
+    clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
+    sendTestNotification: () => ipc.invoke(C.SEND_TEST_NOTIFICATION) as Promise<boolean>,
+    getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<DiagnosticsSnapshotIPC>,
+    exportDiagnostics: () => ipc.invoke(C.EXPORT_DIAGNOSTICS) as Promise<{ readonly canceled: boolean; readonly path?: string }>,
     getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<ChromeStateIPC>,
     sendChromeAction: (i) => safe(() => { if (!i?.action) throw new Error("action required"); return ipc.invoke(C.CHROME_ACTION, i) as Promise<boolean>; }),
     onChromeState: (fn) => sub(C.EVENT_CHROME_STATE, "serverTitle", fn),

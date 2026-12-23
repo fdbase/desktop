@@ -2,7 +2,7 @@
 //!
 //! Startup contract:
 //! 1. Reads first-line JSON handshake from `stdin`:
-//!    `{"token":"<256-bit-hex>","app_version":"0.2.0","protocol_version":1}`
+//!    `{"token":"<256-bit-hex>","app_version":"0.3.0","protocol_version":1}`
 //! 2. Arms 3-line orphan-process defense (stdin EOF blocking thread, macOS `kqueue`/`getppid()`,
 //!    OS signals + `/v1/shutdown` IPC endpoint).
 //! 3. Mounts full local IPC control API (`/health`, `/v1/shutdown`, `/v1/servers/*`, `/v1/node/*`,
@@ -10,6 +10,7 @@
 //!    or Windows Named Pipe (current-user SID DACL + `RUSTSEC-2023-0001` safe ordering).
 //! 4. Streams live `edge-audio` RMS/dBFS/VAD/TCC-silence telemetry over `/v1/events` SSE.
 
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,23 +22,26 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
 use edge_audio::{AudioEngine, StartCaptureRequest};
+use edge_core::compute_node::LocalCapabilities;
 use edge_core::credentials::HybridCredentialStore;
 use edge_core::discovery::default_edge_data_dir;
-use edge_core::error::EdgeResult;
 use edge_core::ipc::{
-    EdgeEvent, IPC_PROTOCOL_VERSION, IpcAppState, IpcEndpoint, IpcHandshake, build_ipc_router,
+    EdgeEvent, IPC_PROTOCOL_VERSION, IpcAppState, IpcEndpoint, IpcHandshake,
+    ServerBackedWatchUploader, build_ipc_router, load_persisted_bindings, load_persisted_servers,
     serve_ipc,
 };
+#[cfg(unix)]
+use edge_core::ipc::resolve_default_unix_socket_path;
 use edge_core::lifecycle::ShutdownController;
 use edge_core::task_executor::LocalTaskExecutor;
 use edge_core::tls::ensure_ring_crypto_provider;
-use edge_core::watch_folder::{BoxFuture, UploadPayload, WatchFolderManager, WatchUploader};
+use edge_core::watch_folder::WatchFolderManager;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,24 +65,6 @@ struct Cli {
     /// Prefer AES-256-GCM 0600 encrypted file fallback over OS keyring
     #[arg(long, default_value_t = false)]
     file_keystore: bool,
-}
-
-struct DeferredUploader;
-
-impl WatchUploader for DeferredUploader {
-    fn upload<'a>(&'a self, payload: UploadPayload) -> BoxFuture<'a, EdgeResult<()>> {
-        Box::pin(async move {
-            tracing::debug!(
-                server_id = %payload.server_id,
-                space = %payload.space_slug,
-                path = %payload.rel_path,
-                bytes = payload.bytes.len(),
-                blake3 = %payload.fingerprint.blake3_hex,
-                "watch folder file staged for server upload"
-            );
-            Ok(())
-        })
-    }
 }
 
 /// Builds the `/v1/audio/*` Axum router backed by `edge_audio::AudioEngine`.
@@ -200,10 +186,17 @@ async fn main() -> Result<()> {
     shutdown.spawn_parent_exit_watcher();
     shutdown.spawn_signal_handlers();
 
-    // 2. Initialize edge-core + edge-audio subsystems
+    // 2. Initialize edge-core + edge-audio subsystems with real Space VFS uploader
     let credentials = Arc::new(HybridCredentialStore::open(&data_dir, cli.file_keystore)?);
+    let servers = Arc::new(RwLock::new(load_persisted_servers(&data_dir)));
+    let node_bindings = RwLock::new(load_persisted_bindings(&data_dir));
     let task_executor = LocalTaskExecutor::new(&[], 4, None)?;
-    let watch_manager = WatchFolderManager::open(&data_dir, Arc::new(DeferredUploader))?;
+    let uploader = Arc::new(ServerBackedWatchUploader::new(
+        servers.clone(),
+        credentials.clone(),
+    ));
+    let watch_manager = WatchFolderManager::open(&data_dir, uploader)?;
+    watch_manager.start_all_enabled().await;
     let audio_engine = AudioEngine::new(data_dir.join("recordings"))?;
     let (events_tx, _) = broadcast::channel::<EdgeEvent>(256);
 
@@ -233,6 +226,7 @@ async fn main() -> Result<()> {
     }
 
     let state = Arc::new(IpcAppState {
+        data_dir: Some(data_dir.clone()),
         ipc_token: Zeroizing::new(handshake.token),
         app_version: handshake.app_version.clone(),
         shutdown: shutdown.clone(),
@@ -240,19 +234,23 @@ async fn main() -> Result<()> {
         task_executor,
         watch_manager: watch_manager.clone(),
         compute_node: RwLock::new(None),
-        servers: RwLock::new(Vec::new()),
+        compute_node_cancel: Mutex::new(None),
+        local_capabilities: RwLock::new(LocalCapabilities::default()),
+        node_bindings,
+        servers,
+        active_runs: Mutex::new(HashMap::new()),
         events_tx,
     });
 
     let audio_router = build_audio_router(audio_engine.clone());
-    let app = build_ipc_router(state, Some(audio_router));
+    let app = build_ipc_router(state.clone(), Some(audio_router));
 
     #[cfg(unix)]
     let (endpoint, ipc_display) = {
         let p = cli
             .ipc_path
             .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("ipc").join("fdbase-edge.sock"));
+            .unwrap_or_else(|| resolve_default_unix_socket_path(&data_dir));
         let disp = p.to_string_lossy().to_string();
         (IpcEndpoint::UnixSocket(p), disp)
     };
@@ -282,9 +280,22 @@ async fn main() -> Result<()> {
         warn!(%err, "IPC server exited with error");
     }
 
-    // Bounded 500ms graceful flush on shutdown (finalize active WAV, stop watch folders)
+    // Bounded 500ms graceful flush on shutdown (finalize active WAV, stop watch folders & runs)
     shutdown
         .run_bounded_flush(|| async move {
+            if let Some(cancel) = state.compute_node_cancel.lock().await.take() {
+                cancel.cancel();
+            }
+            let runs: Vec<_> = state
+                .active_runs
+                .lock()
+                .await
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            for sess in runs {
+                sess.cancel("sidecar shutdown").await;
+            }
             if audio_engine.status().await.active {
                 let _ = audio_engine.stop_capture().await;
             }

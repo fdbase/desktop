@@ -7,13 +7,14 @@
 //! authenticated by a 256-bit random IPC token read from the first JSON line of `stdin` with
 //! constant-time comparison and `app_version` handshake verification.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -27,19 +28,27 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::compute_node::{ComputeNodeClient, LocalCapabilities};
-use crate::credentials::{CredentialStore, ensure_private_dir};
-use crate::discovery::discover_local_intelligence;
+use crate::compute_node::{ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug};
+use crate::credentials::{CredentialStore, atomic_write_private_file, ensure_private_dir};
+use crate::discovery::{discover_local_intelligence, home_dir_fallback, resolve_binary_in_path};
 use crate::error::{EdgeError, EdgeResult};
+use crate::harness::start_harness_session;
+use crate::harness::types::{
+    LocalHarnessBillingMode, LocalHarnessRunRequest, LocalHarnessSession, PermissionDecision,
+};
 use crate::lifecycle::{ShutdownController, ShutdownReason};
 use crate::task_executor::{LocalTaskExecutor, LocalTaskRequest};
-use crate::tls::inspect_server_tls_certificate;
-use crate::watch_folder::{AddWatchFolderInput, WatchFolderManager};
+use crate::tls::{build_http_client, inspect_server_tls_certificate};
+use crate::watch_folder::{
+    AddWatchFolderInput, BoxFuture, SpaceVfsUploader, UploadPayload, WatchFolderManager,
+    WatchUploader,
+};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MIN_IPC_TOKEN_LEN: usize = 32; // >= 256-bit (32 raw bytes / 64 hex chars / 43 b64url)
@@ -161,8 +170,171 @@ pub struct SetAllowedRootsRequest {
     pub allowed_roots: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleWatchFolderRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredNodeBinding {
+    pub server_id: String,
+    pub server_url: String,
+    pub node_slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_cert_spki_sha256: Option<String>,
+    pub bound_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindNodeRequest {
+    pub server_id: String,
+    pub server_url: Option<String>,
+    pub slug: String,
+    pub node_token: String,
+    pub pinned_cert_spki_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerIdQuery {
+    pub server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetNodeEnabledRequest {
+    pub server_id: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionTargetStatus {
+    pub id: String,
+    pub display_name: String,
+    pub name: String,
+    pub detected: bool,
+    pub synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    pub has_backup: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionStatusResponse {
+    pub active_server_url: Option<String>,
+    pub active_server_name: Option<String>,
+    pub fdbase_binary_found: bool,
+    pub targets: Vec<CompanionTargetStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionSyncRequest {
+    pub server_id: Option<String>,
+    pub targets: Option<Vec<String>>,
+    pub pat_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartLocalRunRequest {
+    pub run_id: String,
+    pub conversation_id: Option<String>,
+    pub engine: String,
+    pub prompt: String,
+    pub cwd: Option<String>,
+    pub billing_mode: Option<String>,
+    #[serde(default)]
+    pub allow_personal_cli_opt_in: bool,
+    pub lease_epoch: Option<u64>,
+    pub external_message_id: Option<String>,
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerLocalRunRequest {
+    pub prompt: String,
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelLocalRunRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondLocalPermissionRequest {
+    pub request_id: String,
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+/// Real Space VFS uploader backed by the sidecar's configured servers and credential store.
+pub struct ServerBackedWatchUploader {
+    servers: Arc<RwLock<Vec<ServerProfile>>>,
+    credentials: Arc<dyn CredentialStore>,
+}
+
+impl ServerBackedWatchUploader {
+    pub fn new(
+        servers: Arc<RwLock<Vec<ServerProfile>>>,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
+        Self {
+            servers,
+            credentials,
+        }
+    }
+}
+
+impl WatchUploader for ServerBackedWatchUploader {
+    fn upload<'a>(&'a self, payload: UploadPayload) -> BoxFuture<'a, EdgeResult<()>> {
+        Box::pin(async move {
+            let profile = {
+                let guard = self.servers.read().await;
+                guard
+                    .iter()
+                    .find(|s| s.id == payload.server_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        EdgeError::WatchFolder(format!(
+                            "target server '{}' is not registered in fdbase-edge",
+                            payload.server_id
+                        ))
+                    })?
+            };
+            let bearer = self
+                .credentials
+                .get_secret(&format!("server:{}:token", profile.id))?
+                .map(|z| z.as_str().to_string());
+            let client = build_http_client(
+                profile.pinned_cert_spki_sha256.as_deref(),
+                Duration::from_secs(30),
+                false,
+            )?;
+            let uploader = SpaceVfsUploader::new(client, profile.url, bearer);
+            uploader.upload(payload).await
+        })
+    }
+}
+
 /// Shared state mounted inside the local IPC `axum::Router`.
 pub struct IpcAppState {
+    pub data_dir: Option<PathBuf>,
     pub ipc_token: Zeroizing<String>,
     pub app_version: String,
     pub shutdown: ShutdownController,
@@ -170,7 +342,11 @@ pub struct IpcAppState {
     pub task_executor: Arc<LocalTaskExecutor>,
     pub watch_manager: Arc<WatchFolderManager>,
     pub compute_node: RwLock<Option<Arc<ComputeNodeClient>>>,
-    pub servers: RwLock<Vec<ServerProfile>>,
+    pub compute_node_cancel: Mutex<Option<CancellationToken>>,
+    pub local_capabilities: RwLock<LocalCapabilities>,
+    pub node_bindings: RwLock<HashMap<String, StoredNodeBinding>>,
+    pub servers: Arc<RwLock<Vec<ServerProfile>>>,
+    pub active_runs: Mutex<HashMap<String, Arc<LocalHarnessSession>>>,
     pub events_tx: broadcast::Sender<EdgeEvent>,
 }
 
@@ -178,6 +354,38 @@ impl IpcAppState {
     pub fn emit_event(&self, kind: impl Into<String>, payload: serde_json::Value) {
         let _ = self.events_tx.send(EdgeEvent::new(kind, payload));
     }
+
+    pub fn persist_servers_sync(&self, servers: &[ServerProfile]) {
+        let Some(ref dir) = self.data_dir else { return };
+        if let Ok(mut text) = serde_json::to_string_pretty(servers) {
+            text.push('\n');
+            let _ = atomic_write_private_file(&dir.join("servers.json"), text.as_bytes());
+        }
+    }
+
+    pub fn persist_bindings_sync(&self, bindings: &HashMap<String, StoredNodeBinding>) {
+        let Some(ref dir) = self.data_dir else { return };
+        if let Ok(mut text) = serde_json::to_string_pretty(bindings) {
+            text.push('\n');
+            let _ = atomic_write_private_file(&dir.join("node-bindings.json"), text.as_bytes());
+        }
+    }
+}
+
+pub fn load_persisted_servers(data_dir: &std::path::Path) -> Vec<ServerProfile> {
+    let p = data_dir.join("servers.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_persisted_bindings(data_dir: &std::path::Path) -> HashMap<String, StoredNodeBinding> {
+    let p = data_dir.join("node-bindings.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 /// Builds the authenticated `axum::Router` for local IPC, optionally nesting an external
@@ -192,6 +400,9 @@ pub fn build_ipc_router(
         .route("/servers/{id}", delete(handle_delete_server))
         .route("/servers/inspect-cert", post(handle_inspect_cert))
         .route("/node/status", get(handle_node_status))
+        .route("/node/bind", post(handle_node_bind))
+        .route("/node/binding", get(handle_node_binding))
+        .route("/node/enabled", post(handle_node_enabled))
         .route("/node/capabilities", post(handle_set_capabilities))
         .route("/node/allowed-roots", post(handle_set_allowed_roots))
         .route("/node/task", post(handle_execute_task))
@@ -202,6 +413,20 @@ pub fn build_ipc_router(
         )
         .route("/watch/folders/{id}", delete(handle_delete_watch_folder))
         .route("/watch/folders/{id}/sync", post(handle_sync_watch_folder))
+        .route(
+            "/watch/folders/{id}/toggle",
+            post(handle_toggle_watch_folder),
+        )
+        .route("/companion/status", get(handle_companion_status))
+        .route("/companion/sync", post(handle_companion_sync))
+        .route("/companion/unsync", post(handle_companion_unsync))
+        .route("/runs/start", post(handle_start_local_run))
+        .route("/runs/{run_id}/steer", post(handle_steer_local_run))
+        .route("/runs/{run_id}/cancel", post(handle_cancel_local_run))
+        .route(
+            "/runs/{run_id}/permission",
+            post(handle_respond_local_permission),
+        )
         .route("/events", get(handle_events_sse))
         .with_state(state.clone());
 
@@ -291,16 +516,36 @@ async fn handle_add_server(
                 .into_response();
         }
         has_token = true;
+    } else if state
+        .credentials
+        .get_secret(&format!("server:{id}:token"))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        has_token = true;
     }
     let profile = ServerProfile {
-        id,
+        id: id.clone(),
         name: req.name.trim().to_string(),
         url: req.url.trim().trim_end_matches('/').to_string(),
         pinned_cert_spki_sha256: req.pinned_cert_spki_sha256,
         has_token,
         created_at: Utc::now().to_rfc3339(),
     };
-    state.servers.write().await.push(profile.clone());
+    {
+        let mut servers = state.servers.write().await;
+        if let Some(existing) = servers.iter_mut().find(|s| s.id == id) {
+            let created = existing.created_at.clone();
+            *existing = ServerProfile {
+                created_at: created,
+                ..profile.clone()
+            };
+        } else {
+            servers.push(profile.clone());
+        }
+        state.persist_servers_sync(&servers);
+    }
     (StatusCode::CREATED, Json(profile)).into_response()
 }
 
@@ -311,8 +556,20 @@ async fn handle_delete_server(
     let mut servers = state.servers.write().await;
     let before = servers.len();
     servers.retain(|s| s.id != id);
+    let deleted = servers.len() != before;
+    if deleted {
+        state.persist_servers_sync(&servers);
+    }
+    drop(servers);
     let _ = state.credentials.delete_secret(&format!("server:{id}:token"));
-    Json(serde_json::json!({ "deleted": servers.len() != before }))
+    let _ = state.credentials.delete_secret(&format!("node:{id}:token"));
+    {
+        let mut bindings = state.node_bindings.write().await;
+        if bindings.remove(&id).is_some() {
+            state.persist_bindings_sync(&bindings);
+        }
+    }
+    Json(serde_json::json!({ "deleted": deleted }))
 }
 
 async fn handle_inspect_cert(Json(req): Json<InspectCertRequest>) -> Response {
@@ -343,10 +600,241 @@ async fn handle_set_capabilities(
     State(state): State<Arc<IpcAppState>>,
     Json(caps): Json<LocalCapabilities>,
 ) -> impl IntoResponse {
+    *state.local_capabilities.write().await = caps;
     if let Some(node) = state.compute_node.read().await.as_ref() {
         node.set_local_capabilities(caps).await;
     }
     Json(serde_json::json!({ "ok": true, "localCapabilities": caps }))
+}
+
+async fn handle_node_bind(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<BindNodeRequest>,
+) -> Response {
+    let server_id = req.server_id.trim().to_string();
+    let slug = normalize_node_slug(&req.slug, "desktop");
+    let token = req.node_token.trim().to_string();
+    if server_id.is_empty() || token.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "serverId and nodeToken are required" })),
+        )
+            .into_response();
+    }
+    let (resolved_url, resolved_pin) = {
+        let servers = state.servers.read().await;
+        let found = servers.iter().find(|s| s.id == server_id);
+        let url = req
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .or_else(|| found.map(|s| s.url.clone()))
+            .unwrap_or_default();
+        let pin = req
+            .pinned_cert_spki_sha256
+            .or_else(|| found.and_then(|s| s.pinned_cert_spki_sha256.clone()));
+        (url, pin)
+    };
+    if let Err(err) = state
+        .credentials
+        .set_secret(&format!("node:{server_id}:token"), &token)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    let binding = StoredNodeBinding {
+        server_id: server_id.clone(),
+        server_url: resolved_url,
+        node_slug: slug.clone(),
+        pinned_cert_spki_sha256: resolved_pin,
+        bound_at: Utc::now().to_rfc3339(),
+    };
+    {
+        let mut bindings = state.node_bindings.write().await;
+        bindings.insert(server_id.clone(), binding);
+        state.persist_bindings_sync(&bindings);
+    }
+    let ws_state = match state.compute_node.read().await.as_ref() {
+        Some(n) => n.status_snapshot().await.ws_state,
+        None => "disconnected".to_string(),
+    };
+    Json(serde_json::json!({
+        "bound": true,
+        "serverId": server_id,
+        "nodeSlug": slug,
+        "slug": slug,
+        "wsState": ws_state,
+    }))
+    .into_response()
+}
+
+async fn handle_node_binding(
+    State(state): State<Arc<IpcAppState>>,
+    Query(query): Query<ServerIdQuery>,
+) -> impl IntoResponse {
+    let bindings = state.node_bindings.read().await;
+    let found = if let Some(ref sid) = query.server_id {
+        bindings.get(sid).cloned()
+    } else {
+        bindings.values().next().cloned()
+    };
+    let ws_state = match state.compute_node.read().await.as_ref() {
+        Some(n) => n.status_snapshot().await.ws_state,
+        None => "disconnected".to_string(),
+    };
+    match found {
+        Some(b) => {
+            let has_tok = state
+                .credentials
+                .get_secret(&format!("node:{}:token", b.server_id))
+                .ok()
+                .flatten()
+                .is_some();
+            Json(serde_json::json!({
+                "bound": has_tok,
+                "serverId": b.server_id,
+                "nodeSlug": b.node_slug,
+                "slug": b.node_slug,
+                "wsState": ws_state,
+            }))
+        }
+        None => Json(serde_json::json!({
+            "bound": false,
+            "serverId": query.server_id,
+            "wsState": ws_state,
+        })),
+    }
+}
+
+async fn handle_node_enabled(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<SetNodeEnabledRequest>,
+) -> Response {
+    if !req.enabled {
+        if let Some(cancel) = state.compute_node_cancel.lock().await.take() {
+            cancel.cancel();
+        }
+        *state.compute_node.write().await = None;
+        let payload = serde_json::json!({
+            "state": "stopped",
+            "enabled": false,
+            "status": "offline",
+            "wsState": "disconnected",
+            "maxSlots": 4,
+            "activeSlots": 0,
+        });
+        state.emit_event("compute_node_state", payload.clone());
+        return Json(payload).into_response();
+    }
+
+    let binding = {
+        let bindings = state.node_bindings.read().await;
+        if let Some(ref sid) = req.server_id {
+            bindings.get(sid).cloned()
+        } else {
+            bindings.values().next().cloned()
+        }
+    };
+    let Some(binding) = binding else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "NODE_UNBOUND",
+                "message": "No compute node credentials bound for this server"
+            })),
+        )
+            .into_response();
+    };
+    let token = match state
+        .credentials
+        .get_secret(&format!("node:{}:token", binding.server_id))
+    {
+        Ok(Some(z)) => z.as_str().to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "NODE_UNBOUND", "message": "Missing stored node token" })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(prev) = state.compute_node_cancel.lock().await.take() {
+        prev.cancel();
+    }
+
+    let mut cfg = ComputeNodeConfig::default_for_server(&binding.server_url, "desktop_local");
+    cfg.slug = binding.node_slug.clone();
+    cfg.pinned_cert_spki_sha256 = binding.pinned_cert_spki_sha256.clone();
+
+    let client = match ComputeNodeClient::new(cfg.clone(), token) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let caps = *state.local_capabilities.read().await;
+    let roots = state.task_executor.get_allowed_roots().await;
+    client.set_local_capabilities(caps).await;
+    client.set_allowed_roots(roots).await;
+    client.attach_default_harness_dispatcher().await;
+
+    let run_cancel = state.shutdown.token().child_token();
+    let creds_wipe = state.credentials.clone();
+    let sid_wipe = binding.server_id.clone();
+    let cancel_offboard = run_cancel.clone();
+    let state_offboard = state.clone();
+    client
+        .set_offboard_handler(Arc::new(move |code, reason| {
+            let _ = creds_wipe.delete_secret(&format!("node:{sid_wipe}:token"));
+            cancel_offboard.cancel();
+            state_offboard.emit_event(
+                "compute_node_state",
+                serde_json::json!({
+                    "state": "stopped",
+                    "enabled": false,
+                    "wsState": "disconnected",
+                    "lastError": format!("offboarded ({code}): {reason}"),
+                }),
+            );
+        }))
+        .await;
+
+    *state.compute_node.write().await = Some(client.clone());
+    *state.compute_node_cancel.lock().await = Some(run_cancel.clone());
+
+    let hb_client = client.clone();
+    let hb_tok = run_cancel.clone();
+    tokio::spawn(async move {
+        hb_client.run_heartbeat_loop(hb_tok).await;
+    });
+    let ws_client = client.clone();
+    let ws_tok = run_cancel.clone();
+    tokio::spawn(async move {
+        let _ = ws_client.run_ws_loop(ws_tok).await;
+    });
+
+    let snap = client.status_snapshot().await;
+    let payload = serde_json::json!({
+        "state": "running",
+        "enabled": true,
+        "slug": snap.slug,
+        "status": "online",
+        "wsState": snap.ws_state,
+        "maxSlots": snap.max_slots,
+        "activeSlots": snap.active_slots,
+    });
+    state.emit_event("compute_node_state", payload.clone());
+    Json(payload).into_response()
 }
 
 async fn handle_set_allowed_roots(
@@ -439,6 +927,379 @@ async fn handle_sync_watch_folder(
     }
 }
 
+async fn handle_toggle_watch_folder(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ToggleWatchFolderRequest>,
+) -> Response {
+    match state.watch_manager.toggle(&id, req.enabled).await {
+        Ok(Some(cfg)) => Json(cfg).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("watch folder '{id}' not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn companion_target_paths() -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
+    let home = home_dir_fallback();
+    vec![
+        (
+            "claude-desktop",
+            "Claude Desktop",
+            home.as_ref().map(|h| {
+                #[cfg(target_os = "macos")]
+                {
+                    h.join("Library/Application Support/Claude/claude_desktop_config.json")
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| h.join("AppData/Roaming"))
+                        .join("Claude/claude_desktop_config.json")
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    h.join(".config/Claude/claude_desktop_config.json")
+                }
+            }),
+        ),
+        ("cursor", "Cursor", home.as_ref().map(|h| h.join(".cursor/mcp.json"))),
+        (
+            "windsurf",
+            "Windsurf",
+            home.as_ref().map(|h| h.join(".codeium/windsurf/mcp_config.json")),
+        ),
+    ]
+}
+
+fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
+    companion_target_paths()
+        .into_iter()
+        .map(|(id, name, path_opt)| {
+            let detected = path_opt
+                .as_ref()
+                .is_some_and(|p| p.exists() || p.parent().is_some_and(|d| d.exists()));
+            let mut synced = false;
+            let mut server_url = None;
+            if let Some(ref p) = path_opt
+                && let Ok(raw) = std::fs::read_to_string(p)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(entry) = val.get("mcpServers").and_then(|m| m.get("fdbase"))
+            {
+                synced = true;
+                server_url = entry
+                    .get("env")
+                    .and_then(|e| e.get("FDBASE_SERVER_URL"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+            }
+            let has_backup = path_opt
+                .as_ref()
+                .is_some_and(|p| p.with_extension("json.fdbase.bak").exists());
+            CompanionTargetStatus {
+                id: id.to_string(),
+                display_name: name.to_string(),
+                name: name.to_string(),
+                detected,
+                synced,
+                config_path: path_opt.map(|p| p.to_string_lossy().to_string()),
+                server_url,
+                has_backup,
+                error: None,
+            }
+        })
+        .collect()
+}
+
+async fn handle_companion_status(
+    State(state): State<Arc<IpcAppState>>,
+    Query(query): Query<ServerIdQuery>,
+) -> impl IntoResponse {
+    let servers = state.servers.read().await;
+    let srv = query
+        .server_id
+        .as_deref()
+        .and_then(|id| servers.iter().find(|s| s.id == id))
+        .or_else(|| servers.first())
+        .cloned();
+    drop(servers);
+    let targets = inspect_companion_targets();
+    Json(CompanionStatusResponse {
+        active_server_url: srv.as_ref().map(|s| s.url.clone()),
+        active_server_name: srv.as_ref().map(|s| s.name.clone()),
+        fdbase_binary_found: resolve_binary_in_path("fdbase").is_some(),
+        targets,
+    })
+}
+
+async fn handle_companion_sync(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<CompanionSyncRequest>,
+) -> impl IntoResponse {
+    let servers = state.servers.read().await;
+    let srv = req
+        .server_id
+        .as_deref()
+        .and_then(|id| servers.iter().find(|s| s.id == id))
+        .or_else(|| servers.first())
+        .cloned();
+    drop(servers);
+
+    let Some(srv) = srv else {
+        return Json(serde_json::json!({
+            "ok": false,
+            "targets": inspect_companion_targets(),
+            "errors": ["No active server registered"]
+        }));
+    };
+
+    let wanted = req.targets.unwrap_or_default();
+    let mut errors = Vec::new();
+    for (id, _name, path_opt) in companion_target_paths() {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+            continue;
+        }
+        let Some(cfg_path) = path_opt else { continue };
+        if !cfg_path.exists() && !cfg_path.parent().is_some_and(|d| d.exists()) {
+            continue;
+        }
+        let mut root: serde_json::Value = std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        let bak_path = cfg_path.with_extension("json.fdbase.bak");
+        if cfg_path.exists() && !bak_path.exists() {
+            let _ = std::fs::copy(&cfg_path, &bak_path);
+        }
+        let mut env_obj = serde_json::json!({ "FDBASE_SERVER_URL": srv.url });
+        if let Some(ref pat) = req.pat_token
+            && !pat.trim().is_empty()
+        {
+            env_obj["FDBASE_API_TOKEN"] = serde_json::Value::String(pat.trim().to_string());
+        }
+        let mcp_servers = root
+            .as_object_mut()
+            .unwrap()
+            .entry("mcpServers")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = mcp_servers.as_object_mut() {
+            obj.insert(
+                "fdbase".to_string(),
+                serde_json::json!({
+                    "command": "fdbase",
+                    "args": ["mcp", "serve"],
+                    "env": env_obj,
+                }),
+            );
+        }
+        if let Ok(mut text) = serde_json::to_string_pretty(&root) {
+            text.push('\n');
+            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "ok": errors.is_empty(),
+        "targets": inspect_companion_targets(),
+        "errors": errors,
+    }))
+}
+
+async fn handle_companion_unsync(
+    Json(req): Json<Option<CompanionSyncRequest>>,
+) -> impl IntoResponse {
+    let wanted = req.and_then(|r| r.targets).unwrap_or_default();
+    let mut errors = Vec::new();
+    for (id, _name, path_opt) in companion_target_paths() {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+            continue;
+        }
+        let Some(cfg_path) = path_opt else { continue };
+        if !cfg_path.exists() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(obj) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut())
+            && obj.remove("fdbase").is_some()
+            && let Ok(mut text) = serde_json::to_string_pretty(&root)
+        {
+            text.push('\n');
+            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "ok": errors.is_empty(),
+        "targets": inspect_companion_targets(),
+        "errors": errors,
+    }))
+}
+
+async fn handle_start_local_run(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<StartLocalRunRequest>,
+) -> Response {
+    let roots = state.task_executor.get_allowed_roots().await;
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| roots.first().map(|p| p.to_string_lossy().to_string()))
+        .unwrap_or_default();
+    let billing_mode = match req.billing_mode.as_deref() {
+        Some("byos_local") => Some(LocalHarnessBillingMode::ByosLocal),
+        Some("byok") | Some("api") => Some(LocalHarnessBillingMode::ByokApi),
+        _ => None,
+    };
+    let h_req = LocalHarnessRunRequest {
+        run_id: req.run_id.clone(),
+        server_id: None,
+        conversation_id: req.conversation_id.clone(),
+        lease_epoch: req.lease_epoch,
+        external_message_id: req.external_message_id.clone(),
+        engine: req.engine.clone(),
+        prompt: req.prompt.clone(),
+        cwd: cwd.clone(),
+        model: None,
+        external_session_id: None,
+        args: req.args.clone(),
+        env: HashMap::new(),
+        mcp_servers: Vec::new(),
+        billing_mode,
+        allow_personal_cli_opt_in: req.allow_personal_cli_opt_in,
+        timeout_ms: req.timeout_ms,
+    };
+    let (ev_tx, mut ev_rx) = mpsc::channel(128);
+    match start_harness_session(h_req, &roots, ev_tx).await {
+        Ok(session) => {
+            let run_id = session.run_id.clone();
+            let engine = session.engine.clone();
+            let session = Arc::new(session);
+            state
+                .active_runs
+                .lock()
+                .await
+                .insert(run_id.clone(), session.clone());
+            let state_ev = state.clone();
+            let rid_ev = run_id.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    if let Ok(val) = serde_json::to_value(&ev) {
+                        state_ev.emit_event("local_run_event", val);
+                    }
+                }
+                state_ev.active_runs.lock().await.remove(&rid_ev);
+            });
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "runId": run_id,
+                    "engine": engine,
+                    "cwd": cwd,
+                    "started": true,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_steer_local_run(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<SteerLocalRunRequest>,
+) -> Response {
+    let sess = state.active_runs.lock().await.get(&run_id).cloned();
+    let Some(sess) = sess else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("run '{run_id}' not active") })),
+        )
+            .into_response();
+    };
+    let mode = req.mode.as_deref().unwrap_or("steer");
+    match sess.steer(req.prompt, mode).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_cancel_local_run(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<Option<CancelLocalRunRequest>>,
+) -> impl IntoResponse {
+    let sess = state.active_runs.lock().await.remove(&run_id);
+    if let Some(sess) = sess {
+        let reason = req
+            .and_then(|r| r.reason)
+            .unwrap_or_else(|| "cancelled".to_string());
+        sess.cancel(&reason).await;
+        return Json(serde_json::json!({ "ok": true, "cancelled": true }));
+    }
+    Json(serde_json::json!({ "ok": true, "cancelled": false }))
+}
+
+async fn handle_respond_local_permission(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<RespondLocalPermissionRequest>,
+) -> Response {
+    let sess = state.active_runs.lock().await.get(&run_id).cloned();
+    let Some(sess) = sess else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("run '{run_id}' not active") })),
+        )
+            .into_response();
+    };
+    let (behavior, scope) = match req.decision.as_str() {
+        "allow_always" => ("allow", Some("session".to_string())),
+        "allow" | "allow_once" => ("allow", Some("once".to_string())),
+        _ => ("deny", None),
+    };
+    let resolved = sess
+        .respond_permission(PermissionDecision {
+            request_id: req.request_id,
+            behavior: behavior.to_string(),
+            option_id: None,
+            scope,
+            reason: req.reason,
+            updated_input: None,
+        })
+        .await;
+    Json(serde_json::json!({ "ok": resolved })).into_response()
+}
+
 async fn handle_events_sse(
     State(state): State<Arc<IpcAppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
@@ -462,6 +1323,22 @@ pub enum IpcEndpoint {
     UnixSocket(PathBuf),
     #[cfg(windows)]
     NamedPipe(String),
+}
+
+/// Resolves the default Unix domain socket path for `data_dir`, automatically falling back to
+/// a short UID-scoped `/tmp/fdbase-ipc-<uid>/<hash16>.sock` path when `data_dir/ipc/fdbase-edge.sock`
+/// would approach the 104-byte macOS/BSD `sun_path` ceiling.
+#[cfg(unix)]
+pub fn resolve_default_unix_socket_path(data_dir: &std::path::Path) -> PathBuf {
+    let preferred = data_dir.join("ipc").join("fdbase-edge.sock");
+    if preferred.as_os_str().len() < 96 {
+        return preferred;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let hash = blake3::hash(data_dir.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    PathBuf::from(format!("/tmp/fdbase-ipc-{uid}/{}.sock", &hash[..16]))
 }
 
 /// Serves the `axum::Router` over a Unix Domain Socket (`0700` dir, `0600` socket, peer UID check)
@@ -682,15 +1559,15 @@ mod tests {
     #[test]
     fn handshake_validation_and_constant_time_token_check() {
         let token = "a".repeat(64);
-        let line = format!(r#"{{"token":"{token}","app_version":"0.2.0","protocol_version":1}}"#);
+        let line = format!(r#"{{"token":"{token}","app_version":"0.3.0","protocol_version":1}}"#);
         let mut cursor = Cursor::new(format!("{line}\n"));
         let hs = IpcHandshake::read_from_reader(&mut cursor).unwrap();
-        assert_eq!(hs.app_version, "0.2.0");
+        assert_eq!(hs.app_version, "0.3.0");
         assert!(verify_ipc_token_ct(&hs.token, &token));
         assert!(!verify_ipc_token_ct(&hs.token, &"b".repeat(64)));
 
         // Short token must be rejected
-        let mut short = Cursor::new(r#"{"token":"short","app_version":"0.2.0"}"#);
+        let mut short = Cursor::new(r#"{"token":"short","app_version":"0.3.0"}"#);
         assert!(IpcHandshake::read_from_reader(&mut short).is_err());
     }
 
@@ -705,14 +1582,19 @@ mod tests {
         let token = "f".repeat(64);
 
         let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.path().to_path_buf()),
             ipc_token: Zeroizing::new(token.clone()),
-            app_version: "0.2.0".to_string(),
+            app_version: "0.3.0".to_string(),
             shutdown: shutdown.clone(),
             credentials: creds,
             task_executor: exec,
             watch_manager: watch,
             compute_node: RwLock::new(None),
-            servers: RwLock::new(Vec::new()),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
             events_tx,
         });
         let app = build_ipc_router(state, None);

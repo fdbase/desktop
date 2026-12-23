@@ -20,13 +20,17 @@ import { EdgeSupervisor, type EdgeEventMessage } from "./edge-supervisor.js";
 import {
   DEFAULT_LOCAL_CAPABILITY_FLAGS,
   type AddServerInput, type AddWatchFolderShellInput, type AddWatchFolderShellResult,
-  type AllowedRootsSnapshot, type ChromeActionInput, type ChromeStateIPC, type ComputeNodeSnapshot,
+  type AllowedRootsSnapshot, type BindNodeCredentialsInput, type CacheOpenFileInput,
+  type CacheOpenFileResult, type ChromeActionInput, type ChromeStateIPC, type CompanionConfigIPC,
+  type CompanionPolicyMode, type CompanionSyncInput, type ComputeNodeSnapshot,
   type DesktopAppInfo, type DesktopAppPreferences, type DesktopAppPreferencesPatch,
-  type IpcMainInvokeEventLike, type LocalCapabilities, type LocalCapabilitiesPatch,
-  type NativeRecordingStartInput, type NotifyNativeInput, type OfflineShellState,
-  type OidcLoginResult, type PendingPairState, type ProbeServerOptions,
-  type QuickCaptureClipboardIPC, type QuickCaptureContextIPC, type QuickCaptureSubmitInput,
-  type QuickCaptureSubmitResult, type RecordingLevelFrame, type SelectAllowedRootResult,
+  type FileCacheStats, type IpcMainInvokeEventLike, type LocalCapabilities,
+  type LocalCapabilitiesPatch, type LocalPermissionResponseInput, type LocalRunEvent,
+  type LocalRunStartInput, type NativeRecordingStartInput, type NodeBindingStatus,
+  type NotifyNativeInput, type OfflineShellState, type OidcLoginResult, type PendingPairState,
+  type ProbeServerOptions, type QuickCaptureClipboardIPC, type QuickCaptureContextIPC,
+  type QuickCaptureSubmitInput, type QuickCaptureSubmitResult, type RecordingLevelFrame,
+  type SelectAllowedRootResult, type ServerCapabilitiesIPC, type ServerComputeSummaryIPC,
   type ServerMetaIPC, type ServerProbeResult, type ServerSummary, type ShellRoutePath,
   type ThemeSourcePreference, type UpdateServerInput,
 } from "./ipc-types.js";
@@ -121,7 +125,10 @@ export interface ElectronRuntimeLike {
   readonly clipboard?: { readText(): string; readImage(): { isEmpty(): boolean; toDataURL(): string } };
   readonly Notification?: new (o: { title: string; body: string }) => { on(e: "click", cb: () => void): void; show(): void };
   readonly shell: { openExternal(url: string): Promise<void>; openPath?(p: string): Promise<string>; showItemInFolder?(p: string): void };
-  readonly dialog?: { showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }> };
+  readonly dialog?: {
+    showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>;
+    showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }>;
+  };
   readonly ipcMain: { handle(ch: string, fn: (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown | Promise<unknown>): void };
 }
 
@@ -132,6 +139,8 @@ interface PersistedShellState {
   preferences: DesktopAppPreferences;
   capabilities: LocalCapabilities;
   allowedRoots: string[];
+  companionMode?: CompanionPolicyMode;
+  companionLockedServerId?: string | null;
 }
 
 export interface FDBaseDesktopAppOptions {
@@ -249,6 +258,7 @@ export class FDBaseDesktopApp {
       try {
         await this.edgeSupervisor.start();
         this.bindEdgeEvents();
+        await this.syncStateToEdge();
       } catch (err) {
         log.error("Failed to start fdbase-edge sidecar:", err);
       }
@@ -268,6 +278,15 @@ export class FDBaseDesktopApp {
     if (startupLink) void this.handleDeepLink(startupLink);
   }
 
+  private async syncStateToEdge(): Promise<void> {
+    if (!this.edgeSupervisor?.isRunning) return;
+    for (const srv of this.state.servers) {
+      await this.edgeSupervisor.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }).catch(() => {});
+    }
+    await this.edgeSupervisor.setLocalCapabilities(this.state.capabilities).catch(() => {});
+    if (this.state.allowedRoots.length > 0) await this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {});
+  }
+
   private bindEdgeEvents(): void {
     if (!this.edgeSupervisor) return;
     for (const u of this.unsubEdge) u();
@@ -276,6 +295,11 @@ export class FDBaseDesktopApp {
         const active = this.getActiveServer();
         const wc = active ? (this.serverViews.get(active.id)?.webContents as WebContentsLike | undefined) : undefined;
         if (wc && !wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_RECORDING_LEVEL, frame);
+      }),
+      this.edgeSupervisor.onLocalRunEvent((ev: LocalRunEvent) => {
+        const active = this.getActiveServer();
+        const wc = active ? (this.serverViews.get(active.id)?.webContents as WebContentsLike | undefined) : undefined;
+        if (wc && !wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_LOCAL_RUN_EVENT, ev);
       }),
       this.edgeSupervisor.onEvent((ev: EdgeEventMessage) => {
         if (ev.kind === "compute_node_state" && ev.payload && typeof ev.payload === "object") {
@@ -656,8 +680,15 @@ export class FDBaseDesktopApp {
     sh(S.SET_SERVER_LOCAL_CAPABILITIES, (_sid, p) => this.updateLocalCapabilities(p as LocalCapabilitiesPatch));
     sh(S.SELECT_SERVER_ALLOWED_ROOT, () => this.selectAllowedRootViaDialog());
     sh(S.REMOVE_SERVER_ALLOWED_ROOT, (_sid, d) => this.removeAllowedRoot(String(d)));
+    sh(S.GET_SERVER_CAPABILITIES, (sid) => this.getServerCapabilities(String(sid)));
+    sh(S.SET_SERVER_COMPUTE_ENABLED, (sid, e) => this.setServerComputeEnabled(String(sid), Boolean(e)));
+    sh(S.GET_SERVERS_COMPUTE_SUMMARY, () => this.getServersComputeSummary());
+    sh(S.DETECT_LOCAL_DEV_SERVERS, () => this.detectLocalDevServers());
     sh(S.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
-    sh(S.LIST_WATCH_FOLDERS, async () => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listWatchFolders()).folders : []));
+    sh(S.LIST_WATCH_FOLDERS, async (sid) => {
+      const folders = this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listWatchFolders()).folders : [];
+      return typeof sid === "string" && sid.trim() ? folders.filter((f) => f.serverId === sid.trim()) : folders;
+    });
     sh(S.ADD_WATCH_FOLDER, async (raw): Promise<AddWatchFolderShellResult> => {
       const i = raw as AddWatchFolderShellInput;
       let localDir = i.localDir;
@@ -674,6 +705,29 @@ export class FDBaseDesktopApp {
     });
     sh(S.REMOVE_WATCH_FOLDER, async (id) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.deleteWatchFolder(String(id))).deleted : false));
     sh(S.SYNC_WATCH_FOLDER_NOW, (id) => { if (!this.edgeSupervisor?.isRunning) throw new Error("Edge sidecar unavailable"); return this.edgeSupervisor.syncWatchFolder(String(id)); });
+    sh(S.TOGGLE_WATCH_FOLDER, (id, e) => { if (!this.edgeSupervisor?.isRunning) throw new Error("Edge sidecar unavailable"); return this.edgeSupervisor.toggleWatchFolder(String(id), Boolean(e)); });
+    sh(S.GET_COMPANION_CONFIG, () => this.getCompanionConfig());
+    sh(S.SET_COMPANION_POLICY, (m, l) => { this.state.companionMode = m === "locked" ? "locked" : "follow_active"; this.state.companionLockedServerId = typeof l === "string" ? l : null; this.saveState(); return this.getCompanionConfig(); });
+    sh(S.SYNC_COMPANION, (sid) => this.syncCompanion({ ...(typeof sid === "string" && sid ? { serverId: sid } : {}) }));
+    sh(S.UNSYNC_COMPANION, () => this.unsyncCompanion());
+    sh(S.GET_FILE_CACHE_STATS, () => this.getFileCacheStats());
+    sh(S.CLEAR_FILE_CACHE, () => this.clearFileCache());
+    sh(S.SEND_TEST_NOTIFICATION, () => {
+      if (!this.electron.Notification) return false;
+      new this.electron.Notification({ title: "FDBase", body: "Desktop notifications are active." }).show();
+      return true;
+    });
+    sh(S.GET_DIAGNOSTICS, () => ({ generatedAt: new Date().toISOString(), appVersion: this.electron.app.getVersion(), ...(this.edgeSupervisor?.sidecarVersion ? { sidecarVersion: this.edgeSupervisor.sidecarVersion } : {}), recentEvents: [] }));
+    sh(S.EXPORT_DIAGNOSTICS, async () => {
+      const snap = { generatedAt: new Date().toISOString(), appVersion: this.electron.app.getVersion(), sidecarVersion: this.edgeSupervisor?.sidecarVersion, platform: process.platform, arch: process.arch, serverCount: this.state.servers.length };
+      if (this.electron.dialog?.showSaveDialog) {
+        const res = await this.electron.dialog.showSaveDialog({ defaultPath: "fdbase-diagnostics.json" });
+        if (res.canceled || !res.filePath) return { canceled: true };
+        fs.writeFileSync(res.filePath, JSON.stringify(snap, null, 2), { mode: 0o600 });
+        return { canceled: false, path: res.filePath };
+      }
+      return { canceled: true };
+    });
     sh(S.GET_APP_PREFERENCES, () => ({ ...this.state.preferences }));
     sh(S.SET_APP_PREFERENCES, (p) => {
       this.state.preferences = { ...this.state.preferences, ...(p as DesktopAppPreferencesPatch) };
@@ -739,6 +793,22 @@ export class FDBaseDesktopApp {
     rm(R.SELECT_ALLOWED_ROOT, () => this.selectAllowedRootViaDialog());
     rm(R.REMOVE_ALLOWED_ROOT, (_srv, d) => this.removeAllowedRoot(String(d)));
     h(R.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
+    rm(R.BIND_NODE_CREDENTIALS, async (srv, raw): Promise<NodeBindingStatus> => {
+      const i = raw as BindNodeCredentialsInput;
+      if (!this.edgeSupervisor?.isRunning) return { bound: false, serverId: srv.id, wsState: "disconnected" };
+      return this.edgeSupervisor.bindNode({ serverId: srv.id, serverUrl: srv.url, slug: i.slug, nodeToken: i.nodeToken, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) });
+    });
+    rm(R.GET_NODE_BINDING_STATUS, async (srv): Promise<NodeBindingStatus> => (this.edgeSupervisor?.isRunning ? this.edgeSupervisor.getNodeBinding(srv.id) : { bound: false, serverId: srv.id, wsState: "disconnected" }));
+    rm(R.START_LOCAL_RUN, (_srv, raw) => { if (!this.edgeSupervisor?.isRunning) throw new Error("Edge sidecar unavailable"); return this.edgeSupervisor.startLocalRun(raw as LocalRunStartInput); });
+    rm(R.STEER_LOCAL_RUN, async (_srv, id, p) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.steerLocalRun(String(id), String(p))).ok : false));
+    rm(R.CANCEL_LOCAL_RUN, async (_srv, id, reason) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.cancelLocalRun(String(id), typeof reason === "string" ? reason : undefined)).ok : false));
+    rm(R.RESPOND_LOCAL_PERMISSION, async (_srv, raw) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.respondLocalPermission(raw as LocalPermissionResponseInput)).ok : false));
+    rm(R.GET_COMPANION_STATUS, async (srv) => (await this.getCompanionConfig(srv.id)).status);
+    rm(R.SYNC_COMPANION, (srv, raw) => this.syncCompanion({ serverId: srv.id, ...(raw as CompanionSyncInput) }));
+    rm(R.UNSYNC_COMPANION, (_srv, targets) => this.unsyncCompanion(Array.isArray(targets) ? targets.map(String) : undefined));
+    rm(R.CACHE_AND_OPEN_FILE, (srv, raw) => this.cacheAndOpenFile(srv, raw as CacheOpenFileInput));
+    rm(R.GET_FILE_CACHE_STATS, () => this.getFileCacheStats());
+    rm(R.CLEAR_FILE_CACHE, () => this.clearFileCache());
     rm(R.GET_AUDIO_DEVICES, async () => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listAudioDevices()).devices : []));
     rm(R.START_NATIVE_RECORDING, (srv, i) => {
       if (!this.edgeSupervisor?.isRunning) throw new Error("Native audio engine unavailable");
@@ -749,6 +819,7 @@ export class FDBaseDesktopApp {
       return this.edgeSupervisor.stopNativeRecording();
     });
     rm(R.LIST_SPOOLED_AUDIO, async (srv) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listSpooledAudio(srv.id)).entries : []));
+    rm(R.RETRY_SPOOLED_AUDIO, async (_srv, id) => ({ ok: false, id: String(id), error: "Upload retry requires active meeting transcription upload" }));
     rm(R.DELETE_SPOOLED_AUDIO, async (srv, id) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.deleteSpooledAudio(srv.id, String(id))).deleted : false));
     rm(R.NOTIFY_NATIVE, (_srv, raw) => {
       if (!this.electron.Notification || this.state.preferences.notificationsEnabled === false) return false;
@@ -855,11 +926,110 @@ export class FDBaseDesktopApp {
     }
   }
 
-  private async setComputeNodeEnabled(enabled: boolean): Promise<ComputeNodeSnapshot> {
-    this.computeSnapshot = { ...this.computeSnapshot, enabled, state: enabled ? "running" : "stopped" };
+  private async setComputeNodeEnabled(enabled: boolean, serverId?: string): Promise<ComputeNodeSnapshot> {
+    if (this.edgeSupervisor?.isRunning) {
+      const res = await this.edgeSupervisor.setNodeEnabled(enabled, serverId ?? this.state.activeServerId ?? undefined);
+      this.computeSnapshot = { ...this.computeSnapshot, ...res };
+    } else {
+      this.computeSnapshot = { ...this.computeSnapshot, enabled, state: enabled ? "running" : "stopped" };
+    }
     this.trayController.update(this.buildTrayState());
     this.pushChromeState();
     return this.computeSnapshot;
+  }
+
+  private async getServerCapabilities(serverId: string): Promise<ServerCapabilitiesIPC> {
+    const srv = this.state.servers.find((s) => s.id === serverId);
+    const binding = this.edgeSupervisor?.isRunning ? await this.edgeSupervisor.getNodeBinding(serverId).catch(() => null) : null;
+    const secureOrigin = srv ? srv.url.startsWith("https://") || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(srv.url) : true;
+    return {
+      serverId, bound: Boolean(binding?.bound), ...(binding?.nodeSlug ? { nodeSlug: binding.nodeSlug } : {}),
+      wsState: binding?.wsState ?? "disconnected", computeEnabled: this.computeSnapshot.enabled && Boolean(binding?.bound),
+      ...(!binding?.bound ? { computeError: "NODE_UNBOUND" } : !secureOrigin ? { computeError: "INSECURE_ORIGIN" } : {}),
+      secureOrigin, localCapabilities: { ...this.state.capabilities }, allowedRoots: [...this.state.allowedRoots],
+    };
+  }
+
+  private async setServerComputeEnabled(serverId: string, enabled: boolean): Promise<ServerCapabilitiesIPC> {
+    await this.setComputeNodeEnabled(enabled, serverId).catch(() => {});
+    return this.getServerCapabilities(serverId);
+  }
+
+  private async getServersComputeSummary(): Promise<ServerComputeSummaryIPC[]> {
+    return Promise.all(this.state.servers.map(async (s) => {
+      const c = await this.getServerCapabilities(s.id);
+      return { serverId: s.id, bound: c.bound, computeEnabled: c.computeEnabled, wsState: c.wsState, activeSlots: this.computeSnapshot.activeSlots };
+    }));
+  }
+
+  private async detectLocalDevServers(): Promise<ServerProbeResult[]> {
+    const results = await Promise.all(["http://127.0.0.1:8080", "http://127.0.0.1:18080"].map((u) => this.probeServer(u, { timeoutMs: 800 })));
+    return results.filter((r) => r.ok);
+  }
+
+  private async getCompanionConfig(serverId?: string): Promise<CompanionConfigIPC> {
+    const mode: CompanionPolicyMode = this.state.companionMode === "locked" ? "locked" : "follow_active";
+    const targetId = serverId ?? (mode === "locked" ? this.state.companionLockedServerId : this.state.activeServerId) ?? undefined;
+    const status = this.edgeSupervisor?.isRunning
+      ? await this.edgeSupervisor.getCompanionStatus(targetId).catch(() => ({ activeServerUrl: null, activeServerName: null, targets: [] }))
+      : { activeServerUrl: this.getActiveServer()?.url ?? null, activeServerName: this.getActiveServer()?.name ?? null, targets: [] };
+    return { mode, lockedServerId: this.state.companionLockedServerId ?? null, status };
+  }
+
+  private syncCompanion(input?: CompanionSyncInput) {
+    if (!this.edgeSupervisor?.isRunning) return Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] });
+    return this.edgeSupervisor.syncCompanion(input);
+  }
+
+  private unsyncCompanion(targets?: readonly string[]) {
+    if (!this.edgeSupervisor?.isRunning) return Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] });
+    return this.edgeSupervisor.unsyncCompanion(targets);
+  }
+
+  private fileCacheDir(): string { return path.join(this.userDataDir, "file-cache"); }
+
+  private getFileCacheStats(): FileCacheStats {
+    const cacheDir = this.fileCacheDir();
+    let fileCount = 0; let totalBytes = 0;
+    if (fs.existsSync(cacheDir)) {
+      for (const f of fs.readdirSync(cacheDir)) {
+        const st = fs.statSync(path.join(cacheDir, f));
+        if (st.isFile()) { fileCount++; totalBytes += st.size; }
+      }
+    }
+    return { fileCount, totalBytes, maxBytes: 512 * 1024 * 1024, cacheDir };
+  }
+
+  private clearFileCache() {
+    const cacheDir = this.fileCacheDir();
+    let clearedFiles = 0; let freedBytes = 0;
+    if (fs.existsSync(cacheDir)) {
+      for (const f of fs.readdirSync(cacheDir)) {
+        const fp = path.join(cacheDir, f);
+        const st = fs.statSync(fp);
+        if (st.isFile()) { freedBytes += st.size; fs.unlinkSync(fp); clearedFiles++; }
+      }
+    }
+    return { ok: true, clearedFiles, freedBytes };
+  }
+
+  private async cacheAndOpenFile(srv: ServerSummary, input: CacheOpenFileInput): Promise<CacheOpenFileResult> {
+    if (!isAllowedNavigation(input.url, srv.url)) return { ok: false, error: "URL must belong to active server origin" };
+    const cacheDir = this.fileCacheDir();
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const safeName = path.basename(input.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "download";
+    const key = input.sha256 ? `${input.sha256.slice(0, 16)}-${safeName}` : `${crypto.createHash("sha256").update(input.url).digest("hex").slice(0, 16)}-${safeName}`;
+    const localPath = path.join(cacheDir, key);
+    let fromCache = fs.existsSync(localPath);
+    if (!fromCache) {
+      const part = this.electron.session?.fromPartition(serverPartitionForId(srv.id));
+      const res = await (part?.fetch?.bind(part) ?? globalThis.fetch)(input.url);
+      if (!res.ok) return { ok: false, error: `Download HTTP ${res.status}` };
+      fs.writeFileSync(localPath, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
+    }
+    if (input.revealOnly) this.electron.shell.showItemInFolder?.(localPath);
+    else await this.electron.shell.openPath?.(localPath);
+    return { ok: true, localPath, fromCache, sizeBytes: fs.statSync(localPath).size };
   }
 
   private async updateLocalCapabilities(patch: LocalCapabilitiesPatch): Promise<LocalCapabilities> {

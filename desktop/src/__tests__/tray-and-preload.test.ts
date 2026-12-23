@@ -233,6 +233,7 @@ test("FDBaseDesktopApp enforces multi-server partition isolation, SPKI pinning, 
       start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
       onEvent: () => () => {},
       onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
       shutdown: async () => { callOrder.push("edge.shutdown"); },
     } as never;
 
@@ -301,6 +302,18 @@ test("FDBaseDesktopApp enforces multi-server partition isolation, SPKI pinning, 
     assert.throws(() => listServersHandler({ senderFrame: { url: "https://pinned.internal/" } }));
     const servers = listServersHandler({ senderFrame: { url: `${SHELL_APP_ORIGIN}/` } }) as unknown[];
     assert.equal(servers.length, 2);
+
+    // Every non-event IPC channel across SHELL, REMOTE, and QUICK_CAPTURE MUST have a registered handler!
+    for (const [groupName, group] of [
+      ["SHELL", SHELL_IPC_CHANNELS],
+      ["REMOTE", REMOTE_IPC_CHANNELS],
+      ["QUICK_CAPTURE", QUICK_CAPTURE_IPC_CHANNELS],
+    ] as const) {
+      for (const [k, ch] of Object.entries(group)) {
+        if (k.startsWith("EVENT_")) continue;
+        assert.equal(handlers.has(ch), true, `Missing ipcMain.handle for ${groupName}.${k} (${ch})`);
+      }
+    }
 
     // electron-updater MUST await edgeSupervisor.shutdown() BEFORE quitAndInstall()
     await app.installDownloadedUpdate();

@@ -261,7 +261,7 @@ pub fn build_http_client(
         .tls_backend_preconfigured((*tls_config).clone())
         .timeout(timeout)
         .pool_max_idle_per_host(8)
-        .user_agent("FDBase-Edge/0.2.0");
+        .user_agent(concat!("FDBase-Edge/", env!("CARGO_PKG_VERSION")));
 
     if disable_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());

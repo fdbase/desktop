@@ -14,11 +14,20 @@ import { fileURLToPath } from "node:url";
 
 import type {
   AudioDeviceInfo,
+  CompanionStatus,
+  CompanionSyncInput,
+  CompanionSyncResult,
+  ComputeNodeSnapshot,
   LocalCapabilities,
   LocalIntelligenceDiscoveryResult,
+  LocalPermissionResponseInput,
+  LocalRunEvent,
+  LocalRunStartInput,
+  LocalRunStartResult,
   NativeRecordingStartInput,
   NativeRecordingStatus,
   NativeRecordingStopResult,
+  NodeBindingStatus,
   RecordingLevelFrame,
   ServerCertInspectionResult,
   SpooledAudioEntry,
@@ -95,6 +104,7 @@ export class EdgeSupervisor {
   private exitPromise: Promise<number | null> | null = null;
   private readonly eventListeners = new Set<(ev: EdgeEventMessage) => void>();
   private readonly audioLevelListeners = new Set<(frame: RecordingLevelFrame) => void>();
+  private readonly localRunEventListeners = new Set<(ev: LocalRunEvent) => void>();
 
   constructor(opts: EdgeSupervisorOptions) { this.opts = opts; }
 
@@ -110,6 +120,10 @@ export class EdgeSupervisor {
   onAudioLevel(listener: (frame: RecordingLevelFrame) => void): () => void {
     this.audioLevelListeners.add(listener);
     return () => this.audioLevelListeners.delete(listener);
+  }
+  onLocalRunEvent(listener: (ev: LocalRunEvent) => void): () => void {
+    this.localRunEventListeners.add(listener);
+    return () => this.localRunEventListeners.delete(listener);
   }
 
   async start(): Promise<EdgeHealthResponse> {
@@ -283,6 +297,8 @@ export class EdgeSupervisor {
       for (const fn of this.eventListeners) fn(ev);
       if (ev.kind === "audio_level" && ev.payload && typeof ev.payload === "object") {
         for (const fn of this.audioLevelListeners) fn(ev.payload as RecordingLevelFrame);
+      } else if (ev.kind === "local_run_event" && ev.payload && typeof ev.payload === "object") {
+        for (const fn of this.localRunEventListeners) fn(ev.payload as LocalRunEvent);
       }
     } catch { /* ignore keepalive */ }
   }
@@ -345,6 +361,12 @@ export class EdgeSupervisor {
   deleteServer = (id: string) => this.requestJson<{ deleted: boolean }>("DELETE", `/v1/servers/${encodeURIComponent(id)}`);
   inspectCert = (url: string, timeoutMs = 5_000) => this.requestJson<ServerCertInspectionResult>("POST", "/v1/servers/inspect-cert", { url, timeoutMs });
   getNodeStatus = () => this.requestJson<{ taskExecutor: Record<string, unknown>; computeNode: unknown }>("GET", "/v1/node/status");
+  bindNode = (req: { serverId: string; serverUrl?: string; slug: string; nodeToken: string; pinnedCertSpkiSha256?: string }) =>
+    this.requestJson<NodeBindingStatus>("POST", "/v1/node/bind", req);
+  getNodeBinding = (serverId?: string) =>
+    this.requestJson<NodeBindingStatus>("GET", serverId ? `/v1/node/binding?serverId=${encodeURIComponent(serverId)}` : "/v1/node/binding");
+  setNodeEnabled = (enabled: boolean, serverId?: string) =>
+    this.requestJson<ComputeNodeSnapshot & { wsState?: string }>("POST", "/v1/node/enabled", { enabled, ...(serverId ? { serverId } : {}) });
   setLocalCapabilities = (caps: LocalCapabilities) => this.requestJson<{ ok: boolean; localCapabilities: LocalCapabilities }>("POST", "/v1/node/capabilities", caps);
   setAllowedRoots = (allowedRoots: readonly string[]) => this.requestJson<{ ok: boolean; allowedRoots: string[] }>("POST", "/v1/node/allowed-roots", { allowedRoots });
   discoverLocalIntelligence = () => this.requestJson<LocalIntelligenceDiscoveryResult>("POST", "/v1/node/discover");
@@ -353,6 +375,19 @@ export class EdgeSupervisor {
     this.requestJson<WatchFolderConfig>("POST", "/v1/watch/folders", input);
   deleteWatchFolder = (id: string) => this.requestJson<{ deleted: boolean }>("DELETE", `/v1/watch/folders/${encodeURIComponent(id)}`);
   syncWatchFolder = (id: string) => this.requestJson<WatchFolderSyncResult>("POST", `/v1/watch/folders/${encodeURIComponent(id)}/sync`);
+  toggleWatchFolder = (id: string, enabled: boolean) =>
+    this.requestJson<WatchFolderConfig>("POST", `/v1/watch/folders/${encodeURIComponent(id)}/toggle`, { enabled });
+  getCompanionStatus = (serverId?: string) =>
+    this.requestJson<CompanionStatus>("GET", serverId ? `/v1/companion/status?serverId=${encodeURIComponent(serverId)}` : "/v1/companion/status");
+  syncCompanion = (input?: CompanionSyncInput) => this.requestJson<CompanionSyncResult>("POST", "/v1/companion/sync", input ?? {});
+  unsyncCompanion = (targets?: readonly string[]) => this.requestJson<CompanionSyncResult>("POST", "/v1/companion/unsync", targets ? { targets } : {});
+  startLocalRun = (input: LocalRunStartInput) => this.requestJson<LocalRunStartResult>("POST", "/v1/runs/start", input);
+  steerLocalRun = (runId: string, prompt: string, mode = "steer") =>
+    this.requestJson<{ ok: boolean }>("POST", `/v1/runs/${encodeURIComponent(runId)}/steer`, { prompt, mode });
+  cancelLocalRun = (runId: string, reason?: string) =>
+    this.requestJson<{ ok: boolean; cancelled: boolean }>("POST", `/v1/runs/${encodeURIComponent(runId)}/cancel`, reason ? { reason } : {});
+  respondLocalPermission = (input: LocalPermissionResponseInput) =>
+    this.requestJson<{ ok: boolean }>("POST", `/v1/runs/${encodeURIComponent(input.runId)}/permission`, input);
   listAudioDevices = () => this.requestJson<{ devices: AudioDeviceInfo[] }>("GET", "/v1/audio/devices");
   getAudioStatus = () => this.requestJson<NativeRecordingStatus>("GET", "/v1/audio/status");
   startNativeRecording = (serverId: string, input: NativeRecordingStartInput) =>

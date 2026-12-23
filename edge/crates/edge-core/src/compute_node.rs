@@ -30,9 +30,11 @@ use url::Url;
 
 use crate::discovery::{
     DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult,
-    get_cli_agent_spec, get_local_model_server_spec,
+    get_cli_agent_spec, get_local_model_server_spec, resolve_local_model_base_url,
 };
 use crate::error::{EdgeError, EdgeResult};
+use crate::harness::start_harness_session;
+use crate::harness::types::{LocalHarnessEventPayload, LocalHarnessRunRequest};
 use crate::task_executor::{
     HostHardwareInfo, assert_loopback_url, collect_host_hardware_info,
     validate_path_in_allowed_roots,
@@ -209,6 +211,69 @@ impl NodeRpcFrame {
     }
 }
 
+/// Huma-strict wire DTO for `installed_agents` in `POST /api/v1/compute-nodes/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatInstalledAgent {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    pub auth_ready: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl From<&DiscoveredCliAgent> for HeartbeatInstalledAgent {
+    fn from(a: &DiscoveredCliAgent) -> Self {
+        Self {
+            id: a.id.clone(),
+            display_name: Some(a.display_name.clone()),
+            binary: Some(a.binary.clone()),
+            available: a.available,
+            version: a.version.clone(),
+            protocol: Some(a.protocol.clone()),
+            auth_ready: a.auth_ready,
+            capabilities: a.capabilities.clone(),
+        }
+    }
+}
+
+/// Huma-strict wire DTO for `local_models` in `POST /api/v1/compute-nodes/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatLocalModel {
+    pub engine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub models: Vec<String>,
+}
+
+impl From<&DiscoveredLocalModelServer> for HeartbeatLocalModel {
+    fn from(m: &DiscoveredLocalModelServer) -> Self {
+        Self {
+            engine: m.engine.clone(),
+            base_url: Some(m.base_url.clone()),
+            probe_url: Some(m.probe_url.clone()),
+            protocol: Some(m.protocol.clone()),
+            status: m.status.clone(),
+            latency_ms: m.latency_ms,
+            models: m.models.clone(),
+        }
+    }
+}
+
 /// Exact JSON payload for `POST /api/v1/compute-nodes/heartbeat`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeNodeHeartbeatPayload {
@@ -225,9 +290,9 @@ pub struct ComputeNodeHeartbeatPayload {
     pub status: String,
     pub lease_ttl_sec: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub installed_agents: Option<Vec<DiscoveredCliAgent>>,
+    pub installed_agents: Option<Vec<HeartbeatInstalledAgent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_models: Option<Vec<DiscoveredLocalModelServer>>,
+    pub local_models: Option<Vec<HeartbeatLocalModel>>,
 }
 
 /// Exact JSON payload for `node.register_capabilities` matching `bridge.NodeCapabilitiesPayload`.
@@ -565,7 +630,8 @@ pub fn validate_local_llm_proxy_params(
             message: format!("path '{}' is not in allowlisted inference paths", req.path),
         });
     }
-    let target = format!("{}{}", spec.base_url, req.path.trim());
+    let base_url = resolve_local_model_base_url(spec);
+    let target = format!("{base_url}{}", req.path.trim());
     let validated = assert_loopback_url(&target).map_err(|e| EdgeError::ComputeNodeRpc {
         rpc_code: -32012,
         error_code: "SSRF_BLOCKED",
@@ -601,7 +667,7 @@ pub struct ComputeNodeConfig {
 impl ComputeNodeConfig {
     pub fn default_for_server(server_url: impl Into<String>, kind: &str) -> Self {
         let hw = collect_host_hardware_info();
-        let prefix = if kind == "electron_local" {
+        let prefix = if kind == "desktop_local" || kind == "electron_local" {
             "desktop"
         } else {
             "node"
@@ -647,7 +713,11 @@ pub struct ComputeNodeStatusSnapshot {
 
 /// Callback invoked when the Reverse WS client receives a `run.dispatch` frame.
 pub type RunDispatchHandler = Arc<
-    dyn Fn(WsRunDispatchParams, mpsc::Sender<WsRunEventParams>) -> tokio::task::JoinHandle<()>
+    dyn Fn(
+            WsRunDispatchParams,
+            mpsc::Sender<WsRunEventParams>,
+            CancellationToken,
+        ) -> tokio::task::JoinHandle<()>
         + Send
         + Sync,
 >;
@@ -728,6 +798,158 @@ impl ComputeNodeClient {
         *self.offboard_handler.write().await = Some(handler);
     }
 
+    /// Attaches the default local CLI harness dispatcher so inbound `run.dispatch` frames execute
+    /// via `crate::harness::start_harness_session`, stream `run.event` frames, and honor `run.cancel`.
+    pub async fn attach_default_harness_dispatcher(self: &Arc<Self>) {
+        let client_ref = Arc::clone(self);
+        self.set_dispatch_handler(Arc::new(move |params, ev_tx, cancel_token| {
+            let client = Arc::clone(&client_ref);
+            tokio::spawn(async move {
+                let run_id = params.run_id.clone();
+                let roots = client.allowed_roots.read().await.clone();
+                let req = LocalHarnessRunRequest {
+                    run_id: run_id.clone(),
+                    server_id: None,
+                    conversation_id: None,
+                    lease_epoch: None,
+                    external_message_id: None,
+                    engine: params.engine.clone(),
+                    prompt: params.prompt.clone().unwrap_or_default(),
+                    cwd: params.cwd.clone(),
+                    model: None,
+                    external_session_id: None,
+                    args: params.args.clone(),
+                    env: params.env.clone().unwrap_or_default(),
+                    mcp_servers: Vec::new(),
+                    billing_mode: None,
+                    allow_personal_cli_opt_in: false,
+                    timeout_ms: params.timeout_ms,
+                };
+                let (h_tx, mut h_rx) = mpsc::channel(128);
+                let session = match start_harness_session(req, &roots, h_tx).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = ev_tx
+                            .send(WsRunEventParams {
+                                run_id: run_id.clone(),
+                                conversation_id: None,
+                                seq: 1,
+                                kind: "error".to_string(),
+                                payload: serde_json::json!({ "error": err.to_string() }),
+                                timestamp: Utc::now().to_rfc3339(),
+                            })
+                            .await;
+                        client.active_runs.lock().await.remove(&run_id);
+                        return;
+                    }
+                };
+
+                let mut seq: i64 = 0;
+                let mut terminal_sent = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => {
+                            session.cancel("cancelled").await;
+                            if !terminal_sent {
+                                seq += 1;
+                                let _ = ev_tx.send(WsRunEventParams {
+                                    run_id: run_id.clone(),
+                                    conversation_id: None,
+                                    seq,
+                                    kind: "error".to_string(),
+                                    payload: serde_json::json!({ "error": "run cancelled", "cancelled": true }),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                }).await;
+                                terminal_sent = true;
+                            }
+                            break;
+                        }
+                        maybe_ev = h_rx.recv() => {
+                            let Some(ev) = maybe_ev else { break };
+                            seq += 1;
+                            let (kind, payload, is_term) = match ev.payload {
+                                LocalHarnessEventPayload::TextDelta { text, .. } => (
+                                    "text_delta",
+                                    serde_json::json!({ "delta": text, "text": text }),
+                                    false,
+                                ),
+                                LocalHarnessEventPayload::ThinkingDelta { text, .. } => (
+                                    "thinking_delta",
+                                    serde_json::json!({ "delta": text, "text": text }),
+                                    false,
+                                ),
+                                LocalHarnessEventPayload::ToolCall { tool_call_id, tool_name, input, .. } => (
+                                    "tool_start",
+                                    serde_json::json!({ "tool_call_id": tool_call_id, "tool_name": tool_name, "input": input }),
+                                    false,
+                                ),
+                                LocalHarnessEventPayload::ToolResult { tool_call_id, tool_name, output, is_error } => (
+                                    "tool_end",
+                                    serde_json::json!({ "tool_call_id": tool_call_id, "tool_name": tool_name, "output": output, "is_error": is_error }),
+                                    false,
+                                ),
+                                LocalHarnessEventPayload::Done { content, external_session_id, stop_reason, .. } => (
+                                    "done",
+                                    serde_json::json!({
+                                        "content_md": content.unwrap_or_default(),
+                                        "external_session_id": external_session_id,
+                                        "stop_reason": stop_reason,
+                                    }),
+                                    true,
+                                ),
+                                LocalHarnessEventPayload::Error { code, message, .. } => (
+                                    "error",
+                                    serde_json::json!({ "code": code, "error": message }),
+                                    true,
+                                ),
+                                LocalHarnessEventPayload::Artifact { name, mime_type, path, content } => (
+                                    "artifact",
+                                    serde_json::json!({ "name": name, "mime_type": mime_type, "path": path, "content": content }),
+                                    false,
+                                ),
+                                LocalHarnessEventPayload::PermissionRequest { request_id, tool_name, title, description, .. } => (
+                                    "permission_request",
+                                    serde_json::json!({ "request_id": request_id, "tool_name": tool_name, "title": title, "description": description }),
+                                    false,
+                                ),
+                            };
+                            let _ = ev_tx
+                                .send(WsRunEventParams {
+                                    run_id: run_id.clone(),
+                                    conversation_id: ev.conversation_id,
+                                    seq,
+                                    kind: kind.to_string(),
+                                    payload,
+                                    timestamp: ev.timestamp,
+                                })
+                                .await;
+                            if is_term {
+                                terminal_sent = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                session.wait_for_exit().await;
+                if !terminal_sent {
+                    seq += 1;
+                    let _ = ev_tx
+                        .send(WsRunEventParams {
+                            run_id: run_id.clone(),
+                            conversation_id: None,
+                            seq,
+                            kind: "done".to_string(),
+                            payload: serde_json::json!({}),
+                            timestamp: Utc::now().to_rfc3339(),
+                        })
+                        .await;
+                }
+                client.active_runs.lock().await.remove(&run_id);
+            })
+        }))
+        .await;
+    }
+
     pub async fn status_snapshot(&self) -> ComputeNodeStatusSnapshot {
         let active_slots = self.active_runs.lock().await.len();
         ComputeNodeStatusSnapshot {
@@ -791,7 +1013,9 @@ impl ComputeNodeClient {
         cap_map.insert("tags".into(), serde_json::Value::Array(tags));
 
         let installed_agents = if caps.local_cli_agents {
-            discovery.as_ref().map(|d| d.installed_agents.clone())
+            discovery
+                .as_ref()
+                .map(|d| d.installed_agents.iter().map(HeartbeatInstalledAgent::from).collect())
         } else {
             None
         };
@@ -800,7 +1024,7 @@ impl ComputeNodeClient {
                 d.local_models
                     .iter()
                     .filter(|m| m.status == "online")
-                    .cloned()
+                    .map(HeartbeatLocalModel::from)
                     .collect()
             })
         } else {
@@ -928,8 +1152,10 @@ impl ComputeNodeClient {
                 }
             }
         }
-        // Best-effort offline release within 2s
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.send_heartbeat("offline")).await;
+        // Best-effort offline release within 2s (skip if token was wiped by offboarding)
+        if !self.node_token.read().await.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.send_heartbeat("offline")).await;
+        }
     }
 
     /// Sends a `run.event` notification over the active Reverse WS tunnel.
@@ -1101,7 +1327,7 @@ impl ComputeNodeClient {
         }
 
         let cancel_token = CancellationToken::new();
-        runs.insert(validated.run_id.clone(), cancel_token);
+        runs.insert(validated.run_id.clone(), cancel_token.clone());
         drop(runs);
 
         if let Some(handler) = self.dispatch_handler.read().await.clone() {
@@ -1116,7 +1342,7 @@ impl ComputeNodeClient {
                     }
                 }
             });
-            let _handle = handler(validated.clone(), ev_tx);
+            let _handle = handler(validated.clone(), ev_tx, cancel_token);
         }
 
         Ok(serde_json::json!({
@@ -1253,7 +1479,9 @@ impl ComputeNodeClient {
             );
             req.headers_mut().insert(
                 "User-Agent",
-                "FDBase-Edge-ComputeNode/0.2.0".parse().unwrap(),
+                concat!("FDBase-Edge-ComputeNode/", env!("CARGO_PKG_VERSION"))
+                    .parse()
+                    .unwrap(),
             );
 
             match connect_async_tls_with_config(req, None, false, Some(connector.clone())).await {
@@ -1346,8 +1574,12 @@ impl ComputeNodeClient {
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    let dbg = format!("{err:?}");
                     *self.last_error.write().await = Some(msg.clone());
-                    if msg.contains("TLS SPKI fingerprint mismatch") {
+                    if msg.contains("TLS SPKI fingerprint mismatch")
+                        || dbg.contains("SpkiPinMismatchMarker")
+                        || dbg.contains("TLS SPKI fingerprint mismatch")
+                    {
                         self.trigger_offboarding_kill_switch(
                             WS_CLOSE_CODE_TLS_PIN_MISMATCH,
                             "tls_pin_mismatch",
@@ -1433,7 +1665,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_validation_and_offboarding_kill_switch() {
         let dir = tempdir().unwrap();
-        let cfg = ComputeNodeConfig::default_for_server("http://127.0.0.1:8080", "electron_local");
+        let cfg = ComputeNodeConfig::default_for_server("http://127.0.0.1:8080", "desktop_local");
         let client = ComputeNodeClient::new(cfg, "fdbnode_test_token".to_string()).unwrap();
 
         // Fail-closed when localCliAgents is false
@@ -1483,5 +1715,53 @@ mod tests {
         assert_eq!(cancelled, 1);
         assert!(wiped.load(Ordering::SeqCst));
         assert!(client.node_token.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_payload_is_huma_strict_without_unexpected_fields() {
+        let cfg = ComputeNodeConfig::default_for_server("http://127.0.0.1:8080", "desktop_local");
+        let client = ComputeNodeClient::new(cfg, "fdbnode_test_token".to_string()).unwrap();
+        client
+            .set_local_capabilities(LocalCapabilities {
+                local_cli_agents: true,
+                local_model_bridge: true,
+                local_files: false,
+                browser_automation: false,
+            })
+            .await;
+        client
+            .set_discovery_snapshot(LocalIntelligenceDiscoveryResult {
+                discovered_at: "2026-12-23T00:00:00Z".into(),
+                installed_agents: vec![DiscoveredCliAgent {
+                    id: "pi".into(),
+                    display_name: "Pi".into(),
+                    binary: "pi".into(),
+                    resolved_path: Some("/usr/local/bin/pi".into()),
+                    available: true,
+                    version: Some("1.0.0".into()),
+                    protocol: "pi-rpc".into(),
+                    auth_ready: true,
+                    capabilities: vec!["streaming".into()],
+                }],
+                cli_agents: vec![],
+                local_models: vec![DiscoveredLocalModelServer {
+                    engine: "ollama".into(),
+                    base_url: "http://127.0.0.1:11434".into(),
+                    probe_url: "http://127.0.0.1:11434/api/tags".into(),
+                    protocol: "ollama".into(),
+                    status: "online".into(),
+                    latency_ms: Some(4),
+                    models: vec!["qwen2.5-coder:7b".into()],
+                    model_details: Some(vec![]),
+                }],
+            })
+            .await;
+
+        let payload = client.build_heartbeat_payload("online").await;
+        let val = serde_json::to_value(&payload).unwrap();
+        let ag = &val["installed_agents"][0];
+        assert!(ag.get("resolved_path").is_none(), "Huma rejects resolved_path");
+        let lm = &val["local_models"][0];
+        assert!(lm.get("model_details").is_none(), "Huma rejects model_details");
     }
 }

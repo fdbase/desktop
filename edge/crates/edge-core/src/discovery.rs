@@ -210,6 +210,27 @@ pub fn get_local_model_server_spec(engine: &str) -> Option<&'static LocalModelSe
         .find(|s| s.engine == engine)
 }
 
+/// Resolves the loopback base URL for an allowlisted local model server.
+/// For `ollama`, honors a loopback-validated `OLLAMA_HOST` environment override.
+pub fn resolve_local_model_base_url(spec: &LocalModelServerSpec) -> String {
+    if spec.engine == "ollama"
+        && let Ok(raw) = std::env::var("OLLAMA_HOST")
+    {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                format!("http://{trimmed}")
+            };
+            if assert_loopback_url(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    spec.base_url.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredCliAgent {
     pub id: String,
@@ -623,11 +644,12 @@ async fn probe_local_model_server(
     spec: &LocalModelServerSpec,
     client: &reqwest::Client,
 ) -> DiscoveredLocalModelServer {
-    let probe_url = format!("{}{}", spec.base_url, spec.probe_path);
+    let base_url = resolve_local_model_base_url(spec);
+    let probe_url = format!("{base_url}{}", spec.probe_path);
     if assert_loopback_url(&probe_url).is_err() {
         return DiscoveredLocalModelServer {
             engine: spec.engine.to_string(),
-            base_url: spec.base_url.to_string(),
+            base_url,
             probe_url,
             protocol: spec.protocol.to_string(),
             status: "unreachable".to_string(),
@@ -643,7 +665,7 @@ async fn probe_local_model_server(
         _ => {
             return DiscoveredLocalModelServer {
                 engine: spec.engine.to_string(),
-                base_url: spec.base_url.to_string(),
+                base_url,
                 probe_url,
                 protocol: spec.protocol.to_string(),
                 status: "unreachable".to_string(),
@@ -658,7 +680,7 @@ async fn probe_local_model_server(
     let Ok(payload) = resp.json::<serde_json::Value>().await else {
         return DiscoveredLocalModelServer {
             engine: spec.engine.to_string(),
-            base_url: spec.base_url.to_string(),
+            base_url,
             probe_url,
             protocol: spec.protocol.to_string(),
             status: "unreachable".to_string(),
@@ -673,7 +695,7 @@ async fn probe_local_model_server(
             let models = details.iter().map(|d| d.name.clone()).collect();
             return DiscoveredLocalModelServer {
                 engine: spec.engine.to_string(),
-                base_url: spec.base_url.to_string(),
+                base_url,
                 probe_url,
                 protocol: spec.protocol.to_string(),
                 status: "online".to_string(),
@@ -685,7 +707,7 @@ async fn probe_local_model_server(
     } else if let Some(models) = parse_openai_models_list(&payload) {
         return DiscoveredLocalModelServer {
             engine: spec.engine.to_string(),
-            base_url: spec.base_url.to_string(),
+            base_url,
             probe_url,
             protocol: spec.protocol.to_string(),
             status: "online".to_string(),
@@ -697,7 +719,7 @@ async fn probe_local_model_server(
 
     DiscoveredLocalModelServer {
         engine: spec.engine.to_string(),
-        base_url: spec.base_url.to_string(),
+        base_url,
         probe_url,
         protocol: spec.protocol.to_string(),
         status: "unreachable".to_string(),
