@@ -1,13 +1,13 @@
 //! Crash-recoverable WAV writer (`hound`) + pure-Rust lossless FLAC encoder (`flacenc`).
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flacenc::bitsink::ByteSink;
-use flacenc::component::BitRepr;
+use flacenc::component::{BitRepr, Stream, StreamInfo};
 use flacenc::error::Verify;
-use flacenc::source::MemSource;
+use flacenc::source::{Context, Fill, FrameBuf};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 use crate::{AudioError, AudioResult};
@@ -135,8 +135,117 @@ pub fn recover_unfinalized_wav(path: impl AsRef<Path>) -> AudioResult<u64> {
     Ok(data_size as u64)
 }
 
+/// Streaming block-by-block FLAC encoder that reads one block (`config.block_size` frames)
+/// at a time, encodes each frame independently, writes it straight to `writer`, and backfills
+/// the 42-byte `fLaC` + `STREAMINFO` header (with exact MD5 & total_samples) at offset 0.
+///
+/// Peak memory is `O(block_size)` (~100–256 KiB) regardless of recording duration (even 2h+).
+fn encode_interleaved_i16_iter_to_flac_writer<I, W>(
+    mut samples_iter: I,
+    sample_rate: u32,
+    channels: usize,
+    mut writer: W,
+) -> AudioResult<u64>
+where
+    I: Iterator<Item = AudioResult<i16>>,
+    W: Write + Seek,
+{
+    let channels = channels.max(1);
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|(_, e)| AudioError::Encode(format!("flacenc config verify failed: {e:?}")))?;
+    let block_size = config.block_size;
+
+    let mut stream_info = StreamInfo::new(sample_rate as usize, channels, 16)
+        .map_err(|e| AudioError::Encode(format!("flacenc StreamInfo init failed: {e:?}")))?;
+    stream_info
+        .set_block_sizes(block_size, block_size)
+        .map_err(|e| AudioError::Encode(format!("flacenc block size failed: {e:?}")))?;
+
+    // Write fixed-size placeholder header (`fLaC` + STREAMINFO = 42 bytes) at offset 0.
+    let mut header_sink = ByteSink::new();
+    Stream::with_stream_info(stream_info.clone())
+        .write(&mut header_sink)
+        .map_err(|e| AudioError::Encode(format!("flacenc header write failed: {e:?}")))?;
+    let header_len = header_sink.as_slice().len();
+    writer.write_all(header_sink.as_slice())?;
+    let mut total_bytes_written = header_len as u64;
+
+    let mut framebuf_and_ctx = (
+        FrameBuf::with_size(channels, block_size)
+            .map_err(|e| AudioError::Encode(format!("flacenc FrameBuf init failed: {e:?}")))?,
+        Context::new(16, channels),
+    );
+    let max_block_samples = block_size * channels;
+    let mut block_i32: Vec<i32> = Vec::with_capacity(max_block_samples);
+    let mut frame_sink = ByteSink::new();
+
+    loop {
+        block_i32.clear();
+        for _ in 0..max_block_samples {
+            match samples_iter.next() {
+                Some(Ok(sample)) => block_i32.push(sample as i32),
+                Some(Err(e)) => return Err(e),
+                None => break,
+            }
+        }
+        // Align to whole inter-channel frames.
+        let usable = (block_i32.len() / channels) * channels;
+        if usable == 0 {
+            break;
+        }
+        block_i32.truncate(usable);
+
+        framebuf_and_ctx
+            .fill_interleaved(&block_i32)
+            .map_err(|e| AudioError::Encode(format!("flacenc fill_interleaved failed: {e:?}")))?;
+        let frame_number = framebuf_and_ctx
+            .1
+            .current_frame_number()
+            .ok_or_else(|| AudioError::Encode("flacenc missing frame number".to_string()))?;
+        let frame = flacenc::encode_fixed_size_frame(
+            &config,
+            &framebuf_and_ctx.0,
+            frame_number,
+            &stream_info,
+        )
+        .map_err(|e| AudioError::Encode(format!("flacenc frame encode failed: {e:?}")))?;
+
+        stream_info.update_frame_info(&frame);
+        frame_sink.clear();
+        frame
+            .write(&mut frame_sink)
+            .map_err(|e| AudioError::Encode(format!("flacenc frame write failed: {e:?}")))?;
+        let encoded_slice = frame_sink.as_slice();
+        writer.write_all(encoded_slice)?;
+        total_bytes_written += encoded_slice.len() as u64;
+    }
+
+    let (_, context) = framebuf_and_ctx;
+    if context.total_samples() == 0 {
+        return Err(AudioError::Encode(
+            "cannot encode empty PCM buffer to FLAC".to_string(),
+        ));
+    }
+
+    // Backfill finalized STREAMINFO (exact MD5 digest, total_samples, min/max frame sizes).
+    stream_info.set_md5_digest(&context.md5_digest());
+    stream_info.set_total_samples(context.total_samples());
+    let mut final_header_sink = ByteSink::new();
+    Stream::with_stream_info(stream_info)
+        .write(&mut final_header_sink)
+        .map_err(|e| AudioError::Encode(format!("flacenc final header write failed: {e:?}")))?;
+    debug_assert_eq!(final_header_sink.as_slice().len(), header_len);
+
+    writer.flush()?;
+    writer.seek(SeekFrom::Start(0))?;
+    writer.write_all(final_header_sink.as_slice())?;
+    writer.flush()?;
+    Ok(total_bytes_written)
+}
+
 /// Encodes interleaved 16-bit signed PCM samples into a pure-Rust lossless FLAC bitstream
-/// using `flacenc` (Apache-2.0, zero C FFI / libFLAC).
+/// using `flacenc` (Apache-2.0, zero C FFI / libFLAC) in streaming block chunks.
 pub fn encode_pcm_i16_to_flac(
     samples_i16: &[i16],
     sample_rate: u32,
@@ -147,35 +256,59 @@ pub fn encode_pcm_i16_to_flac(
             "cannot encode empty PCM buffer to FLAC".to_string(),
         ));
     }
-    let channels = channels.max(1);
-    let samples_i32: Vec<i32> = samples_i16.iter().map(|&s| s as i32).collect();
-
-    let config = flacenc::config::Encoder::default()
-        .into_verified()
-        .map_err(|(_, e)| AudioError::Encode(format!("flacenc config verify failed: {e:?}")))?;
-
-    let source = MemSource::from_samples(&samples_i32, channels, 16, sample_rate as usize);
-    let flac_stream =
-        flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-            .map_err(|e| AudioError::Encode(format!("flacenc encode failed: {e:?}")))?;
-
-    let mut sink = ByteSink::new();
-    flac_stream
-        .write(&mut sink)
-        .map_err(|e| AudioError::Encode(format!("flacenc bitstream write failed: {e:?}")))?;
-    Ok(sink.as_slice().to_vec())
+    let mut cursor = Cursor::new(Vec::new());
+    encode_interleaved_i16_iter_to_flac_writer(
+        samples_i16.iter().copied().map(Ok),
+        sample_rate,
+        channels,
+        &mut cursor,
+    )?;
+    Ok(cursor.into_inner())
 }
 
-/// Transcodes a finalized or recovered 16-bit PCM WAV file into lossless FLAC bytes.
+/// Streams a finalized or recovered 16-bit PCM WAV file directly into a FLAC file on disk
+/// with O(block_size) (< 1 MiB) peak memory, eliminating full-file PCM/FLAC heap copies.
+pub fn transcode_wav_to_flac_file(
+    wav_path: impl AsRef<Path>,
+    flac_path: impl AsRef<Path>,
+) -> AudioResult<u64> {
+    let mut reader = WavReader::open(wav_path.as_ref())
+        .map_err(|e| AudioError::Encode(format!("failed opening WAV: {e}")))?;
+    let spec = reader.spec();
+    let flac_path = flac_path.as_ref();
+    if let Some(parent) = flac_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out_file = File::create(flac_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(flac_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let writer = BufWriter::with_capacity(64 * 1024, out_file);
+    let iter = reader
+        .samples::<i16>()
+        .map(|r| r.map_err(|e| AudioError::Encode(format!("failed reading WAV samples: {e}"))));
+    encode_interleaved_i16_iter_to_flac_writer(iter, spec.sample_rate, spec.channels as usize, writer)
+}
+
+/// Transcodes a finalized or recovered 16-bit PCM WAV file into lossless FLAC bytes
+/// via streaming block-by-block reads (never buffers full PCM `Vec<i16>` + `Vec<i32>`).
 pub fn transcode_wav_to_flac(wav_path: impl AsRef<Path>) -> AudioResult<Vec<u8>> {
     let mut reader = WavReader::open(wav_path.as_ref())
         .map_err(|e| AudioError::Encode(format!("failed opening WAV: {e}")))?;
     let spec = reader.spec();
-    let samples: Vec<i16> = reader
+    let mut cursor = Cursor::new(Vec::new());
+    let iter = reader
         .samples::<i16>()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AudioError::Encode(format!("failed reading WAV samples: {e}")))?;
-    encode_pcm_i16_to_flac(&samples, spec.sample_rate, spec.channels as usize)
+        .map(|r| r.map_err(|e| AudioError::Encode(format!("failed reading WAV samples: {e}"))));
+    encode_interleaved_i16_iter_to_flac_writer(
+        iter,
+        spec.sample_rate,
+        spec.channels as usize,
+        &mut cursor,
+    )?;
+    Ok(cursor.into_inner())
 }
 
 #[cfg(test)]
@@ -216,5 +349,89 @@ mod tests {
         let flac_bytes = transcode_wav_to_flac(&path).unwrap();
         assert!(flac_bytes.starts_with(b"fLaC"));
         assert!(flac_bytes.len() < bytes as usize);
+    }
+
+    #[tokio::test]
+    async fn streaming_flac_matches_reference_encoder_and_handles_long_audio_in_spawn_blocking() {
+        let dir = tempdir().unwrap();
+
+        // 1. Verify streaming block-by-block encoder matches flacenc::encode_with_fixed_block_size byte-for-byte
+        let mut ref_i16 = Vec::with_capacity(20_000);
+        for i in 0..20_000 {
+            let t = i as f32 / 16_000.0;
+            ref_i16.push(((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 14000.0) as i16);
+        }
+        let ref_i32: Vec<i32> = ref_i16.iter().map(|&s| s as i32).collect();
+        let cfg = flacenc::config::Encoder::default().into_verified().unwrap();
+        let ref_stream = flacenc::encode_with_fixed_block_size(
+            &cfg,
+            flacenc::source::MemSource::from_samples(&ref_i32, 1, 16, 16_000),
+            cfg.block_size,
+        )
+        .unwrap();
+        let mut ref_sink = ByteSink::new();
+        ref_stream.write(&mut ref_sink).unwrap();
+
+        let streamed = encode_pcm_i16_to_flac(&ref_i16, 16_000, 1).unwrap();
+        assert_eq!(
+            streamed,
+            ref_sink.as_slice(),
+            "streaming FLAC bitstream must match reference flacenc output byte-for-byte"
+        );
+
+        // 2. Stream a 3-minute (2,880,000 samples = ~5.76 MB WAV) file directly to disk via spawn_blocking
+        let wav_path = dir.path().join("long-meeting.wav");
+        let flac_path = dir.path().join("long-meeting.flac");
+        let total_samples: u64 = 16_000 * 180; // 3 minutes @ 16 kHz mono
+        {
+            let mut writer = CrashSafeWavWriter::create(&wav_path, 16_000, 1).unwrap();
+            let mut chunk = Vec::with_capacity(16_000);
+            for sec in 0..180u32 {
+                chunk.clear();
+                let freq = 220.0 + ((sec % 8) as f32) * 55.0;
+                for i in 0..16_000u32 {
+                    let t = i as f32 / 16_000.0;
+                    chunk.push(((2.0 * std::f32::consts::PI * freq * t).sin() * 10000.0) as i16);
+                }
+                writer.write_i16_samples(&chunk).unwrap();
+            }
+            let (_, dur_ms, wav_size) = writer.finalize().unwrap();
+            assert_eq!(dur_ms, 180_000);
+            assert!(wav_size > 5_700_000);
+        }
+
+        let wav_clone = wav_path.clone();
+        let flac_clone = flac_path.clone();
+        let flac_size = tokio::task::spawn_blocking(move || {
+            transcode_wav_to_flac_file(&wav_clone, &flac_clone)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let disk_size = std::fs::metadata(&flac_path).unwrap().len();
+        assert_eq!(flac_size, disk_size);
+        let wav_size = std::fs::metadata(&wav_path).unwrap().len();
+        assert!(
+            flac_size < wav_size,
+            "FLAC ({flac_size}) should be smaller than PCM WAV ({wav_size})"
+        );
+
+        // Verify fLaC header + STREAMINFO total_samples (36-bit big-endian at bytes 21..26) + non-zero MD5
+        let mut header = [0u8; 42];
+        use std::io::Read;
+        File::open(&flac_path).unwrap().read_exact(&mut header).unwrap();
+        assert_eq!(&header[0..4], b"fLaC");
+        assert_eq!(header[4] & 0x7f, 0); // STREAMINFO metadata block type = 0
+        let decoded_total_samples: u64 = (((header[21] & 0x0f) as u64) << 32)
+            | ((header[22] as u64) << 24)
+            | ((header[23] as u64) << 16)
+            | ((header[24] as u64) << 8)
+            | (header[25] as u64);
+        assert_eq!(decoded_total_samples, total_samples);
+        assert!(
+            header[26..42].iter().any(|&b| b != 0),
+            "STREAMINFO MD5 digest must be populated"
+        );
     }
 }

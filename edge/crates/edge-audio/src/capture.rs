@@ -4,11 +4,235 @@
 //!   explicitly excluding own process PID to prevent acoustic feedback/echo
 //! - Windows WASAPI Loopback (`wasapi` crate, compiled under `#[cfg(target_os = "windows")]`)
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::{AudioError, AudioResult};
+
+/// Default lock-free PCM ring buffer capacity in `f32` samples (131,072 samples = 512 KiB,
+/// ~1.36s at 48 kHz stereo or ~2.73s at 48 kHz mono).
+pub const DEFAULT_PCM_RING_CAPACITY: usize = 131_072;
+
+struct PcmRingInner {
+    slots: Box<[AtomicU32]>,
+    mask: usize,
+    head: AtomicUsize, // producer write index (monotonic wrapping)
+    tail: AtomicUsize, // consumer read index (monotonic wrapping)
+    dropped_samples: AtomicU64,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+/// Lock-free, allocation-free SPSC ring buffer for real-time audio callbacks.
+/// Stores `f32` samples via `AtomicU32` bit representation (zero `unsafe`, zero mutexes).
+pub struct PcmRingBuffer;
+
+impl PcmRingBuffer {
+    pub fn split(min_capacity: usize) -> (PcmRingProducer, PcmRingConsumer) {
+        let cap = min_capacity.max(1024).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(AtomicU32::new(0));
+        }
+        let inner = Arc::new(PcmRingInner {
+            slots: slots.into_boxed_slice(),
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            dropped_samples: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        (
+            PcmRingProducer {
+                inner: Arc::clone(&inner),
+            },
+            PcmRingConsumer { inner },
+        )
+    }
+}
+
+/// Real-time audio callback producer half of `PcmRingBuffer` (zero heap allocations, wait-free).
+pub struct PcmRingProducer {
+    inner: Arc<PcmRingInner>,
+}
+
+impl PcmRingProducer {
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.slots.len()
+    }
+
+    #[inline]
+    pub fn dropped_samples(&self) -> u64 {
+        self.inner.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    /// Pushes `f32` samples without allocating or blocking. Drops tail overflow if consumer stalls.
+    pub fn push_f32(&self, samples: &[f32]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let cap = self.inner.slots.len();
+        let head = self.inner.head.load(Ordering::Relaxed);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let avail = cap.saturating_sub(used);
+        let to_write = samples.len().min(avail);
+        if to_write < samples.len() {
+            self.inner
+                .dropped_samples
+                .fetch_add((samples.len() - to_write) as u64, Ordering::Relaxed);
+        }
+        if to_write == 0 {
+            return 0;
+        }
+        let mask = self.inner.mask;
+        for (i, &s) in samples[..to_write].iter().enumerate() {
+            let idx = head.wrapping_add(i) & mask;
+            self.inner.slots[idx].store(s.to_bits(), Ordering::Relaxed);
+        }
+        self.inner
+            .head
+            .store(head.wrapping_add(to_write), Ordering::Release);
+        self.inner.notify.notify_one();
+        to_write
+    }
+
+    /// Converts and pushes `i16` samples directly into the ring buffer with zero heap allocation.
+    pub fn push_i16(&self, samples: &[i16]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let cap = self.inner.slots.len();
+        let head = self.inner.head.load(Ordering::Relaxed);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let avail = cap.saturating_sub(used);
+        let to_write = samples.len().min(avail);
+        if to_write < samples.len() {
+            self.inner
+                .dropped_samples
+                .fetch_add((samples.len() - to_write) as u64, Ordering::Relaxed);
+        }
+        if to_write == 0 {
+            return 0;
+        }
+        let mask = self.inner.mask;
+        for (i, &s) in samples[..to_write].iter().enumerate() {
+            let idx = head.wrapping_add(i) & mask;
+            self.inner.slots[idx].store((s as f32 / 32768.0).to_bits(), Ordering::Relaxed);
+        }
+        self.inner
+            .head
+            .store(head.wrapping_add(to_write), Ordering::Release);
+        self.inner.notify.notify_one();
+        to_write
+    }
+
+    /// Converts and pushes `u16` samples directly into the ring buffer with zero heap allocation.
+    pub fn push_u16(&self, samples: &[u16]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let cap = self.inner.slots.len();
+        let head = self.inner.head.load(Ordering::Relaxed);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let avail = cap.saturating_sub(used);
+        let to_write = samples.len().min(avail);
+        if to_write < samples.len() {
+            self.inner
+                .dropped_samples
+                .fetch_add((samples.len() - to_write) as u64, Ordering::Relaxed);
+        }
+        if to_write == 0 {
+            return 0;
+        }
+        let mask = self.inner.mask;
+        for (i, &s) in samples[..to_write].iter().enumerate() {
+            let idx = head.wrapping_add(i) & mask;
+            self.inner.slots[idx].store(((s as f32 - 32768.0) / 32768.0).to_bits(), Ordering::Relaxed);
+        }
+        self.inner
+            .head
+            .store(head.wrapping_add(to_write), Ordering::Release);
+        self.inner.notify.notify_one();
+        to_write
+    }
+
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+}
+
+impl Drop for PcmRingProducer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Async consumer half of `PcmRingBuffer`.
+pub struct PcmRingConsumer {
+    inner: Arc<PcmRingInner>,
+}
+
+impl PcmRingConsumer {
+    #[inline]
+    pub fn dropped_samples(&self) -> u64 {
+        self.inner.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    /// Drains up to `max_samples` into reusable `dst` (clears `dst` first).
+    pub fn pop_into(&self, dst: &mut Vec<f32>, max_samples: usize) -> usize {
+        dst.clear();
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let head = self.inner.head.load(Ordering::Acquire);
+        let avail = head.wrapping_sub(tail);
+        let to_read = avail.min(max_samples);
+        if to_read == 0 {
+            return 0;
+        }
+        dst.reserve(to_read);
+        let mask = self.inner.mask;
+        for i in 0..to_read {
+            let idx = tail.wrapping_add(i) & mask;
+            let bits = self.inner.slots[idx].load(Ordering::Relaxed);
+            dst.push(f32::from_bits(bits));
+        }
+        self.inner
+            .tail
+            .store(tail.wrapping_add(to_read), Ordering::Release);
+        to_read
+    }
+
+    /// Asynchronously waits for PCM samples and drains up to `max_samples` into `dst`.
+    /// Returns `false` only after the producer has closed AND all buffered samples are drained.
+    pub async fn wait_and_pop(&self, dst: &mut Vec<f32>, max_samples: usize) -> bool {
+        loop {
+            if self.pop_into(dst, max_samples) > 0 {
+                return true;
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return self.pop_into(dst, max_samples) > 0;
+            }
+            let notified = self.inner.notify.notified();
+            // Re-check after registering notification to avoid missed wakeups.
+            if self.pop_into(dst, max_samples) > 0 {
+                return true;
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return self.pop_into(dst, max_samples) > 0;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +310,115 @@ pub struct MicCaptureStream {
 }
 
 impl MicCaptureStream {
+    /// Starts microphone capture writing directly into a lock-free `PcmRingProducer`
+    /// with zero heap allocations inside the real-time audio callback.
+    pub fn start_ringbuf(
+        device_name: Option<String>,
+        producer: PcmRingProducer,
+    ) -> AudioResult<Self> {
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<AudioResult<(u32, u16)>>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        std::thread::Builder::new()
+            .name("fdbase-cpal-mic".to_string())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let device = if let Some(ref wanted) = device_name {
+                    host.input_devices()
+                        .ok()
+                        .and_then(|mut it| {
+                            it.find(|d| d.name().ok().as_deref() == Some(wanted.as_str()))
+                        })
+                        .or_else(|| host.default_input_device())
+                } else {
+                    host.default_input_device()
+                };
+
+                let Some(device) = device else {
+                    let _ = init_tx.send(Err(AudioError::Device(
+                        "no default audio input device found".into(),
+                    )));
+                    return;
+                };
+
+                let config = match device.default_input_config() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(AudioError::Device(format!(
+                            "default input config failed: {e}"
+                        ))));
+                        return;
+                    }
+                };
+                let sample_rate = config.sample_rate().0;
+                let channels = config.channels();
+
+                let stream_res = match config.sample_format() {
+                    cpal::SampleFormat::F32 => device.build_input_stream(
+                        &config.into(),
+                        move |data: &[f32], _| {
+                            let _ = producer.push_f32(data);
+                        },
+                        |err| tracing::warn!(%err, "cpal f32 input stream error"),
+                        None,
+                    ),
+                    cpal::SampleFormat::I16 => device.build_input_stream(
+                        &config.into(),
+                        move |data: &[i16], _| {
+                            let _ = producer.push_i16(data);
+                        },
+                        |err| tracing::warn!(%err, "cpal i16 input stream error"),
+                        None,
+                    ),
+                    cpal::SampleFormat::U16 => device.build_input_stream(
+                        &config.into(),
+                        move |data: &[u16], _| {
+                            let _ = producer.push_u16(data);
+                        },
+                        |err| tracing::warn!(%err, "cpal u16 input stream error"),
+                        None,
+                    ),
+                    other => {
+                        let _ = init_tx.send(Err(AudioError::Device(format!(
+                            "unsupported cpal sample format: {other:?}"
+                        ))));
+                        return;
+                    }
+                };
+
+                let stream = match stream_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(AudioError::Capture(format!(
+                            "failed building input stream: {e}"
+                        ))));
+                        return;
+                    }
+                };
+                if let Err(e) = stream.play() {
+                    let _ = init_tx.send(Err(AudioError::Capture(format!(
+                        "failed starting input stream: {e}"
+                    ))));
+                    return;
+                }
+                let _ = init_tx.send(Ok((sample_rate, channels)));
+                // Hold stream alive until stop signal arrives; dropping stream drops `producer` and closes ring.
+                let _ = stop_rx.recv();
+                drop(stream);
+            })
+            .map_err(|e| AudioError::Capture(format!("failed spawning cpal thread: {e}")))?;
+
+        let (sample_rate, channels) = init_rx
+            .recv()
+            .map_err(|_| AudioError::Capture("cpal capture thread exited unexpectedly".into()))??;
+
+        Ok(Self {
+            stop_tx: Some(stop_tx),
+            sample_rate,
+            channels,
+        })
+    }
+
     pub fn start(
         device_name: Option<String>,
         pcm_tx: mpsc::Sender<Vec<f32>>,
@@ -273,6 +606,98 @@ pub mod windows_wasapi_loopback {
     }
 
     impl WasapiLoopbackStream {
+        pub fn start_ringbuf(producer: crate::capture::PcmRingProducer) -> AudioResult<Self> {
+            let (init_tx, init_rx) = std::sync::mpsc::channel::<AudioResult<(u32, u16)>>();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+            std::thread::Builder::new()
+                .name("fdbase-wasapi-loopback".to_string())
+                .spawn(move || {
+                    let res = (|| -> AudioResult<()> {
+                        wasapi::initialize_mta()
+                            .ok()
+                            .map_err(|e| AudioError::Capture(format!("WASAPI COM init failed: {e:?}")))?;
+                        let enumerator = wasapi::DeviceEnumerator::new()
+                            .map_err(|e| AudioError::Device(format!("WASAPI enumerator failed: {e}")))?;
+                        let device = enumerator
+                            .get_default_device(&wasapi::Direction::Render)
+                            .map_err(|e| AudioError::Device(format!("default render device failed: {e}")))?;
+                        let mut audio_client = device
+                            .get_iaudioclient()
+                            .map_err(|e| AudioError::Capture(format!("IAudioClient failed: {e}")))?;
+                        let desired = wasapi::WaveFormat::new(
+                            32,
+                            32,
+                            &wasapi::SampleType::Float,
+                            48_000,
+                            2,
+                            None,
+                        );
+                        let (def_time, _) = audio_client
+                            .get_device_period()
+                            .map_err(|e| AudioError::Capture(format!("device period failed: {e}")))?;
+                        let mode = wasapi::StreamMode::EventsShared {
+                            autoconvert: true,
+                            buffer_duration_hns: def_time,
+                        };
+                        audio_client
+                            .initialize_client(&desired, &wasapi::Direction::Capture, &mode)
+                            .map_err(|e| AudioError::Capture(format!("WASAPI loopback init failed: {e}")))?;
+                        let h_event = audio_client
+                            .set_get_eventhandle()
+                            .map_err(|e| AudioError::Capture(format!("WASAPI event handle failed: {e}")))?;
+                        let capture_client = audio_client
+                            .get_audiocaptureclient()
+                            .map_err(|e| AudioError::Capture(format!("WASAPI capture client failed: {e}")))?;
+                        audio_client
+                            .start_stream()
+                            .map_err(|e| AudioError::Capture(format!("WASAPI start_stream failed: {e}")))?;
+
+                        let _ = init_tx.send(Ok((48_000, 2)));
+                        let mut sample_queue = std::collections::VecDeque::with_capacity(8192);
+                        let mut scratch_floats = Vec::with_capacity(2048);
+                        loop {
+                            if stop_rx.try_recv().is_ok() {
+                                break;
+                            }
+                            if h_event.wait_for_event(100).is_ok() {
+                                let _ = capture_client.read_from_device_to_deque(&mut sample_queue);
+                                if sample_queue.len() >= 4 {
+                                    let count = sample_queue.len() / 4;
+                                    scratch_floats.clear();
+                                    for _ in 0..count {
+                                        let b = [
+                                            sample_queue.pop_front().unwrap_or(0),
+                                            sample_queue.pop_front().unwrap_or(0),
+                                            sample_queue.pop_front().unwrap_or(0),
+                                            sample_queue.pop_front().unwrap_or(0),
+                                        ];
+                                        scratch_floats.push(f32::from_le_bytes(b));
+                                    }
+                                    let _ = producer.push_f32(&scratch_floats);
+                                }
+                            }
+                        }
+                        let _ = audio_client.stop_stream();
+                        producer.close();
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let _ = init_tx.send(Err(err));
+                    }
+                })
+                .map_err(|e| AudioError::Capture(format!("failed spawning WASAPI thread: {e}")))?;
+
+            let (sample_rate, channels) = init_rx
+                .recv()
+                .map_err(|_| AudioError::Capture("WASAPI loopback thread exited unexpectedly".into()))??;
+            Ok(Self {
+                stop_tx: Some(stop_tx),
+                sample_rate,
+                channels,
+            })
+        }
+
         pub fn start(pcm_tx: mpsc::Sender<Vec<f32>>) -> AudioResult<Self> {
             let (init_tx, init_rx) = std::sync::mpsc::channel::<AudioResult<(u32, u16)>>();
             let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
@@ -374,5 +799,53 @@ pub mod windows_wasapi_loopback {
         fn drop(&mut self) {
             self.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pcm_ring_buffer_lock_free_push_pop_wraparound_and_conversions() {
+        let (prod, cons) = PcmRingBuffer::split(1024);
+        assert_eq!(prod.capacity(), 1024);
+
+        // Push f32, i16, u16 samples across multiple wrap-arounds without allocation
+        let f32_chunk: Vec<f32> = (0..600).map(|i| (i as f32) / 600.0).collect();
+        assert_eq!(prod.push_f32(&f32_chunk), 600);
+
+        let mut dst = Vec::with_capacity(512);
+        assert_eq!(cons.pop_into(&mut dst, 400), 400);
+        assert!((dst[0] - 0.0).abs() < 1e-6);
+        assert!((dst[399] - (399.0 / 600.0)).abs() < 1e-6);
+
+        // Push i16 causing wrap-around past capacity 1024 (200 remain + 700 = 900 <= 1024)
+        let i16_chunk = vec![16384_i16; 700];
+        assert_eq!(prod.push_i16(&i16_chunk), 700);
+        assert_eq!(prod.dropped_samples(), 0);
+
+        // Overflow drops cleanly without blocking
+        let u16_chunk = vec![49152_u16; 300]; // only 124 slots free
+        let pushed = prod.push_u16(&u16_chunk);
+        assert_eq!(pushed, 124);
+        assert_eq!(prod.dropped_samples(), 176);
+
+        // Drain all remaining 1024 samples and verify async wait_and_pop exits on close
+        let mut drained = Vec::new();
+        assert_eq!(cons.pop_into(&mut drained, 2048), 1024);
+        assert!((drained[200] - 0.5).abs() < 1e-4); // 16384 / 32768 = 0.5
+        assert!((drained[900] - 0.5).abs() < 1e-4); // (49152 - 32768) / 32768 = 0.5
+
+        let prod_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            prod.push_f32(&[0.25, -0.5]);
+            prod.close();
+        });
+
+        assert!(cons.wait_and_pop(&mut dst, 64).await);
+        assert_eq!(dst, vec![0.25, -0.5]);
+        assert!(!cons.wait_and_pop(&mut dst, 64).await);
+        prod_task.await.unwrap();
     }
 }

@@ -36,7 +36,9 @@ use zeroize::Zeroizing;
 
 use crate::compute_node::{ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug};
 use crate::credentials::{CredentialStore, atomic_write_private_file, ensure_private_dir};
-use crate::discovery::{discover_local_intelligence, home_dir_fallback, resolve_binary_in_path};
+use crate::discovery::{
+    discover_local_intelligence_with_options, home_dir_fallback, resolve_binary_in_path,
+};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::start_harness_session;
 use crate::harness::types::{
@@ -46,8 +48,8 @@ use crate::lifecycle::{ShutdownController, ShutdownReason};
 use crate::task_executor::{LocalTaskExecutor, LocalTaskRequest};
 use crate::tls::{build_http_client, inspect_server_tls_certificate};
 use crate::watch_folder::{
-    AddWatchFolderInput, BoxFuture, SpaceVfsUploader, UploadPayload, WatchFolderManager,
-    WatchUploader,
+    AddWatchFolderInput, BoxFuture, SpaceVfsUploader, StreamingUploadMeta, UploadPayload,
+    WatchFolderManager, WatchUploader,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -283,10 +285,18 @@ pub struct RespondLocalPermissionRequest {
     pub reason: Option<String>,
 }
 
+struct PooledServerClient {
+    pinned_spki: Option<String>,
+    client: reqwest::Client,
+}
+
 /// Real Space VFS uploader backed by the sidecar's configured servers and credential store.
+/// Pools `reqwest::Client` (TCP keep-alive + TLS session cache) per `server_id` to avoid
+/// reloading the OS TLS trust store on every file upload.
 pub struct ServerBackedWatchUploader {
     servers: Arc<RwLock<Vec<ServerProfile>>>,
     credentials: Arc<dyn CredentialStore>,
+    clients: RwLock<HashMap<String, PooledServerClient>>,
 }
 
 impl ServerBackedWatchUploader {
@@ -297,37 +307,77 @@ impl ServerBackedWatchUploader {
         Self {
             servers,
             credentials,
+            clients: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Returns a pooled `reqwest::Client` for `server_id`, rebuilding only if missing
+    /// or if the server's pinned SPKI fingerprint changed.
+    pub async fn get_or_build_client(
+        &self,
+        server_id: &str,
+        pinned_spki: Option<&str>,
+    ) -> EdgeResult<reqwest::Client> {
+        {
+            let guard = self.clients.read().await;
+            if let Some(entry) = guard.get(server_id)
+                && entry.pinned_spki.as_deref() == pinned_spki
+            {
+                return Ok(entry.client.clone());
+            }
+        }
+        let client = build_http_client(pinned_spki, Duration::from_secs(30), false)?;
+        let mut guard = self.clients.write().await;
+        guard.insert(
+            server_id.to_string(),
+            PooledServerClient {
+                pinned_spki: pinned_spki.map(ToString::to_string),
+                client: client.clone(),
+            },
+        );
+        Ok(client)
+    }
+
+    pub async fn cached_client_count(&self) -> usize {
+        self.clients.read().await.len()
+    }
+
+    async fn resolve_server_uploader(&self, server_id: &str) -> EdgeResult<SpaceVfsUploader> {
+        let profile = {
+            let guard = self.servers.read().await;
+            guard
+                .iter()
+                .find(|s| s.id == server_id)
+                .cloned()
+                .ok_or_else(|| {
+                    EdgeError::WatchFolder(format!(
+                        "target server '{server_id}' is not registered in fdbase-edge"
+                    ))
+                })?
+        };
+        let bearer = self
+            .credentials
+            .get_secret(&format!("server:{}:token", profile.id))?
+            .map(|z| z.as_str().to_string());
+        let client = self
+            .get_or_build_client(&profile.id, profile.pinned_cert_spki_sha256.as_deref())
+            .await?;
+        Ok(SpaceVfsUploader::new(client, profile.url, bearer))
     }
 }
 
 impl WatchUploader for ServerBackedWatchUploader {
     fn upload<'a>(&'a self, payload: UploadPayload) -> BoxFuture<'a, EdgeResult<()>> {
         Box::pin(async move {
-            let profile = {
-                let guard = self.servers.read().await;
-                guard
-                    .iter()
-                    .find(|s| s.id == payload.server_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        EdgeError::WatchFolder(format!(
-                            "target server '{}' is not registered in fdbase-edge",
-                            payload.server_id
-                        ))
-                    })?
-            };
-            let bearer = self
-                .credentials
-                .get_secret(&format!("server:{}:token", profile.id))?
-                .map(|z| z.as_str().to_string());
-            let client = build_http_client(
-                profile.pinned_cert_spki_sha256.as_deref(),
-                Duration::from_secs(30),
-                false,
-            )?;
-            let uploader = SpaceVfsUploader::new(client, profile.url, bearer);
+            let uploader = self.resolve_server_uploader(&payload.server_id).await?;
             uploader.upload(payload).await
+        })
+    }
+
+    fn upload_file<'a>(&'a self, meta: StreamingUploadMeta) -> BoxFuture<'a, EdgeResult<()>> {
+        Box::pin(async move {
+            let uploader = self.resolve_server_uploader(&meta.server_id).await?;
+            uploader.upload_file(meta).await
         })
     }
 }
@@ -875,8 +925,25 @@ async fn handle_execute_task(
     }
 }
 
-async fn handle_discover() -> impl IntoResponse {
-    let result = discover_local_intelligence().await;
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoverRequest {
+    #[serde(default, alias = "force_refresh")]
+    force_refresh: bool,
+}
+
+async fn handle_discover(
+    Query(query): Query<DiscoverRequest>,
+    body: bytes::Bytes,
+) -> impl IntoResponse {
+    let body_force = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<DiscoverRequest>(&body)
+            .map(|r| r.force_refresh)
+            .unwrap_or(false)
+    };
+    let result = discover_local_intelligence_with_options(query.force_refresh || body_force).await;
     Json(result)
 }
 
@@ -1393,6 +1460,7 @@ pub async fn serve_unix_ipc(
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let _ = http1::Builder::new()
+                        .keep_alive(true)
                         .serve_connection(io, svc)
                         .await;
                 });
@@ -1440,7 +1508,10 @@ pub async fn serve_windows_named_pipe_ipc(
                 let svc = TowerToHyperService::new(router.clone());
                 tokio::spawn(async move {
                     let io = TokioIo::new(server);
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, svc)
+                        .await;
                 });
             }
         }
@@ -1679,5 +1750,37 @@ mod tests {
             shutdown.trigger(ShutdownReason::Manual);
             let _ = server_handle.await;
         }
+    }
+
+    #[tokio::test]
+    async fn server_backed_watch_uploader_pools_http_client_per_server_id() {
+        let dir = tempdir().unwrap();
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
+        let servers = Arc::new(RwLock::new(Vec::new()));
+        let uploader = ServerBackedWatchUploader::new(servers, creds);
+
+        assert_eq!(uploader.cached_client_count().await, 0);
+        let _c1 = uploader.get_or_build_client("srv-a", None).await.unwrap();
+        assert_eq!(uploader.cached_client_count().await, 1);
+
+        // Re-fetching same server_id reuses pooled client (cache size stays 1)
+        let _c1_again = uploader.get_or_build_client("srv-a", None).await.unwrap();
+        assert_eq!(uploader.cached_client_count().await, 1);
+
+        // Second server gets its own pooled client
+        let pin = "ab".repeat(32);
+        let _c2 = uploader
+            .get_or_build_client("srv-b", Some(&pin))
+            .await
+            .unwrap();
+        assert_eq!(uploader.cached_client_count().await, 2);
+
+        // Changing pinned SPKI for srv-b transparently replaces entry without leaking
+        let pin2 = "cd".repeat(32);
+        let _c2_rotated = uploader
+            .get_or_build_client("srv-b", Some(&pin2))
+            .await
+            .unwrap();
+        assert_eq!(uploader.cached_client_count().await, 2);
     }
 }

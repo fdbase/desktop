@@ -12,19 +12,23 @@ pub mod spool;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast};
 use uuid::Uuid;
 
-use crate::capture::{AudioDeviceInfo, CaptureMode, MicCaptureStream, list_audio_devices};
-use crate::dsp::{
-    AudioLevelFrame, MonoResampler, SilenceDetector, TARGET_ASR_SAMPLE_RATE, VadProcessor,
-    compute_rms_dbfs_and_peak, downmix_interleaved_to_mono, f32_to_i16,
+use crate::capture::{
+    AudioDeviceInfo, CaptureMode, DEFAULT_PCM_RING_CAPACITY, MicCaptureStream, PcmRingBuffer,
+    list_audio_devices,
 };
-use crate::recorder::{CrashSafeWavWriter, transcode_wav_to_flac};
+use crate::dsp::{
+    AudioLevelFrame, DEFAULT_LEVEL_EMIT_INTERVAL_MS, LevelAggregator, MonoResampler,
+    SilenceDetector, TARGET_ASR_SAMPLE_RATE, VadProcessor, downmix_interleaved_to_mono_into,
+    f32_to_i16_into,
+};
+use crate::recorder::{CrashSafeWavWriter, transcode_wav_to_flac_file};
 use crate::spool::MeetingAudioSpool;
 
 #[derive(Debug, Error)]
@@ -187,8 +191,8 @@ impl AudioEngine {
         let session_id = format!("cap-{}", Uuid::new_v4().simple());
         let wav_path = self.recordings_dir.join(format!("{session_id}.wav"));
 
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(128);
-        let mic_stream = MicCaptureStream::start(req.device_name.clone(), pcm_tx.clone())?;
+        let (mic_producer, mic_consumer) = PcmRingBuffer::split(DEFAULT_PCM_RING_CAPACITY);
+        let mic_stream = MicCaptureStream::start_ringbuf(req.device_name.clone(), mic_producer)?;
         let src_rate = mic_stream.sample_rate;
         let src_channels = mic_stream.channels as usize;
 
@@ -206,47 +210,83 @@ impl AudioEngine {
         };
 
         #[cfg(target_os = "windows")]
-        let wasapi_loopback = if req.capture_mode == CaptureMode::SystemAndMic {
-            crate::capture::windows_wasapi_loopback::WasapiLoopbackStream::start(pcm_tx.clone()).ok()
+        let (wasapi_loopback, loopback_consumer) = if req.capture_mode == CaptureMode::SystemAndMic {
+            let (lb_prod, lb_cons) = PcmRingBuffer::split(DEFAULT_PCM_RING_CAPACITY);
+            match crate::capture::windows_wasapi_loopback::WasapiLoopbackStream::start_ringbuf(
+                lb_prod,
+            ) {
+                Ok(s) => (Some(s), Some(lb_cons)),
+                Err(_) => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
 
         let mut wav_writer = CrashSafeWavWriter::create(&wav_path, TARGET_ASR_SAMPLE_RATE, 1)?;
         let mut resampler = MonoResampler::new(src_rate, TARGET_ASR_SAMPLE_RATE)?;
         let mut vad = VadProcessor::new();
         let mut silence_detector = SilenceDetector::new(2_500);
+        let mut level_agg =
+            LevelAggregator::new(Duration::from_millis(DEFAULT_LEVEL_EMIT_INTERVAL_MS));
         let level_tx = self.level_tx.clone();
         let sid_worker = session_id.clone();
 
         let worker = tokio::spawn(async move {
-            while let Some(interleaved) = pcm_rx.recv().await {
-                let mono = downmix_interleaved_to_mono(&interleaved, src_channels);
-                let (rms_linear, rms_dbfs, peak_linear) = compute_rms_dbfs_and_peak(&mono);
-                let (consecutive_silent_ms, tcc_permission_suspected) =
-                    silence_detector.observe(&mono, src_rate);
+            let mut raw_buf = Vec::with_capacity(4096);
+            let mut mono_buf = Vec::with_capacity(4096);
+            let mut pcm_i16_buf = Vec::with_capacity(2048);
+            #[cfg(target_os = "windows")]
+            let mut lb_buf = Vec::with_capacity(4096);
+            #[cfg(target_os = "windows")]
+            let mut lb_mono_buf = Vec::with_capacity(2048);
 
-                let mono_16k = resampler.process(&mono).unwrap_or_default();
-                let pcm_i16 = f32_to_i16(&mono_16k);
-                let speech_detected = vad.process_16k_i16(&pcm_i16);
-                if !pcm_i16.is_empty() {
-                    let _ = wav_writer.write_i16_samples(&pcm_i16);
+            while mic_consumer.wait_and_pop(&mut raw_buf, 4096).await {
+                downmix_interleaved_to_mono_into(&raw_buf, src_channels, &mut mono_buf);
+
+                #[cfg(target_os = "windows")]
+                if let Some(ref lb) = loopback_consumer
+                    && lb.pop_into(&mut lb_buf, 4096) > 0
+                {
+                    downmix_interleaved_to_mono_into(&lb_buf, 2, &mut lb_mono_buf);
+                    let mix_len = mono_buf.len().min(lb_mono_buf.len());
+                    for i in 0..mix_len {
+                        mono_buf[i] = (mono_buf[i] + lb_mono_buf[i]).clamp(-1.0, 1.0);
+                    }
                 }
 
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let _ = level_tx.send(AudioLevelFrame {
-                    session_id: sid_worker.clone(),
-                    rms_linear,
-                    rms_dbfs,
-                    peak_linear,
+                let (consecutive_silent_ms, tcc_permission_suspected) =
+                    silence_detector.observe(&mono_buf, src_rate);
+
+                let mono_16k = resampler.process(&mono_buf).unwrap_or_default();
+                f32_to_i16_into(&mono_16k, &mut pcm_i16_buf);
+                let speech_detected = vad.process_16k_i16(&pcm_i16_buf);
+                if !pcm_i16_buf.is_empty() {
+                    let _ = wav_writer.write_i16_samples(&pcm_i16_buf);
+                }
+
+                // Aggregate RMS/peak/VAD frames to ~20 Hz (50ms) before broadcasting over IPC SSE.
+                if let Some(agg) = level_agg.observe(
+                    &mono_buf,
                     speech_detected,
                     consecutive_silent_ms,
                     tcc_permission_suspected,
-                    timestamp_ms: ts,
-                });
+                    Instant::now(),
+                ) {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = level_tx.send(AudioLevelFrame {
+                        session_id: sid_worker.clone(),
+                        rms_linear: agg.rms_linear,
+                        rms_dbfs: agg.rms_dbfs,
+                        peak_linear: agg.peak_linear,
+                        speech_detected: agg.speech_detected,
+                        consecutive_silent_ms: agg.consecutive_silent_ms,
+                        tcc_permission_suspected: agg.tcc_permission_suspected,
+                        timestamp_ms: ts,
+                    });
+                }
             }
 
             let tcc_flag = silence_detector.is_tcc_suspected();
@@ -299,9 +339,12 @@ impl AudioEngine {
             .map_err(|e| AudioError::Capture(format!("audio worker join error: {e}")))??;
 
         let flac_path = if session.encode_flac && size_bytes > 44 {
-            let flac_bytes = transcode_wav_to_flac(&wav_path)?;
             let fp = wav_path.with_extension("flac");
-            std::fs::write(&fp, flac_bytes)?;
+            let wav_src = wav_path.clone();
+            let flac_dst = fp.clone();
+            tokio::task::spawn_blocking(move || transcode_wav_to_flac_file(&wav_src, &flac_dst))
+                .await
+                .map_err(|e| AudioError::Encode(format!("FLAC transcode task panicked: {e}")))??;
             Some(fp.to_string_lossy().to_string())
         } else {
             None

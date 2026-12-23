@@ -4,6 +4,8 @@
 //! - `SilenceDetector` (all-zero PCM silence detection triggering macOS TCC permission warning)
 //! - RMS linear / dBFS / peak metering
 
+use std::time::{Duration, Instant};
+
 use earshot::{VoiceActivityDetector, VoiceActivityProfile};
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,8 @@ use crate::{AudioError, AudioResult};
 pub const TARGET_ASR_SAMPLE_RATE: u32 = 16_000;
 /// 20ms frame at 16 kHz = 320 samples (valid `earshot` 16 kHz frame size).
 pub const VAD_FRAME_SAMPLES_16K: usize = 320;
+/// Default real-time audio level broadcast interval (~20 Hz).
+pub const DEFAULT_LEVEL_EMIT_INTERVAL_MS: u64 = 50;
 
 /// Real-time audio level + VAD + TCC silence telemetry broadcast over IPC SSE.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,27 +56,139 @@ pub fn compute_rms_dbfs_and_peak(samples: &[f32]) -> (f32, f32, f32) {
     (rms, dbfs, peak)
 }
 
-/// Downmixes interleaved multi-channel f32 audio into mono.
-pub fn downmix_interleaved_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
+/// Downmixes interleaved multi-channel f32 audio into mono, reusing caller-owned `dst`.
+pub fn downmix_interleaved_to_mono_into(interleaved: &[f32], channels: usize, dst: &mut Vec<f32>) {
+    dst.clear();
     if channels <= 1 {
-        return interleaved.to_vec();
+        dst.extend_from_slice(interleaved);
+        return;
     }
     let frames = interleaved.len() / channels;
-    let mut mono = Vec::with_capacity(frames);
+    dst.reserve(frames);
     let inv = 1.0_f32 / channels as f32;
     for frame in interleaved.chunks_exact(channels) {
         let sum: f32 = frame.iter().copied().sum();
-        mono.push(sum * inv);
+        dst.push(sum * inv);
     }
+}
+
+/// Downmixes interleaved multi-channel f32 audio into mono.
+pub fn downmix_interleaved_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    let mut mono = Vec::with_capacity(if channels <= 1 {
+        interleaved.len()
+    } else {
+        interleaved.len() / channels
+    });
+    downmix_interleaved_to_mono_into(interleaved, channels, &mut mono);
     mono
+}
+
+/// Converts normalized `[-1.0, 1.0]` f32 PCM samples into `i16`, reusing caller-owned `dst`.
+pub fn f32_to_i16_into(samples: &[f32], dst: &mut Vec<i16>) {
+    dst.clear();
+    dst.reserve(samples.len());
+    for &s in samples {
+        dst.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+    }
 }
 
 /// Converts normalized `[-1.0, 1.0]` f32 PCM samples into `i16`.
 pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
-    samples
-        .iter()
-        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-        .collect()
+    let mut out = Vec::with_capacity(samples.len());
+    f32_to_i16_into(samples, &mut out);
+    out
+}
+
+/// Aggregated audio level window emitted at a bounded rate (default 20 Hz / 50 ms).
+#[derive(Debug, Clone, Copy)]
+pub struct AggregatedLevel {
+    pub rms_linear: f32,
+    pub rms_dbfs: f32,
+    pub peak_linear: f32,
+    pub speech_detected: bool,
+    pub consecutive_silent_ms: u64,
+    pub tcc_permission_suspected: bool,
+}
+
+/// Aggregates high-frequency audio callback chunks into fixed-rate (~20 Hz) RMS/peak/VAD windows.
+#[derive(Debug, Clone)]
+pub struct LevelAggregator {
+    interval: Duration,
+    last_emit: Option<Instant>,
+    sum_sq: f64,
+    sample_count: u64,
+    peak: f32,
+    speech_detected: bool,
+    consecutive_silent_ms: u64,
+    tcc_permission_suspected: bool,
+}
+
+impl LevelAggregator {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+            sum_sq: 0.0,
+            sample_count: 0,
+            peak: 0.0,
+            speech_detected: false,
+            consecutive_silent_ms: 0,
+            tcc_permission_suspected: false,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        samples: &[f32],
+        speech_detected: bool,
+        consecutive_silent_ms: u64,
+        tcc_permission_suspected: bool,
+        now: Instant,
+    ) -> Option<AggregatedLevel> {
+        for &s in samples {
+            let a = s.abs();
+            if a > self.peak {
+                self.peak = a;
+            }
+            self.sum_sq += (s as f64) * (s as f64);
+        }
+        self.sample_count = self.sample_count.saturating_add(samples.len() as u64);
+        self.speech_detected |= speech_detected;
+        self.consecutive_silent_ms = consecutive_silent_ms;
+        self.tcc_permission_suspected = tcc_permission_suspected;
+
+        let should_emit = match self.last_emit {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.interval,
+        };
+        if !should_emit {
+            return None;
+        }
+        self.last_emit = Some(now);
+        let rms = if self.sample_count == 0 {
+            0.0
+        } else {
+            (self.sum_sq / self.sample_count as f64).sqrt() as f32
+        };
+        let dbfs = if rms <= 1e-5 {
+            -96.0
+        } else {
+            (20.0 * rms.log10()).clamp(-96.0, 0.0)
+        };
+        let out = AggregatedLevel {
+            rms_linear: rms,
+            rms_dbfs: dbfs,
+            peak_linear: self.peak,
+            speech_detected: self.speech_detected,
+            consecutive_silent_ms: self.consecutive_silent_ms,
+            tcc_permission_suspected: self.tcc_permission_suspected,
+        };
+        self.sum_sq = 0.0;
+        self.sample_count = 0;
+        self.peak = 0.0;
+        self.speech_detected = false;
+        Some(out)
+    }
 }
 
 /// Detects sustained all-zero PCM buffers (the classic symptom on macOS when Screen & System
@@ -265,5 +381,28 @@ mod tests {
         let mut vad = VadProcessor::new();
         let i16_buf = f32_to_i16(&out);
         let _ = vad.process_16k_i16(&i16_buf);
+    }
+
+    #[test]
+    fn level_aggregator_throttles_to_20hz_and_preserves_peak_and_speech() {
+        let mut agg = LevelAggregator::new(Duration::from_millis(DEFAULT_LEVEL_EMIT_INTERVAL_MS));
+        let t0 = Instant::now();
+        let mut emitted = Vec::new();
+        // Simulate 100 callbacks spaced 1ms apart (1000Hz input -> ~20Hz output)
+        for i in 0..100u64 {
+            let amp = if i == 25 { 0.9_f32 } else { 0.1_f32 };
+            let speech = i == 30;
+            let samples = [amp; 16];
+            if let Some(frame) = agg.observe(&samples, speech, 0, false, t0 + Duration::from_millis(i))
+            {
+                emitted.push(frame);
+            }
+        }
+        // Expect 2 frames: t=0ms (initial) and t=50ms (aggregated window covering 1..=50ms)
+        assert_eq!(emitted.len(), 2);
+        assert!((emitted[0].peak_linear - 0.1).abs() < 1e-4);
+        assert!(!emitted[0].speech_detected);
+        assert!((emitted[1].peak_linear - 0.9).abs() < 1e-4);
+        assert!(emitted[1].speech_detected);
     }
 }

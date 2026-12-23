@@ -3,20 +3,61 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::future::join_all;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::RwLock;
 
 use crate::error::{EdgeError, EdgeResult};
 use crate::task_executor::assert_loopback_url;
-use crate::tls::build_http_client;
+use crate::tls::ensure_ring_crypto_provider;
 
 pub const MDNS_FDBASE_SERVICE_TYPE: &str = "_fdbase._tcp.local.";
 pub const DEFAULT_CLI_PROBE_TIMEOUT_MS: u64 = 3_000;
 pub const DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS: u64 = 1_500;
+pub const DEFAULT_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static LOOPBACK_HTTP_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+static DISCOVERY_CACHE: OnceLock<RwLock<Option<(Instant, LocalIntelligenceDiscoveryResult)>>> =
+    OnceLock::new();
+
+fn discovery_cache() -> &'static RwLock<Option<(Instant, LocalIntelligenceDiscoveryResult)>> {
+    DISCOVERY_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Builds a lightweight loopback-only `reqwest::Client` without loading the OS TLS root store.
+pub fn build_loopback_http_client(timeout: Duration) -> EdgeResult<reqwest::Client> {
+    let provider = ensure_ring_crypto_provider();
+    let tls_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| EdgeError::Tls(format!("failed to build loopback rustls config: {e}")))?
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .pool_max_idle_per_host(4)
+        .user_agent(concat!("FDBase-Edge/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| EdgeError::Discovery(format!("failed to build loopback HTTP client: {e}")))
+}
+
+fn shared_loopback_http_client() -> Option<reqwest::Client> {
+    LOOPBACK_HTTP_CLIENT
+        .get_or_init(|| {
+            build_loopback_http_client(Duration::from_millis(DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS))
+                .ok()
+        })
+        .clone()
+}
 
 const SCRUBBED_PROBE_ENV_KEYS: &[&str] = &[
     "DATABASE_URL",
@@ -370,19 +411,10 @@ fn discover_lan_fdbase_services_blocking(
     Ok(list)
 }
 
-/// Resolves an allowlisted binary name directly on `PATH` using filesystem checks only
-/// (zero shell execution, rejects separators and traversal).
-pub fn resolve_binary_in_path(binary_name: &str) -> Option<PathBuf> {
-    if binary_name.is_empty()
-        || binary_name.contains('/')
-        || binary_name.contains('\\')
-        || binary_name.contains("..")
-        || binary_name.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return None;
-    }
-
-    let path_var = std::env::var_os("PATH")?;
+fn collect_path_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
 
     #[cfg(unix)]
@@ -393,7 +425,7 @@ pub fn resolve_binary_in_path(binary_name: &str) -> Option<PathBuf> {
                 dirs.push(p);
             }
         }
-        if let Some(home) = home_dir_fallback() {
+        if let Some(home) = home_dir {
             for rel in [".local/bin", ".cargo/bin", ".bun/bin", "go/bin"] {
                 let p = home.join(rel);
                 if !dirs.contains(&p) {
@@ -401,6 +433,21 @@ pub fn resolve_binary_in_path(binary_name: &str) -> Option<PathBuf> {
                 }
             }
         }
+    }
+    #[cfg(not(unix))]
+    let _ = home_dir;
+
+    dirs
+}
+
+fn resolve_binary_in_dirs(binary_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if binary_name.is_empty()
+        || binary_name.contains('/')
+        || binary_name.contains('\\')
+        || binary_name.contains("..")
+        || binary_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
     }
 
     #[cfg(windows)]
@@ -422,6 +469,14 @@ pub fn resolve_binary_in_path(binary_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Resolves an allowlisted binary name directly on `PATH` using filesystem checks only
+/// (zero shell execution, rejects separators and traversal).
+pub fn resolve_binary_in_path(binary_name: &str) -> Option<PathBuf> {
+    let home = home_dir_fallback();
+    let dirs = collect_path_search_dirs(home.as_deref());
+    resolve_binary_in_dirs(binary_name, &dirs)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -500,46 +555,88 @@ pub fn build_sanitized_env(extra_scrub: &[&str]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Probes all allowlisted local CLI agents on `PATH` and loopback local LLM servers.
-pub async fn discover_local_intelligence() -> LocalIntelligenceDiscoveryResult {
-    let home = home_dir_fallback();
-    let sanitized_env = build_sanitized_env(&[]);
+/// Clears the 60s in-memory discovery cache so the next call probes fresh host state.
+pub async fn invalidate_discovery_cache() {
+    *discovery_cache().write().await = None;
+}
 
-    let mut cli_agents = Vec::with_capacity(LOCAL_CLI_AGENT_SPECS.len());
-    for spec in LOCAL_CLI_AGENT_SPECS {
-        cli_agents.push(probe_single_cli_agent(spec, &sanitized_env, home.as_deref()).await);
+/// Probes all allowlisted local CLI agents on `PATH` and loopback local LLM servers.
+/// Uses a 60s in-memory TTL cache; call `discover_local_intelligence_with_options(true)` to bypass.
+pub async fn discover_local_intelligence() -> LocalIntelligenceDiscoveryResult {
+    discover_local_intelligence_with_options(false).await
+}
+
+/// Probes all allowlisted local CLI agents and loopback LLM servers concurrently via `join_all`,
+/// backed by a 60s in-memory TTL cache (bypassable via `force_refresh = true`).
+pub async fn discover_local_intelligence_with_options(
+    force_refresh: bool,
+) -> LocalIntelligenceDiscoveryResult {
+    if !force_refresh {
+        let guard = discovery_cache().read().await;
+        if let Some((cached_at, ref cached_result)) = *guard
+            && cached_at.elapsed() < DEFAULT_DISCOVERY_CACHE_TTL
+        {
+            return cached_result.clone();
+        }
     }
+
+    let home = home_dir_fallback();
+    let search_dirs = collect_path_search_dirs(home.as_deref());
+    let sanitized_env = build_sanitized_env(&[]);
+    let loopback_client = shared_loopback_http_client();
+
+    let cli_futs = LOCAL_CLI_AGENT_SPECS
+        .iter()
+        .map(|spec| probe_single_cli_agent(spec, &search_dirs, &sanitized_env, home.as_deref()));
+
+    let model_futs = LOCAL_MODEL_SERVER_SPECS.iter().map(|spec| {
+        let client = loopback_client.clone();
+        async move {
+            match client {
+                Some(ref c) => probe_local_model_server(spec, c).await,
+                None => {
+                    let base_url = resolve_local_model_base_url(spec);
+                    let probe_url = format!("{base_url}{}", spec.probe_path);
+                    DiscoveredLocalModelServer {
+                        engine: spec.engine.to_string(),
+                        base_url,
+                        probe_url,
+                        protocol: spec.protocol.to_string(),
+                        status: "unreachable".to_string(),
+                        latency_ms: None,
+                        models: Vec::new(),
+                        model_details: None,
+                    }
+                }
+            }
+        }
+    });
+
+    let (cli_agents, local_models) = tokio::join!(join_all(cli_futs), join_all(model_futs));
     let installed_agents = cli_agents
         .iter()
         .filter(|a| a.available)
         .cloned()
         .collect();
 
-    let mut local_models = Vec::with_capacity(LOCAL_MODEL_SERVER_SPECS.len());
-    if let Ok(client) = build_http_client(
-        None,
-        Duration::from_millis(DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS),
-        true,
-    ) {
-        for spec in LOCAL_MODEL_SERVER_SPECS {
-            local_models.push(probe_local_model_server(spec, &client).await);
-        }
-    }
-
-    LocalIntelligenceDiscoveryResult {
+    let result = LocalIntelligenceDiscoveryResult {
         discovered_at: Utc::now().to_rfc3339(),
         installed_agents,
         cli_agents,
         local_models,
-    }
+    };
+
+    *discovery_cache().write().await = Some((Instant::now(), result.clone()));
+    result
 }
 
 async fn probe_single_cli_agent(
     spec: &LocalCliAgentSpec,
+    search_dirs: &[PathBuf],
     sanitized_env: &HashMap<String, String>,
     home_dir: Option<&Path>,
 ) -> DiscoveredCliAgent {
-    let Some(resolved) = resolve_binary_in_path(spec.binary) else {
+    let Some(resolved) = resolve_binary_in_dirs(spec.binary, search_dirs) else {
         return DiscoveredCliAgent {
             id: spec.id.to_string(),
             display_name: spec.display_name.to_string(),
@@ -617,6 +714,9 @@ async fn detect_auth_ready(
         cmd.args(spec.auth_status_args)
             .env_clear()
             .envs(env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         if let Ok(Ok(status)) = tokio::time::timeout(
             Duration::from_millis(DEFAULT_CLI_PROBE_TIMEOUT_MS),
@@ -818,5 +918,43 @@ mod tests {
         });
         let models = parse_openai_models_list(&openai).unwrap();
         assert_eq!(models, vec!["mlx-community/Llama-3.3-70B"]);
+    }
+
+    #[tokio::test]
+    async fn discover_local_intelligence_runs_concurrently_and_uses_ttl_cache() {
+        invalidate_discovery_cache().await;
+
+        let t_cold = Instant::now();
+        let cold = discover_local_intelligence_with_options(true).await;
+        let cold_elapsed = t_cold.elapsed();
+        assert_eq!(cold.cli_agents.len(), LOCAL_CLI_AGENT_SPECS.len());
+        assert_eq!(cold.local_models.len(), LOCAL_MODEL_SERVER_SPECS.len());
+        // Deterministic spec ordering preserved across concurrent join_all
+        for (got, spec) in cold.cli_agents.iter().zip(LOCAL_CLI_AGENT_SPECS.iter()) {
+            assert_eq!(got.id, spec.id);
+        }
+        for (got, spec) in cold.local_models.iter().zip(LOCAL_MODEL_SERVER_SPECS.iter()) {
+            assert_eq!(got.engine, spec.engine);
+        }
+        // Even cold concurrent discovery should complete well below the old serial worst-case (33s)
+        assert!(
+            cold_elapsed < Duration::from_secs(5),
+            "concurrent cold discovery took too long: {cold_elapsed:?}"
+        );
+
+        // Warm cached lookup must return in sub-10ms with identical cached snapshot
+        let t_warm = Instant::now();
+        let warm = discover_local_intelligence().await;
+        let warm_elapsed = t_warm.elapsed();
+        assert_eq!(warm.discovered_at, cold.discovered_at);
+        assert!(
+            warm_elapsed < Duration::from_millis(50),
+            "cached discovery should be instant, took {warm_elapsed:?}"
+        );
+
+        // Lightweight loopback client builds rapidly without loading OS root CAs
+        let t_client = Instant::now();
+        let _client = build_loopback_http_client(Duration::from_millis(500)).unwrap();
+        assert!(t_client.elapsed() < Duration::from_millis(200));
     }
 }

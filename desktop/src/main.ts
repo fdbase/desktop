@@ -48,6 +48,7 @@ import { DesktopTrayController, type MenuApiLike, type NativeImageLike, type Tra
 
 export const TONE_WINDOW_BG_LIGHT = "#ffffff";
 export const TONE_WINDOW_BG_DARK = "#0a0a0b";
+export const DEFAULT_MAX_ACTIVE_SERVER_VIEWS = 2;
 const TOP_CHROME_HEIGHT = 36;
 const QUICK_CAPTURE_ACCELERATOR = "Alt+Space";
 const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
@@ -146,6 +147,7 @@ export interface FDBaseDesktopAppOptions {
   readonly userDataDir?: string; readonly shellPreloadPath?: string; readonly remotePreloadPath?: string;
   readonly quickCapturePreloadPath?: string; readonly launcherDir?: string; readonly edgeSupervisor?: EdgeSupervisor;
   readonly autoUpdater?: AutoUpdaterLike; readonly disableEdgeSidecar?: boolean; readonly seedDefaultLocalServer?: boolean;
+  readonly maxActiveServerViews?: number;
   readonly fetchFn?: typeof globalThis.fetch;
 }
 
@@ -172,6 +174,7 @@ export class FDBaseDesktopApp {
   private shellView: WebContentsView | null = null;
   private chromeView: WebContentsView | null = null;
   private quickCaptureWindow: BrowserWindow | null = null;
+  private readonly maxActiveServerViews: number;
   private readonly serverViews = new Map<string, WebContentsView>();
   private readonly wcToServerId = new Map<number, string>();
   private activeAttachedView: WebContentsView | null = null;
@@ -180,11 +183,13 @@ export class FDBaseDesktopApp {
   private offlineState: OfflineShellState | null = null;
   private computeSnapshot: ComputeNodeSnapshot = { state: "stopped", enabled: false, maxSlots: 4, activeSlots: 0 };
   private isQuitting = false;
+  private edgeStartupPromise: Promise<void> | null = null;
   private unsubEdge: (() => void)[] = [];
 
   constructor(electron: ElectronRuntimeLike, opts: FDBaseDesktopAppOptions = {}) {
     this.electron = electron;
     this.opts = opts;
+    this.maxActiveServerViews = Math.max(1, Math.floor(opts.maxActiveServerViews ?? DEFAULT_MAX_ACTIVE_SERVER_VIEWS));
     this.userDataDir = opts.userDataDir ?? electron.app.getPath("userData");
     this.statePath = path.join(this.userDataDir, "shell-state.json");
     this.state = this.loadState();
@@ -228,6 +233,8 @@ export class FDBaseDesktopApp {
   }
 
   getEdgeSupervisor(): EdgeSupervisor | null { return this.edgeSupervisor; }
+  getActiveServerViewIds(): string[] { return [...this.serverViews.keys()]; }
+  waitForEdgeStartup(): Promise<void> { return this.edgeStartupPromise ?? Promise.resolve(); }
 
   start(): boolean {
     if (!this.electron.app.requestSingleInstanceLock()) { this.electron.app.quit(); return false; }
@@ -249,41 +256,41 @@ export class FDBaseDesktopApp {
   private async onReady(): Promise<void> {
     this.registerShellProtocol();
     this.registerIpcHandlers();
-    this.installAppMenu();
-    this.trayController.init(this.buildTrayState());
-    this.syncQuickCaptureShortcut();
-
-    if (this.edgeSupervisor) {
-      try {
-        await this.edgeSupervisor.start();
-        this.bindEdgeEvents();
-        await this.syncStateToEdge();
-      } catch (err) {
-        log.error("Failed to start fdbase-edge sidecar:", err);
-      }
-    }
-
     this.electron.nativeTheme?.on?.("updated", () => {
       this.baseWindow?.setBackgroundColor?.(resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors));
       this.pushChromeState();
     });
-
+    // Show first-frame window immediately; boot sidecar & parallel state sync in background.
     this.ensureBaseWindow();
     const active = this.getActiveServer();
-    if (active) await this.activateServerView(active);
-    else this.openShellRoute("/");
-
+    const initialViewReady = active ? this.activateServerView(active) : Promise.resolve(this.openShellRoute("/"));
+    this.installAppMenu();
+    this.trayController.init(this.buildTrayState());
+    this.syncQuickCaptureShortcut();
+    if (this.edgeSupervisor) this.edgeStartupPromise = this.startEdgeSidecarInBackground();
+    await initialViewReady;
     const startupLink = extractFDBDeepLinkFromArgv(process.argv);
     if (startupLink) void this.handleDeepLink(startupLink);
   }
 
+  private async startEdgeSidecarInBackground(): Promise<void> {
+    if (!this.edgeSupervisor || this.isQuitting) return;
+    try {
+      await this.edgeSupervisor.start();
+      if (this.isQuitting) return;
+      this.bindEdgeEvents();
+      await this.syncStateToEdge();
+    } catch (err) { log.error("Failed to start fdbase-edge sidecar:", err); }
+  }
+
   private async syncStateToEdge(): Promise<void> {
     if (!this.edgeSupervisor?.isRunning) return;
-    for (const srv of this.state.servers) {
-      await this.edgeSupervisor.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }).catch(() => {});
-    }
-    await this.edgeSupervisor.setLocalCapabilities(this.state.capabilities).catch(() => {});
-    if (this.state.allowedRoots.length > 0) await this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {});
+    const tasks: Promise<unknown>[] = this.state.servers.map((srv) =>
+      this.edgeSupervisor!.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }).catch(() => {}),
+    );
+    tasks.push(this.edgeSupervisor.setLocalCapabilities(this.state.capabilities).catch(() => {}));
+    if (this.state.allowedRoots.length > 0) tasks.push(this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {}));
+    await Promise.all(tasks);
   }
 
   private bindEdgeEvents(): void {
@@ -514,9 +521,33 @@ export class FDBaseDesktopApp {
     });
   }
 
+  private touchServerView(serverId: string, view: WebContentsView): void { this.serverViews.delete(serverId); this.serverViews.set(serverId, view); }
+
+  private disposeServerView(serverId: string, view: WebContentsView): void {
+    this.serverViews.delete(serverId);
+    const wc = view.webContents as WebContentsLike;
+    if (typeof wc.id === "number") this.wcToServerId.delete(wc.id);
+    if (this.activeAttachedView === view && this.baseWindow && !this.baseWindow.isDestroyed()) {
+      try { this.baseWindow.contentView.removeChildView(view); } catch { /* ignore */ }
+      this.activeAttachedView = null;
+    }
+    try { wc.close?.(); } catch { /* ignore */ }
+  }
+
+  private evictOverflowServerViews(keepServerId?: string): void {
+    for (const [id, view] of [...this.serverViews.entries()]) {
+      if (this.serverViews.size <= this.maxActiveServerViews) break;
+      if (id !== keepServerId && view !== this.activeAttachedView) this.disposeServerView(id, view);
+    }
+  }
+
   private ensureServerView(server: ServerSummary): WebContentsView {
     const existing = this.serverViews.get(server.id);
-    if (existing && !(existing.webContents as WebContentsLike).isDestroyed?.()) return existing;
+    if (existing && !(existing.webContents as WebContentsLike).isDestroyed?.()) {
+      this.touchServerView(server.id, existing);
+      return existing;
+    }
+    if (existing) this.disposeServerView(server.id, existing);
     const partition = serverPartitionForId(server.id);
     const part = this.electron.session?.fromPartition(partition);
     part?.setPermissionRequestHandler?.((_wc, perm, cb, details) => {
@@ -543,6 +574,7 @@ export class FDBaseDesktopApp {
     wc.on("did-navigate-in-page", () => this.pushChromeState());
 
     this.serverViews.set(server.id, view);
+    this.evictOverflowServerViews(server.id);
     void wc.loadURL(server.url);
     return view;
   }
@@ -572,7 +604,9 @@ export class FDBaseDesktopApp {
 
   private async activateServerView(server: ServerSummary): Promise<void> {
     this.offlineState = null;
-    this.attachView(this.ensureServerView(server), "server");
+    const view = this.ensureServerView(server);
+    this.attachView(view, "server");
+    this.evictOverflowServerViews(server.id);
     this.baseWindow?.setTitle(server.alias || server.name);
     this.applyUpdateFeedUrl();
     this.trayController.update(this.buildTrayState());
@@ -1002,7 +1036,7 @@ export class FDBaseDesktopApp {
     if (this.state.activeServerId === serverId) this.state.activeServerId = this.state.servers[0]?.id ?? null;
     this.saveState();
     const view = this.serverViews.get(serverId);
-    if (view) { this.serverViews.delete(serverId); (view.webContents as WebContentsLike).close?.(); }
+    if (view) this.disposeServerView(serverId, view);
     const part = this.electron.session?.fromPartition(serverPartitionForId(serverId));
     part?.setCertificateVerifyProc?.(null);
     await part?.clearStorageData?.().catch(() => {});

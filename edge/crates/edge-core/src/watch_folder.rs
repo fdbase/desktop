@@ -5,18 +5,23 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
+use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
+use bytes::Bytes;
 use chrono::Utc;
 use fastcdc::v2020::FastCDC;
+use futures_util::future::try_join_all;
 use ignore::WalkBuilder;
 use notify::RecursiveMode;
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -27,6 +32,7 @@ use crate::task_executor::{assert_no_traversal_or_control_chars, is_path_within_
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 800;
 pub const DEFAULT_MAX_WATCH_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
 pub const DEFAULT_UPLOAD_PART_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 
 // FastCDC chunking parameters (16 KiB min / 64 KiB avg / 256 KiB max)
 const CDC_MIN_SIZE: u32 = 16 * 1024;
@@ -186,6 +192,77 @@ pub fn fingerprint_bytes_blake3_fastcdc(bytes: &[u8]) -> FileContentFingerprint 
     }
 }
 
+/// Streams a file via `tokio::fs::File` with a bounded 512 KiB sliding buffer to compute
+/// whole-file BLAKE3 + FastCDC chunk hashes identically to `fingerprint_bytes_blake3_fastcdc`
+/// without loading the entire file into memory.
+pub async fn fingerprint_file_streaming(path: &Path) -> EdgeResult<FileContentFingerprint> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let max_size = CDC_MAX_SIZE as usize;
+    let mut buf = vec![0u8; max_size * 2];
+    let mut filled = 0usize;
+    let mut eof = false;
+
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut total_bytes: u64 = 0;
+    let mut chunk_hashes: Vec<String> = Vec::new();
+    let mut single_small_chunk = false;
+
+    loop {
+        while !eof && filled < max_size {
+            let n = file.read(&mut buf[filled..]).await?;
+            if n == 0 {
+                eof = true;
+            } else {
+                filled += n;
+            }
+        }
+
+        if filled == 0 {
+            break;
+        }
+
+        let mut start = 0usize;
+        while (filled - start) >= max_size || (eof && start < filled) {
+            let avail = filled - start;
+            let (_, cut_len) =
+                FastCDC::new(&buf[start..filled], CDC_MIN_SIZE, CDC_AVG_SIZE, CDC_MAX_SIZE)
+                    .cut(0, avail);
+            let len = if cut_len == 0 { avail } else { cut_len };
+            let slice = &buf[start..start + len];
+            whole_hasher.update(slice);
+            total_bytes += len as u64;
+            if eof && start == 0 && len == filled && total_bytes <= CDC_MIN_SIZE as u64 {
+                single_small_chunk = true;
+            } else {
+                chunk_hashes.push(blake3::hash(slice).to_hex().to_string());
+            }
+            start += len;
+        }
+
+        if start > 0 {
+            if start < filled {
+                buf.copy_within(start..filled, 0);
+            }
+            filled -= start;
+        }
+
+        if eof && filled == 0 {
+            break;
+        }
+    }
+
+    let whole_hash = whole_hasher.finalize().to_hex().to_string();
+    if single_small_chunk {
+        chunk_hashes.push(whole_hash.clone());
+    }
+
+    Ok(FileContentFingerprint {
+        blake3_hex: whole_hash,
+        size_bytes: total_bytes,
+        chunk_hashes,
+    })
+}
+
 pub fn detect_mime_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -265,12 +342,63 @@ pub struct WatchFolderSyncResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStatKey {
+    size_bytes: u64,
+    mtime_secs: Option<i64>,
+    mtime_nanos: Option<u32>,
+    file_id: Option<u64>,
+}
+
+fn extract_file_stat_key(meta: &fs::Metadata) -> FileStatKey {
+    let (mtime_secs, mtime_nanos) = match meta.modified() {
+        Ok(ts) => match ts.duration_since(UNIX_EPOCH) {
+            Ok(d) => (Some(d.as_secs() as i64), Some(d.subsec_nanos())),
+            Err(e) => {
+                let d = e.duration();
+                (Some(-(d.as_secs() as i64)), Some(d.subsec_nanos()))
+            }
+        },
+        Err(_) => (None, None),
+    };
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let file_id = None;
+
+    FileStatKey {
+        size_bytes: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        file_id,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub blake3_hex: String,
     pub size_bytes: u64,
     pub chunk_hashes: Vec<String>,
     pub synced_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u64>,
+}
+
+impl ManifestEntry {
+    fn matches_stat(&self, stat: &FileStatKey) -> bool {
+        self.size_bytes == stat.size_bytes
+            && stat.mtime_secs.is_some()
+            && self.mtime_secs == stat.mtime_secs
+            && self.mtime_nanos == stat.mtime_nanos
+            && (stat.file_id.is_none() || self.file_id == stat.file_id)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -295,11 +423,40 @@ pub struct UploadPayload {
     pub bytes: Vec<u8>,
 }
 
+/// Metadata descriptor for streaming chunked file upload directly from disk
+/// without buffering the entire file in memory.
+#[derive(Debug, Clone)]
+pub struct StreamingUploadMeta {
+    pub server_id: String,
+    pub space_slug: String,
+    pub rel_path: String,
+    pub mime_type: String,
+    pub fingerprint: FileContentFingerprint,
+    pub local_path: PathBuf,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Pluggable async uploader abstraction (3-step Space VFS chunked upload or test sink).
 pub trait WatchUploader: Send + Sync {
     fn upload<'a>(&'a self, payload: UploadPayload) -> BoxFuture<'a, EdgeResult<()>>;
+
+    /// Streaming upload reading directly from `meta.local_path` without holding the entire file in RAM.
+    /// Defaults to reading bytes and calling `upload()` for simple in-memory test uploaders.
+    fn upload_file<'a>(&'a self, meta: StreamingUploadMeta) -> BoxFuture<'a, EdgeResult<()>> {
+        Box::pin(async move {
+            let bytes = tokio::fs::read(&meta.local_path).await?;
+            self.upload(UploadPayload {
+                server_id: meta.server_id,
+                space_slug: meta.space_slug,
+                rel_path: meta.rel_path,
+                mime_type: meta.mime_type,
+                fingerprint: meta.fingerprint,
+                bytes,
+            })
+            .await
+        })
+    }
 }
 
 /// 3-step resumable chunked uploader aligned with `server/internal/server/routes_spaces_kb.go`.
@@ -307,6 +464,7 @@ pub struct SpaceVfsUploader {
     client: reqwest::Client,
     server_origin: String,
     bearer_token: Option<String>,
+    concurrency: usize,
 }
 
 impl SpaceVfsUploader {
@@ -315,109 +473,242 @@ impl SpaceVfsUploader {
             client,
             server_origin: server_origin.trim_end_matches('/').to_string(),
             bearer_token,
+            concurrency: DEFAULT_UPLOAD_CONCURRENCY,
         }
+    }
+
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
+        self
+    }
+
+    async fn init_upload(
+        &self,
+        space_slug: &str,
+        rel_path: &str,
+        size_bytes: u64,
+        mime_type: &str,
+        blake3_hex: &str,
+    ) -> EdgeResult<(String, usize)> {
+        let init_url = format!("{}/api/v1/spaces/{space_slug}/uploads/init", self.server_origin);
+        let mut req = self
+            .client
+            .post(&init_url)
+            .header("X-FDBase-Blake3", blake3_hex)
+            .json(&serde_json::json!({
+                "path": rel_path,
+                "size_bytes": size_bytes,
+                "mime_type": mime_type,
+            }));
+        if let Some(ref tok) = self.bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let init_resp = req
+            .send()
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("upload init failed: {e}")))?;
+        if !init_resp.status().is_success() {
+            return Err(EdgeError::WatchFolder(format!(
+                "upload init HTTP {}",
+                init_resp.status()
+            )));
+        }
+        let init_json: serde_json::Value = init_resp
+            .json()
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("invalid upload init JSON: {e}")))?;
+        let upload_id = init_json
+            .get("upload_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| EdgeError::WatchFolder("upload init missing upload_id".into()))?
+            .to_string();
+        let part_size = init_json
+            .get("part_size_bytes")
+            .or_else(|| init_json.get("part_size"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_UPLOAD_PART_BYTES);
+        Ok((upload_id, part_size))
+    }
+
+    async fn complete_upload(&self, space_slug: &str, upload_id: &str) -> EdgeResult<()> {
+        let complete_url = format!(
+            "{}/api/v1/spaces/{space_slug}/uploads/{upload_id}/complete",
+            self.server_origin
+        );
+        let mut c_req = self.client.post(&complete_url);
+        if let Some(ref tok) = self.bearer_token {
+            c_req = c_req.bearer_auth(tok);
+        }
+        let c_resp = c_req
+            .send()
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("upload complete failed: {e}")))?;
+        if !c_resp.status().is_success() {
+            return Err(EdgeError::WatchFolder(format!(
+                "upload complete HTTP {}",
+                c_resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn put_part_bytes(
+        client: &reqwest::Client,
+        server_origin: &str,
+        bearer_token: Option<&str>,
+        space_slug: &str,
+        upload_id: &str,
+        part_num: usize,
+        body: Bytes,
+    ) -> EdgeResult<()> {
+        let part_url = format!(
+            "{server_origin}/api/v1/spaces/{space_slug}/uploads/{upload_id}/parts/{part_num}"
+        );
+        let mut p_req = client
+            .put(&part_url)
+            .header("Content-Type", "application/octet-stream")
+            .body(body);
+        if let Some(tok) = bearer_token {
+            p_req = p_req.bearer_auth(tok);
+        }
+        let p_resp = p_req
+            .send()
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("part {part_num} failed: {e}")))?;
+        if !p_resp.status().is_success() {
+            return Err(EdgeError::WatchFolder(format!(
+                "upload part {part_num} HTTP {}",
+                p_resp.status()
+            )));
+        }
+        Ok(())
     }
 }
 
 impl WatchUploader for SpaceVfsUploader {
     fn upload<'a>(&'a self, payload: UploadPayload) -> BoxFuture<'a, EdgeResult<()>> {
         Box::pin(async move {
-            let init_url = format!(
-                "{}/api/v1/spaces/{}/uploads/init",
-                self.server_origin, payload.space_slug
-            );
-            let mut req = self
-                .client
-                .post(&init_url)
-                .header("X-FDBase-Blake3", &payload.fingerprint.blake3_hex)
-                .json(&serde_json::json!({
-                    "path": payload.rel_path,
-                    "size_bytes": payload.bytes.len(),
-                    "mime_type": payload.mime_type,
-                }));
-            if let Some(ref tok) = self.bearer_token {
-                req = req.bearer_auth(tok);
-            }
-            let init_resp = req
-                .send()
-                .await
-                .map_err(|e| EdgeError::WatchFolder(format!("upload init failed: {e}")))?;
-            if !init_resp.status().is_success() {
-                return Err(EdgeError::WatchFolder(format!(
-                    "upload init HTTP {}",
-                    init_resp.status()
-                )));
-            }
-            let init_json: serde_json::Value = init_resp
-                .json()
-                .await
-                .map_err(|e| EdgeError::WatchFolder(format!("invalid upload init JSON: {e}")))?;
-            let upload_id = init_json
-                .get("upload_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| EdgeError::WatchFolder("upload init missing upload_id".into()))?;
-            let part_size = init_json
-                .get("part_size_bytes")
-                .or_else(|| init_json.get("part_size"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-                .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_UPLOAD_PART_BYTES);
+            let total_len = payload.bytes.len();
+            let (upload_id, part_size) = self
+                .init_upload(
+                    &payload.space_slug,
+                    &payload.rel_path,
+                    total_len as u64,
+                    &payload.mime_type,
+                    &payload.fingerprint.blake3_hex,
+                )
+                .await?;
 
-            let total_parts = if payload.bytes.is_empty() {
+            // Zero-copy slice sharing via `bytes::Bytes` (eliminates per-part `.to_vec()` clones).
+            let shared_bytes = Bytes::from(payload.bytes);
+            let total_parts = if total_len == 0 {
                 1
             } else {
-                payload.bytes.len().div_ceil(part_size)
+                total_len.div_ceil(part_size)
             };
 
-            for part_idx in 0..total_parts {
+            let sem = Arc::new(Semaphore::new(self.concurrency.max(1)));
+            let futs = (0..total_parts).map(|part_idx| {
                 let start = part_idx * part_size;
-                let end = (start + part_size).min(payload.bytes.len());
+                let end = (start + part_size).min(total_len);
                 // FDBase server `/api/v1/spaces/{slug}/uploads/{upload_id}/parts/{part}` is 1-indexed.
                 let part_num = part_idx + 1;
-                let part_url = format!(
-                    "{}/api/v1/spaces/{}/uploads/{}/parts/{}",
-                    self.server_origin, payload.space_slug, upload_id, part_num
-                );
-                let mut p_req = self
-                    .client
-                    .put(&part_url)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(payload.bytes[start..end].to_vec());
-                if let Some(ref tok) = self.bearer_token {
-                    p_req = p_req.bearer_auth(tok);
-                }
-                let p_resp = p_req
-                    .send()
+                let part_slice = shared_bytes.slice(start..end);
+                let sem = Arc::clone(&sem);
+                let client = self.client.clone();
+                let server_origin = self.server_origin.clone();
+                let bearer_token = self.bearer_token.clone();
+                let space_slug = payload.space_slug.clone();
+                let upload_id = upload_id.clone();
+                async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| EdgeError::WatchFolder(format!("upload semaphore closed: {e}")))?;
+                    Self::put_part_bytes(
+                        &client,
+                        &server_origin,
+                        bearer_token.as_deref(),
+                        &space_slug,
+                        &upload_id,
+                        part_num,
+                        part_slice,
+                    )
                     .await
-                    .map_err(|e| EdgeError::WatchFolder(format!("part {part_num} failed: {e}")))?;
-                if !p_resp.status().is_success() {
-                    return Err(EdgeError::WatchFolder(format!(
-                        "upload part {part_num} HTTP {}",
-                        p_resp.status()
-                    )));
                 }
-            }
+            });
+            try_join_all(futs).await?;
 
-            let complete_url = format!(
-                "{}/api/v1/spaces/{}/uploads/{}/complete",
-                self.server_origin, payload.space_slug, upload_id
-            );
-            let mut c_req = self.client.post(&complete_url);
-            if let Some(ref tok) = self.bearer_token {
-                c_req = c_req.bearer_auth(tok);
-            }
-            let c_resp = c_req
-                .send()
-                .await
-                .map_err(|e| EdgeError::WatchFolder(format!("upload complete failed: {e}")))?;
-            if !c_resp.status().is_success() {
-                return Err(EdgeError::WatchFolder(format!(
-                    "upload complete HTTP {}",
-                    c_resp.status()
-                )));
-            }
-            Ok(())
+            self.complete_upload(&payload.space_slug, &upload_id).await
+        })
+    }
+
+    fn upload_file<'a>(&'a self, meta: StreamingUploadMeta) -> BoxFuture<'a, EdgeResult<()>> {
+        Box::pin(async move {
+            let total_len = meta.fingerprint.size_bytes;
+            let (upload_id, part_size) = self
+                .init_upload(
+                    &meta.space_slug,
+                    &meta.rel_path,
+                    total_len,
+                    &meta.mime_type,
+                    &meta.fingerprint.blake3_hex,
+                )
+                .await?;
+
+            let part_size_u64 = part_size as u64;
+            let total_parts = if total_len == 0 {
+                1usize
+            } else {
+                total_len.div_ceil(part_size_u64) as usize
+            };
+
+            // Bounded concurrent streaming part reader: holds at most `concurrency * part_size` in RAM.
+            let sem = Arc::new(Semaphore::new(self.concurrency.max(1)));
+            let futs = (0..total_parts).map(|part_idx| {
+                let offset = (part_idx as u64) * part_size_u64;
+                let part_len = total_len.saturating_sub(offset).min(part_size_u64) as usize;
+                let part_num = part_idx + 1;
+                let sem = Arc::clone(&sem);
+                let client = self.client.clone();
+                let server_origin = self.server_origin.clone();
+                let bearer_token = self.bearer_token.clone();
+                let space_slug = meta.space_slug.clone();
+                let upload_id = upload_id.clone();
+                let local_path = meta.local_path.clone();
+                async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| EdgeError::WatchFolder(format!("upload semaphore closed: {e}")))?;
+                    let body = if part_len == 0 {
+                        Bytes::new()
+                    } else {
+                        let mut file = tokio::fs::File::open(&local_path).await?;
+                        if offset > 0 {
+                            file.seek(SeekFrom::Start(offset)).await?;
+                        }
+                        let mut buf = vec![0u8; part_len];
+                        file.read_exact(&mut buf).await?;
+                        Bytes::from(buf)
+                    };
+                    Self::put_part_bytes(
+                        &client,
+                        &server_origin,
+                        bearer_token.as_deref(),
+                        &space_slug,
+                        &upload_id,
+                        part_num,
+                        body,
+                    )
+                    .await
+                }
+            });
+            try_join_all(futs).await?;
+
+            self.complete_upload(&meta.space_slug, &upload_id).await
         })
     }
 }
@@ -438,6 +729,8 @@ pub struct WatchFolderManager {
     configs: RwLock<Vec<WatchFolderConfig>>,
     watchers: Mutex<HashMap<String, ActiveWatcherHandle>>,
     sync_lock: Mutex<()>,
+    last_sync_bytes_hashed: AtomicU64,
+    last_sync_fast_path_skips: AtomicU64,
 }
 
 impl WatchFolderManager {
@@ -465,7 +758,19 @@ impl WatchFolderManager {
             configs: RwLock::new(loaded),
             watchers: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
+            last_sync_bytes_hashed: AtomicU64::new(0),
+            last_sync_fast_path_skips: AtomicU64::new(0),
         }))
+    }
+
+    /// Bytes read from disk for BLAKE3/FastCDC hashing during the most recent `sync_folder` call.
+    pub fn last_sync_bytes_hashed(&self) -> u64 {
+        self.last_sync_bytes_hashed.load(Ordering::Relaxed)
+    }
+
+    /// Files skipped via `(mtime, size, file_id)` zero-read fast path during the most recent `sync_folder`.
+    pub fn last_sync_fast_path_skips(&self) -> u64 {
+        self.last_sync_fast_path_skips.load(Ordering::Relaxed)
     }
 
     pub async fn list(&self) -> Vec<WatchFolderConfig> {
@@ -677,6 +982,9 @@ impl WatchFolderManager {
         let mut skipped = 0usize;
         let mut failed = 0usize;
         let mut errors = Vec::new();
+        let mut bytes_hashed: u64 = 0;
+        let mut fast_path_skips: u64 = 0;
+        let mut manifest_dirty = false;
 
         let walker = WalkBuilder::new(&real_root)
             .hidden(false) // Let our hardcoded security filter decide on dotfiles deterministically
@@ -732,21 +1040,38 @@ impl WatchFolderManager {
                 .collect::<Vec<_>>()
                 .join("/");
 
-            let bytes = match tokio::fs::read(&real_file).await {
-                Ok(b) => b,
+            // Zero-byte-read fast path: skip unchanged files by (size, mtime, inode/file_id).
+            let stat_key = extract_file_stat_key(&lmeta);
+            if let Some(prev) = manifest.files.get(&rel_posix)
+                && prev.matches_stat(&stat_key)
+            {
+                skipped += 1;
+                fast_path_skips += 1;
+                continue;
+            }
+
+            // Streaming BLAKE3 + FastCDC via `tokio::fs::File` (bounded 512 KiB buffer).
+            let fp = match fingerprint_file_streaming(&real_file).await {
+                Ok(fp) => {
+                    bytes_hashed += fp.size_bytes;
+                    fp
+                }
                 Err(err) => {
                     failed += 1;
                     errors.push(format!("{rel_posix}: {err}"));
                     continue;
                 }
             };
-            let fp = fingerprint_bytes_blake3_fastcdc(&bytes);
 
-            // Incremental dedup against persisted BLAKE3 manifest
-            if let Some(prev) = manifest.files.get(&rel_posix)
+            // Content dedup against persisted BLAKE3 manifest (handles touch / legacy manifest without stat key).
+            if let Some(prev) = manifest.files.get_mut(&rel_posix)
                 && prev.blake3_hex == fp.blake3_hex
                 && prev.size_bytes == fp.size_bytes
             {
+                prev.mtime_secs = stat_key.mtime_secs;
+                prev.mtime_nanos = stat_key.mtime_nanos;
+                prev.file_id = stat_key.file_id;
+                manifest_dirty = true;
                 skipped += 1;
                 continue;
             }
@@ -757,18 +1082,19 @@ impl WatchFolderManager {
                 format!("{}/{rel_posix}", cfg.remote_prefix)
             };
 
-            let payload = UploadPayload {
+            let meta = StreamingUploadMeta {
                 server_id: cfg.server_id.clone(),
                 space_slug: cfg.space_slug.clone(),
                 rel_path: remote_rel,
                 mime_type: detect_mime_type(&real_file).to_string(),
                 fingerprint: fp.clone(),
-                bytes,
+                local_path: real_file,
             };
 
-            match self.uploader.upload(payload).await {
+            match self.uploader.upload_file(meta).await {
                 Ok(()) => {
                     uploaded += 1;
+                    manifest_dirty = true;
                     manifest.files.insert(
                         rel_posix,
                         ManifestEntry {
@@ -776,6 +1102,9 @@ impl WatchFolderManager {
                             size_bytes: fp.size_bytes,
                             chunk_hashes: fp.chunk_hashes,
                             synced_at: Utc::now().to_rfc3339(),
+                            mtime_secs: stat_key.mtime_secs,
+                            mtime_nanos: stat_key.mtime_nanos,
+                            file_id: stat_key.file_id,
                         },
                     );
                 }
@@ -786,8 +1115,15 @@ impl WatchFolderManager {
             }
         }
 
-        manifest.version = 1;
-        self.save_manifest(&cfg.id, &manifest)?;
+        self.last_sync_bytes_hashed
+            .store(bytes_hashed, Ordering::Relaxed);
+        self.last_sync_fast_path_skips
+            .store(fast_path_skips, Ordering::Relaxed);
+
+        if manifest_dirty || !self.manifest_path(&cfg.id).exists() {
+            manifest.version = 1;
+            self.save_manifest(&cfg.id, &manifest)?;
+        }
 
         {
             let mut guard = self.configs.write().await;
@@ -989,5 +1325,165 @@ mod tests {
         fs::write(watch_dir.path().join("README.md"), "# FDBase Notes v2\n").unwrap();
         let r3 = mgr.sync_folder(&folder.id).await.unwrap();
         assert_eq!(r3.uploaded, 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_fingerprint_matches_in_memory_blake3_fastcdc() {
+        let dir = tempdir().unwrap();
+        // Test empty, small (<16KiB), medium (200KiB), and multi-chunk (1.5MiB) files
+        let sizes = [0usize, 128, 16 * 1024, 200 * 1024, 1536 * 1024];
+        for (idx, &len) in sizes.iter().enumerate() {
+            let mut data = vec![0u8; len];
+            // Deterministic pseudo-random pattern so FastCDC finds real content cutpoints
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (idx as u64);
+            for b in &mut data {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (state >> 56) as u8;
+            }
+            let p = dir.path().join(format!("sample-{idx}.bin"));
+            fs::write(&p, &data).unwrap();
+
+            let expected = fingerprint_bytes_blake3_fastcdc(&data);
+            let actual = fingerprint_file_streaming(&p).await.unwrap();
+            assert_eq!(actual, expected, "mismatch for size={len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_folder_zero_byte_read_fast_path_on_unchanged_directory() {
+        let data_dir = tempdir().unwrap();
+        let watch_dir = tempdir().unwrap();
+
+        // Populate 150 files (~1.5 MiB total) to benchmark & verify zero-byte-read fast path
+        let payload = vec![b'X'; 10 * 1024];
+        for i in 0..150 {
+            fs::write(watch_dir.path().join(format!("doc-{i:03}.md")), &payload).unwrap();
+        }
+
+        let uploader = Arc::new(RecordingUploader {
+            uploads: Mutex::new(Vec::new()),
+        });
+        let mgr = WatchFolderManager::open(data_dir.path(), uploader.clone()).unwrap();
+        let folder = mgr
+            .add(AddWatchFolderInput {
+                server_id: "srv-fast".to_string(),
+                local_dir: watch_dir.path().to_string_lossy().to_string(),
+                space_slug: "perf-kb".to_string(),
+                remote_prefix: String::new(),
+                enabled: Some(false),
+            })
+            .await
+            .unwrap();
+
+        // Cold sync hashes & uploads all 150 files
+        let r1 = mgr.sync_folder(&folder.id).await.unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.uploaded, 150);
+        assert_eq!(mgr.last_sync_bytes_hashed(), 150 * 10 * 1024);
+
+        // Warm unchanged sync MUST read 0 bytes via (mtime, size, inode) fast path
+        let started = std::time::Instant::now();
+        let r2 = mgr.sync_folder(&folder.id).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(r2.ok);
+        assert_eq!(r2.uploaded, 0);
+        assert_eq!(mgr.last_sync_bytes_hashed(), 0, "unchanged dir must read 0 bytes");
+        assert_eq!(mgr.last_sync_fast_path_skips(), 150);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "unchanged 150-file sync should be sub-second, took {elapsed:?}"
+        );
+
+        // Mutating 1 file reads & uploads ONLY that 1 file
+        fs::write(watch_dir.path().join("doc-042.md"), b"updated content").unwrap();
+        let r3 = mgr.sync_folder(&folder.id).await.unwrap();
+        assert_eq!(r3.uploaded, 1);
+        assert_eq!(mgr.last_sync_fast_path_skips(), 149);
+        assert_eq!(mgr.last_sync_bytes_hashed(), 15);
+    }
+
+    #[tokio::test]
+    async fn space_vfs_uploader_streaming_multipart_concurrent_upload() {
+        use axum::Router;
+        use axum::extract::{Path as AxumPath, State};
+        use axum::routing::{post, put};
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockState {
+            parts: Mutex<BTreeMap<usize, Vec<u8>>>,
+            completed: AtomicUsize,
+        }
+
+        let state = Arc::new(MockState {
+            parts: Mutex::new(BTreeMap::new()),
+            completed: AtomicUsize::new(0),
+        });
+
+        let app = Router::new()
+            .route(
+                "/api/v1/spaces/{slug}/uploads/init",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "upload_id": "up-stream-1",
+                        "part_size_bytes": 65536
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/spaces/{slug}/uploads/{id}/parts/{part}",
+                put(
+                    |State(st): State<Arc<MockState>>,
+                     AxumPath((_slug, _id, part)): AxumPath<(String, String, usize)>,
+                     body: Bytes| async move {
+                        st.parts.lock().await.insert(part, body.to_vec());
+                        axum::http::StatusCode::OK
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/spaces/{slug}/uploads/{id}/complete",
+                post(|State(st): State<Arc<MockState>>| async move {
+                    st.completed.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "ok": true }))
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 512 KiB + 123 bytes -> 9 parts (64 KiB each, 4-way concurrent streaming)
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("big-stream.bin");
+        let original: Vec<u8> = (0..(512 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+        fs::write(&file_path, &original).unwrap();
+        let fp = fingerprint_file_streaming(&file_path).await.unwrap();
+
+        let client = crate::discovery::build_loopback_http_client(Duration::from_secs(10)).unwrap();
+        let uploader = SpaceVfsUploader::new(client, format!("http://{addr}"), Some("tok".into()));
+        uploader
+            .upload_file(StreamingUploadMeta {
+                server_id: "srv-1".into(),
+                space_slug: "team".into(),
+                rel_path: "big-stream.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                fingerprint: fp,
+                local_path: file_path,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(state.completed.load(Ordering::SeqCst), 1);
+        let parts = state.parts.lock().await;
+        assert_eq!(parts.len(), 9);
+        assert!(parts.contains_key(&1));
+        assert!(parts.contains_key(&9));
+        let reassembled: Vec<u8> = parts.values().flat_map(|v| v.iter().copied()).collect();
+        assert_eq!(reassembled, original);
+
+        srv_handle.abort();
     }
 }
