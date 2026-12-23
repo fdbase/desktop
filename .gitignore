@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+.release-keys/
+*.priv.pem
 
 # Data & runtime mounts
 data/
