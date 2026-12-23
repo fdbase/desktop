@@ -50,13 +50,19 @@ if (fs.existsSync(launcherSrc)) {
   copyDirRecursive(launcherSrc, launcherDest);
 }
 
-// 3. Sync shared editorial brand hero artwork from web/public -> dist/launcher/
-const webPublicDir = path.resolve(desktopRoot, "..", "web", "public");
-for (const assetName of ["brand-hero-light.jpg", "brand-hero-dark.jpg"]) {
-  const srcAsset = path.join(webPublicDir, assetName);
+// 3. Sync shared Tone UI design system CSS & editorial brand hero artwork from web -> dist/launcher/
+const webRoot = path.resolve(desktopRoot, "..", "web");
+const syncedAssets = [
+  [path.join(webRoot, "public", "brand-hero-light.jpg"), "brand-hero-light.jpg"],
+  [path.join(webRoot, "public", "brand-hero-dark.jpg"), "brand-hero-dark.jpg"],
+  [path.join(webRoot, "src", "styles", "tone-tokens.css"), "tone-tokens.css"],
+  [path.join(webRoot, "src", "styles", "tone-theme-override.css"), "tone-theme-override.css"],
+  [path.join(webRoot, "src", "components", "fabric-visuals", "fabric-motion.css"), "fabric-motion.css"],
+];
+for (const [srcAsset, destName] of syncedAssets) {
   if (fs.existsSync(srcAsset)) {
     fs.mkdirSync(launcherDest, { recursive: true });
-    fs.copyFileSync(srcAsset, path.join(launcherDest, assetName));
+    fs.copyFileSync(srcAsset, path.join(launcherDest, destName));
   }
 }
 

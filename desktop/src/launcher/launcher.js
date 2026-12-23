@@ -46,7 +46,14 @@
       pairLinkPlaceholder: "fdb://pair?origin=...",
       connect: "连接工作台",
       connectPairCta: "验证并配对",
-      connecting: "连接中…",
+      connecting: "正在连接…",
+      connectedDone: "已连接，正在进入…",
+      retryConnectCta: "重试连接",
+      ritualTitle: "正在建立安全连接",
+      ritualTitleSuccess: "连接就绪，正在进入工作台",
+      ritualStep0: "校验服务与 TLS 安全通道",
+      ritualStep1: "同步工作台版本与能力",
+      ritualStep2: "载入独立安全会话",
       pairFootHint: "向管理员获取 fdb://pair 链接，粘贴后即可完成证书钉扎与登录",
       errInvalidPairLink: "请输入以 fdb://pair 开头的有效配对链接",
       quickLocalLabel: "连接本机开发服务",
@@ -54,7 +61,7 @@
       probing: "正在探测服务…",
       checkingCert: "正在读取证书指纹…",
       unreachable: "无法连接服务器",
-      errRefused: "连接被拒绝，请确认 FDBase 服务已启动且端口正确",
+      errRefused: "连接被拒绝，请确认服务已启动且端口正确",
       errDns: "域名无法解析，请检查网络连接或服务器拼写",
       errTimeout: "连接超时，请检查网络连通性、代理或防火墙设置",
       errCertSelfSigned: "服务器使用自签 TLS 证书，请核对下方 SPKI 指纹后信任钉扎",
@@ -324,6 +331,13 @@
       connect: "Connect Workspace",
       connectPairCta: "Verify & Pair",
       connecting: "Connecting…",
+      connectedDone: "Connected — Opening…",
+      retryConnectCta: "Retry Connection",
+      ritualTitle: "Connecting to Workspace",
+      ritualTitleSuccess: "Connected — Opening Workspace",
+      ritualStep0: "Verifying endpoint & TLS channel",
+      ritualStep1: "Checking workspace version & capabilities",
+      ritualStep2: "Loading isolated secure session",
       pairFootHint: "Paste an admin fdb://pair link to pin the server certificate and sign in.",
       errInvalidPairLink: "Enter a valid pairing link starting with fdb://pair",
       quickLocalLabel: "Connect local dev server",
@@ -680,6 +694,28 @@
           d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
         });
         break;
+      case "alert-circle":
+        addEl("circle", { cx: "12", cy: "12", r: "10" });
+        addEl("line", { x1: "12", y1: "8", x2: "12", y2: "12" });
+        addEl("line", { x1: "12", y1: "16", x2: "12.01", y2: "16" });
+        break;
+      case "arrow-right":
+        addEl("line", { x1: "5", y1: "12", x2: "19", y2: "12" });
+        addEl("polyline", { points: "12 5 19 12 12 19" });
+        break;
+      case "check":
+        addEl("polyline", { points: "20 6 9 17 4 12", class: "tone-check-path" });
+        break;
+      case "x":
+        addEl("line", { x1: "18", y1: "6", x2: "6", y2: "18" });
+        addEl("line", { x1: "6", y1: "6", x2: "18", y2: "18" });
+        break;
+      case "spinner": {
+        svg.setAttribute("class", "svg-icon tone-spinner");
+        addEl("circle", { cx: "12", cy: "12", r: "9", opacity: "0.24" });
+        addEl("path", { d: "M21 12a9 9 0 0 0-9-9" });
+        break;
+      }
       case "refresh":
         addEl("polyline", { points: "23 4 23 10 17 10" });
         addEl("path", { d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" });
@@ -694,6 +730,9 @@
 
   const shellMain = document.getElementById("shell-main");
   const stagePane = document.getElementById("stage-pane");
+  const brandPanelEl = document.getElementById("brand-panel");
+  const brandFdbaseMark = document.getElementById("brand-fdbase-mark");
+  const cardFdbaseMark = document.getElementById("card-fdbase-mark");
   const brandVersionEl = document.getElementById("brand-version");
   const topbarTitle = document.getElementById("topbar-title");
   const topbarReturnBtn = document.getElementById("topbar-return-btn");
@@ -706,19 +745,30 @@
   const viewOffline = document.getElementById("view-offline");
   const viewPreferences = document.getElementById("view-preferences");
 
+  const connectFormStage = document.getElementById("connect-form-stage");
+  const connectRitualEl = document.getElementById("connect-ritual");
+  const ritualTitleEl = document.getElementById("ritual-title");
+  const ritualHostEl = document.getElementById("ritual-host");
+  const ritualCancelBtn = document.getElementById("ritual-cancel-btn");
+  const ritualStepsEl = document.getElementById("ritual-steps");
+
   const modeSegEl = document.getElementById("launcher-mode-seg");
+  const modeThumbEl = document.getElementById("launcher-mode-thumb");
   const modeUrlBtn = document.getElementById("mode-url-btn");
   const modePairBtn = document.getElementById("mode-pair-btn");
   const connectFieldLabel = document.getElementById("connect-field-label");
+  const connectInputShell = document.getElementById("connect-input-shell");
   const connectInputIcon = document.getElementById("connect-input-icon");
   const urlInput = document.getElementById("server-url");
   const urlClearBtn = document.getElementById("server-url-clear");
   const connectForm = document.getElementById("connect-form");
   const connectBtn = document.getElementById("connect-btn");
+  const connectBtnIcon = document.getElementById("connect-btn-icon");
   const connectBtnLabel = document.getElementById("connect-btn-label");
   const probeStatus = document.getElementById("probe-status");
   const probeDot = document.getElementById("probe-dot");
   const probeText = document.getElementById("probe-text");
+  const probeMeta = document.getElementById("probe-meta");
   const probeDiagnostic = document.getElementById("probe-diagnostic");
   const localSection = document.getElementById("local-section");
   const localSectionLabel = document.getElementById("local-section-label");
@@ -732,6 +782,8 @@
 
   let currentView = "launcher";
   let launcherMode = "url"; // "url" | "pair"
+  let connectBtnStatus = "idle"; // "idle" | "loading" | "success" | "error"
+  let ritualSeq = 0;
   let probeTimer = null;
   let probeSeq = 0;
   let lastProbe = null;
@@ -837,12 +889,45 @@
     return Boolean(imeComposing || (e && (e.isComposing || e.keyCode === 229)));
   }
 
+  const colorSchemeMql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function syncResolvedThemeAttr() {
+    const isDark =
+      currentThemeSource === "dark" ||
+      (currentThemeSource === "system" && Boolean(colorSchemeMql && colorSchemeMql.matches));
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    document.documentElement.classList.toggle("dark", isDark);
+  }
+
   function applyTheme(source) {
     currentThemeSource = source === "light" || source === "dark" ? source : "system";
-    if (currentThemeSource === "system") {
-      document.documentElement.removeAttribute("data-theme");
-    } else {
-      document.documentElement.setAttribute("data-theme", currentThemeSource);
+    try {
+      window.localStorage?.setItem("fdbase_shell_theme", currentThemeSource);
+    } catch {
+      // Ignore storage errors.
+    }
+    syncResolvedThemeAttr();
+  }
+
+  syncResolvedThemeAttr();
+  if (colorSchemeMql && typeof colorSchemeMql.addEventListener === "function") {
+    colorSchemeMql.addEventListener("change", () => {
+      if (currentThemeSource === "system") syncResolvedThemeAttr();
+    });
+  }
+
+  function setBrandStageState(state, hostText) {
+    const markState = state === "probing" || state === "connecting" ? "thinking" : state === "success" ? "success" : "idle";
+    if (brandPanelEl) brandPanelEl.setAttribute("data-state", state || "idle");
+    if (brandFdbaseMark) brandFdbaseMark.setAttribute("data-state", markState);
+    if (cardFdbaseMark) cardFdbaseMark.setAttribute("data-state", markState);
+    if (brandVersionEl) {
+      if (hostText) {
+        brandVersionEl.textContent = hostText;
+      } else {
+        const ver = cachedAppInfo && cachedAppInfo.version ? ` · v${cachedAppInfo.version}` : "";
+        brandVersionEl.textContent = `fdbase-edge${ver}`;
+      }
     }
   }
 
@@ -1238,15 +1323,134 @@
     urlClearBtn.classList.toggle("hidden", !urlInput.value);
   }
 
-  function setConnectBtnBusy(busy) {
+  function triggerShake(el) {
+    if (!el) return;
+    el.classList.remove("is-error-shake");
+    void el.offsetWidth;
+    el.classList.add("is-error-shake");
+  }
+
+  function syncSegmentedThumb() {
+    if (!modeThumbEl || !modeUrlBtn || !modePairBtn || !modeSegEl) return;
+    const activeBtn = launcherMode === "pair" ? modePairBtn : modeUrlBtn;
+    const w = activeBtn.offsetWidth;
+    if (!w) return;
+    const offset = activeBtn.offsetLeft - 3;
+    modeThumbEl.style.width = `${w}px`;
+    modeThumbEl.style.transform = `translateX(${offset}px)`;
+    modeThumbEl.style.opacity = "1";
+  }
+
+  function setConnectBtnStatus(status, opts) {
     const t = tr();
-    connectBtn.disabled = busy;
+    connectBtnStatus = status || "idle";
+    connectBtn.setAttribute("data-status", connectBtnStatus);
+    connectBtn.disabled = connectBtnStatus === "loading" || connectBtnStatus === "success";
     const idleLabel = launcherMode === "pair" ? t.connectPairCta : t.connect;
-    if (connectBtnLabel) {
-      connectBtnLabel.textContent = busy ? t.connecting : idleLabel;
-    } else {
-      connectBtn.textContent = busy ? t.connecting : idleLabel;
+    let nextLabel = idleLabel;
+    let iconKind = launcherMode === "pair" ? "link" : "arrow-right";
+    if (connectBtnStatus === "loading") {
+      nextLabel = t.connecting;
+      iconKind = "spinner";
+    } else if (connectBtnStatus === "success") {
+      nextLabel = t.connectedDone;
+      iconKind = "check";
+    } else if (connectBtnStatus === "error") {
+      nextLabel = t.retryConnectCta;
+      iconKind = "refresh";
+      if (!opts || opts.shake !== false) {
+        triggerShake(connectBtn);
+        triggerShake(connectInputShell);
+      }
     }
+    if (connectBtnIcon) {
+      connectBtnIcon.textContent = "";
+      connectBtnIcon.appendChild(createSvgIcon(iconKind, "sm"));
+    }
+    if (connectBtnLabel) {
+      connectBtnLabel.textContent = nextLabel;
+    } else {
+      connectBtn.textContent = nextLabel;
+    }
+  }
+
+  function setConnectBtnBusy(busy) {
+    setConnectBtnStatus(busy ? "loading" : "idle");
+  }
+
+  function setRitualStepState(idx, state) {
+    if (!ritualStepsEl) return;
+    const item = ritualStepsEl.querySelector(`.ritual-step[data-step="${idx}"]`);
+    if (!item) return;
+    item.setAttribute("data-state", state);
+    const ind = item.querySelector(".ritual-step-indicator");
+    if (!ind) return;
+    ind.textContent = "";
+    if (state === "active") {
+      ind.appendChild(createSvgIcon("spinner", "sm"));
+    } else if (state === "done") {
+      ind.appendChild(createSvgIcon("check", "sm"));
+    } else {
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      ind.appendChild(dot);
+    }
+  }
+
+  function openConnectRitual(hostLabel) {
+    const t = tr();
+    if (!connectFormStage || !connectRitualEl) return ++ritualSeq;
+    const seq = ++ritualSeq;
+    connectFormStage.classList.add("hidden");
+    connectRitualEl.classList.remove("hidden");
+    connectRitualEl.setAttribute("data-state", "connecting");
+    if (ritualTitleEl) ritualTitleEl.textContent = t.ritualTitle;
+    if (ritualHostEl) ritualHostEl.textContent = hostLabel || "";
+    const s0 = document.getElementById("ritual-step-0");
+    const s1 = document.getElementById("ritual-step-1");
+    const s2 = document.getElementById("ritual-step-2");
+    if (s0) s0.textContent = t.ritualStep0;
+    if (s1) s1.textContent = t.ritualStep1;
+    if (s2) s2.textContent = t.ritualStep2;
+    if (ritualCancelBtn) {
+      ritualCancelBtn.textContent = t.cancel;
+      ritualCancelBtn.disabled = false;
+    }
+    setRitualStepState(0, "active");
+    setRitualStepState(1, "pending");
+    setRitualStepState(2, "pending");
+    setBrandStageState("connecting", hostLabel);
+    return seq;
+  }
+
+  function updateConnectRitualStep(stepIdx, successAll) {
+    const t = tr();
+    for (let i = 0; i < 3; i++) {
+      if (successAll || i < stepIdx) setRitualStepState(i, "done");
+      else if (i === stepIdx) setRitualStepState(i, "active");
+      else setRitualStepState(i, "pending");
+    }
+    if (successAll && connectRitualEl) {
+      connectRitualEl.setAttribute("data-state", "success");
+      if (ritualTitleEl) ritualTitleEl.textContent = t.ritualTitleSuccess;
+      if (ritualCancelBtn) ritualCancelBtn.disabled = true;
+      setBrandStageState("success", ritualHostEl ? ritualHostEl.textContent : "");
+    }
+  }
+
+  function closeConnectRitual() {
+    ritualSeq++;
+    if (connectRitualEl) {
+      connectRitualEl.classList.add("hidden");
+      connectRitualEl.setAttribute("data-state", "idle");
+    }
+    if (connectFormStage) connectFormStage.classList.remove("hidden");
+    setBrandStageState("idle");
+    requestAnimationFrame(syncSegmentedThumb);
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function setLauncherMode(mode, opts) {
@@ -1255,10 +1459,8 @@
     const isPair = launcherMode === "pair";
 
     if (modeUrlBtn && modePairBtn) {
-      modeUrlBtn.setAttribute("aria-selected", String(!isPair));
-      modeUrlBtn.setAttribute("aria-pressed", String(!isPair));
-      modePairBtn.setAttribute("aria-selected", String(isPair));
-      modePairBtn.setAttribute("aria-pressed", String(isPair));
+      modeUrlBtn.setAttribute("aria-checked", String(!isPair));
+      modePairBtn.setAttribute("aria-checked", String(isPair));
     }
 
     if (connectFieldLabel) {
@@ -1271,9 +1473,13 @@
 
     urlInput.placeholder = isPair ? t.pairLinkPlaceholder : t.urlPlaceholder;
     urlInput.classList.toggle("is-pair-mode", isPair);
-    if (!connectBtn.disabled) setConnectBtnBusy(false);
+    urlInput.removeAttribute("aria-invalid");
+    if (connectBtnStatus !== "loading" && connectBtnStatus !== "success") {
+      setConnectBtnStatus("idle", { shake: false });
+    }
 
     renderEmptyGuide();
+    requestAnimationFrame(syncSegmentedThumb);
     if (opts && opts.focus) {
       urlInput.focus();
     }
@@ -1326,21 +1532,44 @@
 
   // --- Launcher View ---
 
-  function setProbeState(kind, text) {
+  function setProbeState(kind, text, metaText) {
     if (!text) {
       probeStatus.classList.add("hidden");
+      probeStatus.classList.remove("is-verified", "is-warn");
+      if (probeMeta) {
+        probeMeta.textContent = "";
+        probeMeta.classList.add("hidden");
+      }
+      if (connectRitualEl && connectRitualEl.classList.contains("hidden")) {
+        setBrandStageState("idle");
+      }
       return;
     }
-    probeStatus.classList.remove("hidden");
+    probeStatus.classList.remove("hidden", "is-verified", "is-warn");
+    if (kind === "ok") probeStatus.classList.add("is-verified");
+    else if (kind === "warn") probeStatus.classList.add("is-warn");
     const pulsing = !kind ? " is-pulsing" : "";
     probeDot.className = `dot${kind ? ` ${kind}` : ""}${pulsing}`;
     probeText.textContent = text;
+    if (probeMeta) {
+      if (metaText) {
+        probeMeta.textContent = metaText;
+        probeMeta.classList.remove("hidden");
+      } else {
+        probeMeta.textContent = "";
+        probeMeta.classList.add("hidden");
+      }
+    }
+    if (connectRitualEl && connectRitualEl.classList.contains("hidden")) {
+      setBrandStageState(!kind ? "probing" : kind === "ok" ? "success" : "idle");
+    }
   }
 
   function clearDiagnosticCard() {
     hardBlockedProbe = null;
     probeDiagnostic.textContent = "";
     probeDiagnostic.classList.add("hidden");
+    urlInput.removeAttribute("aria-invalid");
   }
 
   function renderHardBlockedCard(probe) {
@@ -1350,32 +1579,45 @@
     probeDiagnostic.classList.remove("hidden");
 
     const card = document.createElement("div");
-    card.className = "diag-card";
+    card.className = "tone-inline-alert";
+    card.setAttribute("data-tone", "destructive");
+    card.setAttribute("role", "alert");
 
-    const head = document.createElement("div");
-    head.className = "diag-head";
-    const dot = document.createElement("span");
-    dot.className = "dot err";
-    const title = document.createElement("span");
+    const main = document.createElement("div");
+    main.className = "tone-alert-main";
+    const lead = document.createElement("div");
+    lead.className = "tone-alert-lead";
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "tone-alert-icon";
+    iconWrap.appendChild(createSvgIcon("alert-circle"));
+
+    const copy = document.createElement("div");
+    copy.className = "tone-alert-copy";
+    const title = document.createElement("div");
+    title.className = "tone-alert-title";
     title.textContent = t.hardBlockedTitle;
-    head.appendChild(dot);
-    head.appendChild(title);
-    card.appendChild(head);
 
     const curVer = cachedAppInfo && cachedAppInfo.version ? `v${cachedAppInfo.version}` : "";
     const reqVer = probe.hardBlockBelow || probe.minDesktopVersion || "";
     const body = document.createElement("p");
-    body.className = "diag-body";
+    body.className = "tone-alert-body";
     body.textContent = `${t.hardBlockedDesc}${curVer || reqVer ? ` (${curVer ? `${curVer} → ` : ""}>= v${String(reqVer).replace(/^v/i, "")})` : ""}`;
-    card.appendChild(body);
+
+    copy.appendChild(title);
+    copy.appendChild(body);
 
     const st = cachedUpdateState;
     if (st && st.status && st.status !== "idle") {
       const statusP = document.createElement("p");
-      statusP.className = "diag-body";
+      statusP.className = "tone-alert-body";
       statusP.textContent = formatUpdateStatusText(st);
-      card.appendChild(statusP);
+      copy.appendChild(statusP);
     }
+
+    lead.appendChild(iconWrap);
+    lead.appendChild(copy);
+    main.appendChild(lead);
+    card.appendChild(main);
 
     const bar = document.createElement("div");
     bar.className = "diag-actions";
@@ -1433,38 +1675,67 @@
   function renderErrorDiagnosticCard(message, actions) {
     probeDiagnostic.textContent = "";
     probeDiagnostic.classList.remove("hidden");
+    urlInput.setAttribute("aria-invalid", "true");
 
     const card = document.createElement("div");
-    card.className = "diag-card";
+    card.className = "tone-inline-alert";
+    card.setAttribute("data-tone", "destructive");
+    card.setAttribute("role", "alert");
 
-    const head = document.createElement("div");
-    head.className = "diag-head";
-    const dot = document.createElement("span");
-    dot.className = "dot err";
-    const title = document.createElement("span");
+    const main = document.createElement("div");
+    main.className = "tone-alert-main";
+
+    const lead = document.createElement("div");
+    lead.className = "tone-alert-lead";
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "tone-alert-icon";
+    iconWrap.appendChild(createSvgIcon("alert-circle"));
+
+    const copy = document.createElement("div");
+    copy.className = "tone-alert-copy";
+
+    const title = document.createElement("div");
+    title.className = "tone-alert-title";
     title.textContent = tr().unreachable;
-    head.appendChild(dot);
-    head.appendChild(title);
 
     const body = document.createElement("p");
-    body.className = "diag-body";
+    body.className = "tone-alert-body";
     body.textContent = message;
 
-    card.appendChild(head);
-    card.appendChild(body);
+    copy.appendChild(title);
+    copy.appendChild(body);
+    lead.appendChild(iconWrap);
+    lead.appendChild(copy);
+    main.appendChild(lead);
 
-    if (actions && actions.length > 0) {
-      const bar = document.createElement("div");
-      bar.className = "diag-actions";
-      for (const act of actions) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = act.primary ? "compact primary" : "compact";
-        btn.textContent = act.label;
-        btn.addEventListener("click", act.onClick);
-        bar.appendChild(btn);
+    if (actions && actions.length === 1) {
+      const inlineAct = document.createElement("div");
+      inlineAct.className = "tone-alert-inline-actions";
+      const act = actions[0];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = act.primary ? "compact primary" : "compact";
+      btn.textContent = act.label;
+      btn.addEventListener("click", act.onClick);
+      inlineAct.appendChild(btn);
+      main.appendChild(inlineAct);
+      card.appendChild(main);
+    } else {
+      card.appendChild(main);
+      if (actions && actions.length > 1) {
+        const bar = document.createElement("div");
+        bar.className = "diag-actions";
+        for (const act of actions) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = act.primary ? "compact primary" : "compact";
+          btn.textContent = act.label;
+          btn.addEventListener("click", act.onClick);
+          bar.appendChild(btn);
+        }
+        card.appendChild(bar);
       }
-      card.appendChild(bar);
     }
 
     probeDiagnostic.appendChild(card);
@@ -1476,26 +1747,41 @@
     probeDiagnostic.classList.remove("hidden");
 
     const card = document.createElement("div");
-    card.className = "diag-card warn-accent";
+    card.className = "tone-inline-alert";
+    card.setAttribute("data-tone", "warning");
+    card.setAttribute("role", "alert");
 
-    const head = document.createElement("div");
-    head.className = "diag-head";
-    head.appendChild(createSvgIcon("shield"));
-    const title = document.createElement("span");
+    const main = document.createElement("div");
+    main.className = "tone-alert-main";
+    const lead = document.createElement("div");
+    lead.className = "tone-alert-lead";
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "tone-alert-icon";
+    iconWrap.appendChild(createSvgIcon("shield"));
+
+    const copy = document.createElement("div");
+    copy.className = "tone-alert-copy";
+    const title = document.createElement("div");
+    title.className = "tone-alert-title";
     title.textContent = t.certCardTitle;
-    head.appendChild(title);
     if (certInfo.selfSigned) {
+      title.appendChild(document.createTextNode(" "));
       const tag = document.createElement("span");
       tag.className = "badge warn";
       tag.textContent = t.certSelfSignedTag;
-      head.appendChild(tag);
+      title.appendChild(tag);
     }
-    card.appendChild(head);
 
     const desc = document.createElement("p");
-    desc.className = "diag-body";
+    desc.className = "tone-alert-body";
     desc.textContent = certInfo.hostnameMatch === false ? t.certHostnameMismatch : t.certCardDesc;
-    card.appendChild(desc);
+
+    copy.appendChild(title);
+    copy.appendChild(desc);
+    lead.appendChild(iconWrap);
+    lead.appendChild(copy);
+    main.appendChild(lead);
+    card.appendChild(main);
 
     const kv = document.createElement("div");
     kv.className = "diag-kv";
@@ -1640,12 +1926,17 @@
     label.textContent = t.quickLocalLabel;
     left.appendChild(label);
 
+    const right = document.createElement("span");
+    right.className = "quick-local-right";
     const tag = document.createElement("span");
     tag.className = "mono-tag";
     tag.textContent = "127.0.0.1:8080";
+    const arrow = createSvgIcon("arrow-right", "sm quick-local-arrow");
+    right.appendChild(tag);
+    right.appendChild(arrow);
 
     localBtn.appendChild(left);
-    localBtn.appendChild(tag);
+    localBtn.appendChild(right);
     localBtn.addEventListener("click", () => {
       setLauncherMode("url");
       urlInput.value = "http://127.0.0.1:8080";
@@ -1706,10 +1997,17 @@
       mainBtn.addEventListener("click", async () => {
         if (!shellApi) return;
         mainBtn.disabled = true;
-        setProbeState("", t.switching);
+        const seq = openConnectRitual(srv.url.replace(/^https?:\/\//i, ""));
         try {
+          updateConnectRitualStep(1, false);
+          await sleepMs(180);
+          if (seq !== ritualSeq) return;
+          updateConnectRitualStep(2, true);
+          await sleepMs(220);
+          if (seq !== ritualSeq) return;
           await shellApi.switchServer(srv.id);
         } catch (err) {
+          closeConnectRitual();
           setProbeState("err", err instanceof Error ? err.message : t.unreachable);
         } finally {
           mainBtn.disabled = false;
@@ -1930,13 +2228,23 @@
           renderHardBlockedCard(res);
           return res;
         }
-        const parts = [res.brandName || deriveName(res.url, res)];
-        if (res.serverVersion || res.version) parts.push(res.serverVersion || res.version);
-        parts.push(`${res.latencyMs}ms`);
-        if (isSoftSkew(res.versionSkew)) {
-          parts.push(`${t.upgradeRecommended}${res.minDesktopVersion ? ` (>= v${String(res.minDesktopVersion).replace(/^v/i, "")})` : ""}`);
+        const labelText = res.brandName || deriveName(res.url, res);
+        const metaParts = [];
+        if (res.serverVersion || res.version) {
+          const v = String(res.serverVersion || res.version).replace(/^v/i, "");
+          metaParts.push(`v${v}`);
         }
-        setProbeState(isSoftSkew(res.versionSkew) ? "warn" : "ok", parts.join(" · "));
+        if (typeof res.latencyMs === "number") metaParts.push(`${res.latencyMs}ms`);
+        if (isSoftSkew(res.versionSkew)) {
+          setProbeState(
+            "warn",
+            `${labelText} · ${t.upgradeRecommended}${res.minDesktopVersion ? ` (>= v${String(res.minDesktopVersion).replace(/^v/i, "")})` : ""}`,
+            metaParts.join(" · "),
+          );
+        } else {
+          setProbeState("ok", labelText, metaParts.join(" · "));
+        }
+        if (connectBtnStatus === "error") setConnectBtnStatus("idle", { shake: false });
         return res;
       }
 
@@ -2011,25 +2319,29 @@
 
     if (launcherMode === "pair" && !isPairDeepLinkInput(trimmed)) {
       renderErrorDiagnosticCard(t.errInvalidPairLink, []);
+      setConnectBtnStatus("error");
       return;
     }
 
     if (isPairDeepLinkInput(trimmed)) {
       if (typeof shellApi.openPairLink === "function") {
-        setConnectBtnBusy(true);
+        setConnectBtnStatus("loading");
         try {
           const ok = await shellApi.openPairLink(trimmed);
           if (ok) {
+            setConnectBtnStatus("success");
+            await sleepMs(220);
             urlInput.value = "";
             syncClearBtnVisibility();
+            setConnectBtnStatus("idle", { shake: false });
             await initPairView();
           } else {
             renderErrorDiagnosticCard(t.unreachable, []);
+            setConnectBtnStatus("error");
           }
         } catch (err) {
           renderErrorDiagnosticCard(err instanceof Error ? err.message : t.unreachable, []);
-        } finally {
-          setConnectBtnBusy(false);
+          setConnectBtnStatus("error");
         }
       }
       return;
@@ -2038,19 +2350,41 @@
     const normalized = normalizeInputUrl(trimmed);
     if (!normalized) return;
 
-    setConnectBtnBusy(true);
+    let displayHost = normalized.replace(/^https?:\/\//i, "");
+    try {
+      displayHost = new URL(normalized).host;
+    } catch {
+      // Keep fallback.
+    }
+
+    const seq = openConnectRitual(displayHost);
+    setConnectBtnStatus("loading");
     try {
       const probe =
         knownProbe && knownProbe.url === normalized && knownProbe.healthy
           ? knownProbe
           : await runProbe(normalized);
+      if (seq !== ritualSeq) return;
       if (!probe || !probe.reachable || !probe.healthy) {
+        closeConnectRitual();
+        setConnectBtnStatus("error");
         return;
       }
       if (isHardBlockedSkew(probe.versionSkew)) {
+        closeConnectRitual();
         renderHardBlockedCard(probe);
+        setConnectBtnStatus("error", { shake: false });
         return;
       }
+
+      updateConnectRitualStep(1, false);
+      await sleepMs(200);
+      if (seq !== ritualSeq) return;
+
+      updateConnectRitualStep(2, true);
+      setConnectBtnStatus("success");
+      await sleepMs(280);
+      if (seq !== ritualSeq) return;
 
       const existing = savedServers.find((s) => s.url === probe.url);
       if (existing) {
@@ -2065,9 +2399,11 @@
         });
       }
     } catch (err) {
-      renderErrorDiagnosticCard(err instanceof Error ? err.message : tr().unreachable, []);
-    } finally {
-      setConnectBtnBusy(false);
+      if (seq === ritualSeq) {
+        closeConnectRitual();
+        renderErrorDiagnosticCard(err instanceof Error ? err.message : tr().unreachable, []);
+        setConnectBtnStatus("error");
+      }
     }
   }
 
@@ -4417,10 +4753,13 @@
     showOnly(viewLauncher, "launcher");
     pendingDeleteServerId = null;
     selectedServerIdx = -1;
+    closeConnectRitual();
     clearDiagnosticCard();
     setProbeState("", "");
+    setConnectBtnStatus("idle", { shake: false });
     syncClearBtnVisibility();
     await refreshLauncherData();
+    requestAnimationFrame(syncSegmentedThumb);
     urlInput.focus();
   }
 
@@ -4470,6 +4809,18 @@
     });
   }
 
+  if (ritualCancelBtn) {
+    ritualCancelBtn.addEventListener("click", () => {
+      closeConnectRitual();
+      setConnectBtnStatus("idle", { shake: false });
+      urlInput.focus();
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (currentView === "launcher") requestAnimationFrame(syncSegmentedThumb);
+  });
+
   if (urlClearBtn) {
     urlClearBtn.addEventListener("click", () => {
       if (probeTimer !== null) clearTimeout(probeTimer);
@@ -4478,6 +4829,7 @@
       syncClearBtnVisibility();
       setProbeState("", "");
       clearDiagnosticCard();
+      setConnectBtnStatus("idle", { shake: false });
       urlInput.focus();
     });
   }
@@ -4494,6 +4846,12 @@
     const meta = e.metaKey || e.ctrlKey;
 
     if (e.key === "Escape") {
+      if (connectRitualEl && !connectRitualEl.classList.contains("hidden")) {
+        closeConnectRitual();
+        setConnectBtnStatus("idle", { shake: false });
+        urlInput.focus();
+        return;
+      }
       if (pendingDeleteServerId) {
         pendingDeleteServerId = null;
         if (currentView === "launcher") renderServers(savedServers);
@@ -4573,6 +4931,8 @@
   urlInput.addEventListener("input", () => {
     if (probeTimer !== null) clearTimeout(probeTimer);
     syncClearBtnVisibility();
+    if (connectBtnStatus === "error") setConnectBtnStatus("idle", { shake: false });
+    urlInput.removeAttribute("aria-invalid");
     const val = urlInput.value.trim();
     if (!val) {
       lastProbe = null;
@@ -4637,9 +4997,7 @@
         if (appInfo.platform && appInfo.platform !== "darwin") {
           document.body.classList.add("platform-nonmac");
         }
-        if (brandVersionEl && appInfo.version) {
-          brandVersionEl.textContent = `FDBase Desktop · v${appInfo.version}`;
-        }
+        setBrandStageState("idle");
       }
     }
 

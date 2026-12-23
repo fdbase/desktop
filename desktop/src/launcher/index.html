@@ -32,17 +32,14 @@
         background: var(--bg);
         color: var(--ink);
       }
-      .tabular {
-        font-variant-numeric: tabular-nums;
-      }
-      :focus-visible {
-        outline: none;
-        box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary);
-      }
     </style>
+    <link rel="stylesheet" href="/tone-tokens.css" />
+    <link rel="stylesheet" href="/tone-theme-override.css" />
+    <link rel="stylesheet" href="/fabric-motion.css" />
     <link rel="stylesheet" href="/launcher.css" />
+    <script src="/theme-init.js"></script>
   </head>
-  <body>
+  <body data-tone-density="default">
     <header class="shell-topbar" id="shell-topbar">
       <div class="topbar-left">
         <span id="topbar-title" class="topbar-title"></span>
@@ -56,8 +53,8 @@
     </header>
 
     <main id="shell-main">
-      <!-- Split Editorial Brand Panel (shared by Launcher, Pair, Offline) -->
-      <aside class="brand-panel" id="brand-panel" aria-hidden="true">
+      <!-- Left Editorial Brand Panel (aligned 1:1 with FDBase Web LoginBrandPanel + Tone UI v1.3) -->
+      <aside class="brand-panel" id="brand-panel" data-state="idle" aria-hidden="true">
         <img
           class="brand-hero-img brand-hero-light"
           src="/brand-hero-light.jpg"
@@ -72,17 +69,61 @@
         />
         <div class="brand-panel-veil"></div>
 
+        <!-- Subtle Swiss Architectural Drafting Frame & Handshake Pulse Overlay -->
+        <svg
+          class="brand-stage-overlay"
+          viewBox="0 0 680 860"
+          fill="none"
+          preserveAspectRatio="xMidYMid slice"
+          aria-hidden="true"
+        >
+          <g class="brand-reg-marks" stroke="currentColor" stroke-width="1" stroke-linecap="round">
+            <path d="M28 116V104H40" />
+            <path d="M640 104H652V116" />
+            <path d="M28 744V756H40" />
+            <path d="M640 756H652V744" />
+          </g>
+          <g class="brand-pulse-group">
+            <circle class="brand-pulse-ring-1" cx="340" cy="436" r="142" stroke-width="1.25" />
+            <circle class="brand-pulse-ring-2" cx="340" cy="436" r="184" stroke-width="1" stroke-dasharray="4 7" />
+          </g>
+        </svg>
+
         <div class="brand-lockup">
           <div class="brand-tile">
-            <svg class="brand-mark-sm" viewBox="0 0 320 320" fill="none" aria-hidden="true">
+            <svg
+              id="brand-fdbase-mark"
+              class="fdbase-mark"
+              data-state="idle"
+              viewBox="0 0 320 320"
+              fill="none"
+              aria-hidden="true"
+            >
               <g transform="translate(-96 -96)">
                 <path
+                  class="fdb-outer"
                   d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
                   fill="currentColor"
                 />
                 <path
+                  class="fdb-outline fdb-mark-outline-draw"
+                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                  stroke="currentColor"
+                  stroke-width="6"
+                  stroke-linejoin="round"
+                  opacity="0.28"
+                />
+                <path
+                  class="fdb-orbit"
+                  d="M 246 352 A 106 106 0 0 1 352 246"
+                  stroke="var(--tone-accent-solid)"
+                  stroke-width="12"
+                  stroke-linecap="round"
+                />
+                <path
+                  class="fdb-core fdb-mark-core-breathe"
                   d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                  fill="var(--brand-accent)"
+                  fill="var(--tone-accent-solid)"
                 />
               </g>
             </svg>
@@ -91,7 +132,10 @@
         </div>
 
         <div class="brand-foot">
-          <span id="brand-version" class="brand-meta tabular">FDBase Desktop</span>
+          <div class="brand-status-pill tone-glass-media" id="brand-status-pill">
+            <span class="brand-status-dot" id="brand-status-dot"></span>
+            <span id="brand-version" class="brand-meta tabular">FDBase Desktop</span>
+          </div>
         </div>
       </aside>
 
@@ -99,120 +143,348 @@
       <div class="stage-pane" id="stage-pane">
         <div class="stage-center">
           <div class="mobile-brand-lockup" aria-hidden="true">
-            <svg class="brand-mark-mobile" viewBox="0 0 320 320" fill="none">
-              <g transform="translate(-96 -96)">
-                <path
-                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                  fill="currentColor"
-                />
-                <path
-                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                  fill="var(--brand-accent)"
-                />
-              </g>
-            </svg>
+            <div class="brand-tile brand-tile-sm">
+              <svg class="fdbase-mark" viewBox="0 0 320 320" fill="none">
+                <g transform="translate(-96 -96)">
+                  <path
+                    d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                    fill="currentColor"
+                  />
+                  <path
+                    class="fdb-mark-core-breathe"
+                    d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                    fill="var(--tone-accent-solid)"
+                  />
+                </g>
+              </svg>
+            </div>
             <span class="brand-wordmark">FDBase</span>
           </div>
 
           <!-- View 1: Launcher -->
           <section id="view-launcher" class="stage" aria-labelledby="launcher-title">
-            <div class="paper-card connect-card">
-              <div class="connect-card-head">
-                <h1 id="launcher-title">连接工作台</h1>
-                <div
-                  id="launcher-mode-seg"
-                  class="segmented"
-                  role="tablist"
-                  aria-label="连接方式"
-                >
-                  <button
-                    id="mode-url-btn"
-                    type="button"
-                    class="seg-btn"
-                    role="tab"
-                    aria-selected="true"
-                    aria-pressed="true"
-                  >
-                    服务器
-                  </button>
-                  <button
-                    id="mode-pair-btn"
-                    type="button"
-                    class="seg-btn"
-                    role="tab"
-                    aria-selected="false"
-                    aria-pressed="false"
-                  >
-                    配对链接
-                  </button>
-                </div>
-              </div>
+            <div class="tone-card connect-card" data-slot="card">
+              <!-- State A: Form Entry -->
+              <div id="connect-form-stage">
+                <div class="connect-card-head">
+                  <div class="connect-title-group">
+                    <div class="connect-title-emblem" aria-hidden="true">
+                      <svg
+                        id="card-fdbase-mark"
+                        class="fdbase-mark"
+                        data-state="idle"
+                        viewBox="0 0 320 320"
+                        fill="none"
+                      >
+                        <g transform="translate(-96 -96)">
+                          <path
+                            d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                            fill="currentColor"
+                          />
+                          <path
+                            class="fdb-orbit"
+                            d="M 246 352 A 106 106 0 0 1 352 246"
+                            stroke="var(--tone-accent-solid)"
+                            stroke-width="12"
+                            stroke-linecap="round"
+                          />
+                          <path
+                            class="fdb-core fdb-mark-core-breathe"
+                            d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                            fill="var(--tone-accent-solid)"
+                          />
+                        </g>
+                      </svg>
+                    </div>
+                    <h1 id="launcher-title">连接工作台</h1>
+                  </div>
 
-              <form id="connect-form" class="connect-form" novalidate>
-                <div class="connect-field">
-                  <label id="connect-field-label" class="field-label" for="server-url">
-                    服务器地址
-                  </label>
-                  <div class="input-shell">
-                    <span id="connect-input-icon" class="input-leading-icon" aria-hidden="true">
-                      <svg
-                        class="svg-icon"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.75"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <circle cx="12" cy="12" r="10" />
-                        <line x1="2" y1="12" x2="22" y2="12" />
-                        <path
-                          d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
-                        />
-                      </svg>
-                    </span>
-                    <input
-                      id="server-url"
-                      type="url"
-                      autocomplete="url"
-                      spellcheck="false"
-                      placeholder="https://fdbase.example.com"
-                    />
+                  <div
+                    id="launcher-mode-seg"
+                    class="tone-seg-track"
+                    role="radiogroup"
+                    aria-label="连接方式"
+                  >
+                    <span
+                      id="launcher-mode-thumb"
+                      class="seg-thumb tone-glass-pill-active"
+                      aria-hidden="true"
+                    ></span>
                     <button
-                      id="server-url-clear"
+                      id="mode-url-btn"
                       type="button"
-                      class="input-clear-btn hidden"
-                      aria-label="清空"
+                      class="tone-seg-item"
+                      role="radio"
+                      aria-checked="true"
                     >
-                      <svg
-                        class="svg-icon sm"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.9"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <line x1="18" y1="6" x2="6" y2="18" />
-                        <line x1="6" y1="6" x2="18" y2="18" />
-                      </svg>
+                      服务器
+                    </button>
+                    <button
+                      id="mode-pair-btn"
+                      type="button"
+                      class="tone-seg-item"
+                      role="radio"
+                      aria-checked="false"
+                    >
+                      配对链接
                     </button>
                   </div>
                 </div>
 
-                <div id="probe-status" class="status-line hidden" aria-live="polite">
-                  <span id="probe-dot" class="dot"></span>
-                  <span id="probe-text" class="tabular"></span>
+                <form id="connect-form" class="connect-form" novalidate>
+                  <div class="connect-field">
+                    <label id="connect-field-label" class="field-label" for="server-url">
+                      服务器地址
+                    </label>
+                    <div id="connect-input-shell" class="input-shell">
+                      <span id="connect-input-icon" class="input-leading-icon" aria-hidden="true">
+                        <svg
+                          class="svg-icon"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.65"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <circle cx="12" cy="12" r="10" />
+                          <line x1="2" y1="12" x2="22" y2="12" />
+                          <path
+                            d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
+                          />
+                        </svg>
+                      </span>
+                      <input
+                        id="server-url"
+                        class="tone-field-surface"
+                        type="url"
+                        autocomplete="url"
+                        spellcheck="false"
+                        placeholder="https://fdbase.example.com"
+                      />
+                      <button
+                        id="server-url-clear"
+                        type="button"
+                        class="input-clear-btn hidden"
+                        aria-label="清空"
+                      >
+                        <svg
+                          class="svg-icon sm"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.75"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <line x1="18" y1="6" x2="6" y2="18" />
+                          <line x1="6" y1="6" x2="18" y2="18" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- Live Probe / Verified Server Chip -->
+                  <div id="probe-status" class="probe-banner hidden" aria-live="polite">
+                    <span id="probe-dot" class="dot"></span>
+                    <span id="probe-text" class="probe-banner-text tabular"></span>
+                    <span id="probe-meta" class="probe-banner-meta tabular hidden"></span>
+                  </div>
+
+                  <!-- Tone UI Inline Alert / TLS Pinning / Version Gate -->
+                  <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
+
+                  <!-- ToneStatefulButton -->
+                  <button
+                    id="connect-btn"
+                    class="primary tone-stateful-btn connect-submit-btn"
+                    data-status="idle"
+                    type="submit"
+                  >
+                    <span id="connect-btn-icon" class="stateful-icon" aria-hidden="true"></span>
+                    <span id="connect-btn-label">连接工作台</span>
+                  </button>
+                </form>
+
+                <div id="empty-guide" class="connect-card-foot hidden"></div>
+              </div>
+
+              <!-- State B: Ceremonial Connection Handshake Ritual -->
+              <div id="connect-ritual" class="connect-ritual hidden" aria-live="polite">
+                <div class="ritual-conduit" aria-hidden="true">
+                  <svg class="ritual-svg" viewBox="0 0 360 88" fill="none">
+                    <!-- Subtle drafting grid ticks -->
+                    <g stroke="var(--tone-border)" stroke-width="1" stroke-linecap="round" opacity="0.8">
+                      <path d="M10 18V10H18" />
+                      <path d="M342 10H350V18" />
+                      <path d="M10 70V78H18" />
+                      <path d="M342 78H350V70" />
+                    </g>
+
+                    <!-- Base link rails -->
+                    <line
+                      x1="68"
+                      y1="44"
+                      x2="152"
+                      y2="44"
+                      stroke="var(--tone-border-strong)"
+                      stroke-width="1.25"
+                    />
+                    <line
+                      x1="208"
+                      y1="44"
+                      x2="292"
+                      y2="44"
+                      stroke="var(--tone-border-strong)"
+                      stroke-width="1.25"
+                    />
+
+                    <!-- Animated Cobalt Handshake Signal Beams -->
+                    <line
+                      class="ritual-beam fabric-beam-flow"
+                      x1="68"
+                      y1="44"
+                      x2="152"
+                      y2="44"
+                      stroke="var(--tone-accent-solid)"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-dasharray="6 10"
+                    />
+                    <line
+                      class="ritual-beam fabric-beam-flow"
+                      x1="208"
+                      y1="44"
+                      x2="292"
+                      y2="44"
+                      stroke="var(--tone-accent-solid)"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-dasharray="6 10"
+                    />
+
+                    <!-- Left Node: Desktop Edge -->
+                    <rect
+                      x="22"
+                      y="22"
+                      width="44"
+                      height="44"
+                      rx="11"
+                      fill="var(--tone-bg-subtle)"
+                      stroke="var(--tone-border-strong)"
+                      stroke-width="1.2"
+                    />
+                    <g
+                      transform="translate(35 35)"
+                      stroke="var(--tone-ink-secondary)"
+                      stroke-width="1.5"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <rect x="1.5" y="2.5" width="15" height="10.5" rx="2" />
+                      <line x1="0" y1="15.5" x2="18" y2="15.5" />
+                    </g>
+
+                    <!-- Center Emblem: Live Triple-Concentric FdbaseMark -->
+                    <circle
+                      class="ritual-center-halo fabric-pulse-ring"
+                      cx="180"
+                      cy="44"
+                      r="26"
+                      stroke="var(--tone-accent-solid)"
+                      stroke-width="1.2"
+                    />
+                    <rect
+                      class="ritual-center-tile"
+                      x="156"
+                      y="20"
+                      width="48"
+                      height="48"
+                      rx="13"
+                      fill="var(--tone-bg-card)"
+                      stroke="var(--tone-border-strong)"
+                      stroke-width="1.2"
+                    />
+                    <g transform="translate(166 30) scale(0.0875)">
+                      <g transform="translate(-96 -96)">
+                        <path
+                          d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                          fill="var(--tone-ink)"
+                        />
+                        <path
+                          class="ritual-mark-orbit fdb-mark-thinking-orbit"
+                          d="M 246 352 A 106 106 0 0 1 352 246"
+                          stroke="var(--tone-accent-solid)"
+                          stroke-width="14"
+                          stroke-linecap="round"
+                        />
+                        <path
+                          class="ritual-mark-core fdb-mark-core-breathe"
+                          d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                          fill="var(--tone-accent-solid)"
+                        />
+                      </g>
+                    </g>
+
+                    <!-- Right Node: Remote Workspace -->
+                    <circle
+                      class="ritual-target-ring fabric-pulse-ring-fast"
+                      cx="316"
+                      cy="44"
+                      r="22"
+                      stroke="var(--tone-accent-solid)"
+                      stroke-width="1.15"
+                    />
+                    <rect
+                      class="ritual-target-tile"
+                      x="294"
+                      y="22"
+                      width="44"
+                      height="44"
+                      rx="11"
+                      fill="var(--tone-bg-subtle)"
+                      stroke="var(--tone-border-strong)"
+                      stroke-width="1.2"
+                    />
+                    <g
+                      transform="translate(307 35)"
+                      stroke="var(--tone-ink-secondary)"
+                      stroke-width="1.5"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <rect x="1.5" y="2" width="15" height="5.5" rx="1.5" />
+                      <rect x="1.5" y="10.5" width="15" height="5.5" rx="1.5" />
+                      <line x1="4.8" y1="4.75" x2="4.85" y2="4.75" />
+                      <line x1="4.8" y1="13.25" x2="4.85" y2="13.25" />
+                    </g>
+                  </svg>
                 </div>
 
-                <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
+                <div class="ritual-header">
+                  <div id="ritual-title" class="ritual-title">正在连接工作台</div>
+                  <div id="ritual-host" class="ritual-host mono"></div>
+                </div>
 
-                <button id="connect-btn" class="primary connect-submit-btn" type="submit">
-                  <span id="connect-btn-label">连接工作台</span>
-                </button>
-              </form>
+                <ol id="ritual-steps" class="ritual-steps">
+                  <li class="ritual-step" data-step="0" data-state="active">
+                    <span class="ritual-step-indicator"></span>
+                    <span id="ritual-step-0" class="ritual-step-label">校验服务与 TLS 安全通道</span>
+                  </li>
+                  <li class="ritual-step" data-step="1" data-state="pending">
+                    <span class="ritual-step-indicator"></span>
+                    <span id="ritual-step-1" class="ritual-step-label">同步工作台版本与能力</span>
+                  </li>
+                  <li class="ritual-step" data-step="2" data-state="pending">
+                    <span class="ritual-step-indicator"></span>
+                    <span id="ritual-step-2" class="ritual-step-label">载入独立安全会话</span>
+                  </li>
+                </ol>
 
-              <div id="empty-guide" class="connect-card-foot hidden"></div>
+                <div class="ritual-actions">
+                  <button id="ritual-cancel-btn" class="ghost" type="button">取消</button>
+                </div>
+              </div>
             </div>
 
             <div id="local-section" class="section-block hidden">
@@ -228,7 +500,7 @@
 
           <!-- View 2: Confirm Pairing -->
           <section id="view-pair" class="stage compact-stage hidden" aria-labelledby="pair-title">
-            <div class="paper-card">
+            <div class="tone-card paper-card" data-slot="card">
               <div class="card-head">
                 <div class="card-icon-badge" aria-hidden="true">
                   <svg
@@ -236,7 +508,7 @@
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    stroke-width="1.8"
+                    stroke-width="1.65"
                     stroke-linecap="round"
                     stroke-linejoin="round"
                   >
@@ -271,7 +543,7 @@
             class="stage compact-stage hidden"
             aria-labelledby="offline-title"
           >
-            <div class="paper-card">
+            <div class="tone-card paper-card" data-slot="card">
               <div class="card-head">
                 <div class="card-icon-badge err" aria-hidden="true">
                   <svg
@@ -279,7 +551,7 @@
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    stroke-width="1.8"
+                    stroke-width="1.65"
                     stroke-linecap="round"
                     stroke-linejoin="round"
                   >

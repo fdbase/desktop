@@ -1052,9 +1052,11 @@ export class FDBaseDesktopApp {
         ...(!res.ok ? { error: `HTTP ${res.status}`, errorCode: `HTTP_${res.status}` } : {}),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const certError = /cert|tls|ssl|self[- ]signed|unable to verify/i.test(msg);
-      const errorCode = certError ? "CERT_SELF_SIGNED" : /ECONNREFUSED/i.test(msg) ? "ECONNREFUSED" : /ENOTFOUND/i.test(msg) ? "ENOTFOUND" : /timeout|abort/i.test(msg) ? "ETIMEDOUT" : undefined;
+      const e = err as { message?: string; code?: string; cause?: { code?: string; message?: string; errors?: Array<{ code?: string; message?: string }> } };
+      const nested = [e?.code, e?.message, e?.cause?.code, e?.cause?.message, ...(e?.cause?.errors ?? []).flatMap((x) => [x?.code, x?.message])].filter(Boolean).join(" ");
+      const msg = e?.cause?.message || (err instanceof Error ? err.message : String(err));
+      const certError = /cert|tls|ssl|self[- ]signed|unable to verify|DEPTH_ZERO_SELF_SIGNED|ERR_TLS/i.test(nested);
+      const errorCode = certError ? "CERT_SELF_SIGNED" : /ECONNREFUSED/i.test(nested) ? "ECONNREFUSED" : /ENOTFOUND|EAI_AGAIN/i.test(nested) ? "ENOTFOUND" : /timeout|abort|ETIMEDOUT/i.test(nested) ? "TIMEOUT" : undefined;
       return { ok: false, reachable: false, healthy: false, url, latencyMs: Date.now() - t0, error: msg, ...(errorCode ? { errorCode } : {}), certError };
     }
   }
