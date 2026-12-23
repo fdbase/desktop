@@ -171,7 +171,7 @@ export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDes
     getCompanionStatus: () => ipc.invoke(C.GET_COMPANION_STATUS) as Promise<CompanionStatus>,
     syncCompanion: (i) => ipc.invoke(C.SYNC_COMPANION, i ?? {}) as Promise<CompanionSyncResult>,
     unsyncCompanion: (t) => ipc.invoke(C.UNSYNC_COMPANION, t) as Promise<CompanionSyncResult>,
-    cacheAndOpenFile: (i) => safe(() => ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<CacheOpenFileResult>),
+    cacheAndOpenFile: (i) => safe(() => { if (i?.sha256 !== undefined && !/^[0-9a-f]{64}$/i.test(String(i.sha256))) throw new Error("[INVALID_INPUT] sha256"); return ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<CacheOpenFileResult>; }),
     getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<FileCacheStats>,
     clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
     getAudioDevices: () => ipc.invoke(C.GET_AUDIO_DEVICES) as Promise<readonly AudioDeviceInfo[]>,

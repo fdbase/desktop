@@ -35,12 +35,12 @@ export interface EdgeSupervisorOptions {
   readonly appVersion: string; readonly dataDir: string; readonly ipcPath?: string; readonly binaryPath?: string;
   readonly fileKeystore?: boolean; readonly strictVersionCheck?: boolean; readonly readyTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number; readonly ipcMaxSockets?: number; readonly audioLevelThrottleMs?: number;
-  readonly localRunEventBatchMs?: number;
+  readonly localRunEventBatchMs?: number; readonly isPackaged?: boolean;
   readonly logger?: { info(m: string, ...a: unknown[]): void; warn(m: string, ...a: unknown[]): void; error(m: string, ...a: unknown[]): void };
 }
 
-export function resolveEdgeBinaryPath(overridePath?: string): string {
-  const envBin = overridePath?.trim() || process.env["FDBASE_EDGE_BIN"]?.trim();
+export function resolveEdgeBinaryPath(overridePath?: string, opts?: { readonly isPackaged?: boolean }): string {
+  const envBin = opts?.isPackaged ? undefined : (overridePath?.trim() || process.env["FDBASE_EDGE_BIN"]?.trim());
   if (envBin) return path.resolve(envBin);
 
   const exeName = process.platform === "win32" ? "fdbase-edge.exe" : "fdbase-edge";
@@ -109,7 +109,7 @@ export class EdgeSupervisor {
 
   async start(): Promise<EdgeHealthResponse> {
     if (this.isRunning && this.healthInfo) return this.healthInfo;
-    const binPath = resolveEdgeBinaryPath(this.opts.binaryPath);
+    const binPath = resolveEdgeBinaryPath(this.opts.binaryPath, { isPackaged: this.opts.isPackaged });
     if (!fs.existsSync(binPath)) throw new Error(`fdbase-edge binary not found at "${binPath}"`);
 
     fs.mkdirSync(this.opts.dataDir, { recursive: true });

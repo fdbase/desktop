@@ -4,56 +4,27 @@ import type { AddressInfo } from "node:net";
 import type { OidcLoginResult } from "./ipc-types.js";
 import { normalizeServerOrigin } from "./security.js";
 
-export interface PkcePair {
-  readonly codeVerifier: string;
-  readonly codeChallenge: string;
-}
-
+export interface PkcePair { readonly codeVerifier: string; readonly codeChallenge: string; }
 export function generatePkcePair(): PkcePair {
   const codeVerifier = crypto.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto.createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
-  return { codeVerifier, codeChallenge };
+  return { codeVerifier, codeChallenge: crypto.createHash("sha256").update(codeVerifier, "ascii").digest("base64url") };
 }
 
-export interface DesktopOidcExchangeInput {
-  readonly serverId: string;
-  readonly origin: string;
-  readonly code: string;
-  readonly codeVerifier: string;
-}
-
+export interface DesktopOidcExchangeInput { readonly serverId: string; readonly origin: string; readonly code: string; readonly codeVerifier: string; }
 export interface StartDesktopOidcOptions {
-  readonly serverId: string;
-  readonly origin: string;
-  readonly providerSlug: string;
-  readonly openExternal: (url: string) => Promise<void>;
-  readonly exchangeCode: (input: DesktopOidcExchangeInput) => Promise<OidcLoginResult>;
+  readonly serverId: string; readonly origin: string; readonly providerSlug: string;
+  readonly openExternal: (url: string) => Promise<void>; readonly exchangeCode: (input: DesktopOidcExchangeInput) => Promise<OidcLoginResult>;
   readonly timeoutMs?: number;
 }
-
 interface PendingOidcFlow {
-  readonly serverId: string;
-  readonly origin: string;
-  readonly codeVerifier: string;
-  readonly codeChallenge: string;
-  readonly port: number;
-  readonly expiresAt: number;
-  readonly server: http.Server;
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly exchangeCode: (input: DesktopOidcExchangeInput) => Promise<OidcLoginResult>;
-  readonly finish: (result: OidcLoginResult) => void;
+  readonly serverId: string; readonly origin: string; readonly codeVerifier: string; readonly codeChallenge: string;
+  readonly port: number; readonly expiresAt: number; readonly server: http.Server; readonly timer: ReturnType<typeof setTimeout>;
+  readonly exchangeCode: (input: DesktopOidcExchangeInput) => Promise<OidcLoginResult>; readonly finish: (result: OidcLoginResult) => void;
   settled: boolean;
 }
-
 const DEFAULT_OIDC_TIMEOUT_MS = 5 * 60_000;
 const RE_PROVIDER_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-
-export type OidcLoopbackErrorKind =
-  | "expired"
-  | "missing_params"
-  | "invalid_origin"
-  | "origin_mismatch"
-  | "exchange_failed";
+export type OidcLoopbackErrorKind = "expired" | "missing_params" | "invalid_origin" | "origin_mismatch" | "exchange_failed";
 
 export function renderLoopbackHtml(ok: boolean, acceptLanguage?: string, errorKind?: OidcLoopbackErrorKind): string {
   const isZh = typeof acceptLanguage === "string" && acceptLanguage.toLowerCase().includes("zh");
@@ -68,7 +39,7 @@ export function renderLoopbackHtml(ok: boolean, acceptLanguage?: string, errorKi
         : (isZh ? "登录未能完成，请返回 FDBase 桌面端重试。" : "Sign-in could not be completed. Return to FDBase Desktop to try again.");
 
   return `<!doctype html><html lang="${isZh ? "zh-CN" : "en"}"><head><meta charset="utf-8"><title>${title}</title>` +
-    `<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#fff;color:#09090b;}@media(prefers-color-scheme:dark){body{background:#0a0a0b;color:#fafafa;}.card{background:#121215;border-color:#242428;}}.card{max-width:380px;padding:24px;border:1px solid #e6e6e8;border-radius:12px;background:#fafafa;text-align:center;}h1{margin:0 0 8px;font-size:18px;}p{margin:0;font-size:13px;opacity:.78;}</style>` +
+    `<style>:root{color-scheme:light dark;--tone-bg:oklch(1 0 0);--tone-bg-surface:oklch(0.985 0 0);--tone-border:oklch(0.92 0 0);--tone-ink:oklch(0.141 0.005 285.8);--tone-font-sans:"Instrument Sans","Inter","MiSans",system-ui,sans-serif;}@media(prefers-color-scheme:dark){:root{--tone-bg:oklch(0.145 0.004 285.8);--tone-bg-surface:oklch(0.185 0.005 285.8);--tone-border:oklch(0.27 0.006 285.8);--tone-ink:oklch(0.985 0 0);}}body{font-family:var(--tone-font-sans);display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:var(--tone-bg);color:var(--tone-ink);}.card{max-width:380px;padding:24px;border:1px solid var(--tone-border);border-radius:12px;background:var(--tone-bg-surface);text-align:center;}h1{margin:0 0 8px;font-size:18px;}p{margin:0;font-size:13px;opacity:.78;}</style>` +
     `</head><body><main class="card"><h1>${heading}</h1><p>${body}</p></main></body></html>`;
 }
 
@@ -90,51 +61,27 @@ export class DesktopOidcLoopbackManager {
 
     const { codeVerifier, codeChallenge } = generatePkcePair();
     let resolveFlow!: (result: OidcLoginResult) => void;
-    const flowPromise = new Promise<OidcLoginResult>((r) => {
-      resolveFlow = r;
-    });
+    const flowPromise = new Promise<OidcLoginResult>((r) => { resolveFlow = r; });
 
     const server = http.createServer((req, res) => void this.handleLoopbackHttp(req, res));
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.removeListener("error", reject);
-        resolve();
-      });
+      server.listen(0, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });
     });
 
     const addr = server.address() as AddressInfo | null;
-    if (!addr || typeof addr.port !== "number") {
-      server.close();
-      return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "loopback_bind_failed" };
-    }
+    if (!addr || typeof addr.port !== "number") { server.close(); return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "loopback_bind_failed" }; }
 
     const timer = setTimeout(() => this.finishPending({ ok: false, errorCode: "OIDC_TIMEOUT" }), timeoutMs);
     timer.unref();
-
     this.pending = {
-      serverId: options.serverId,
-      origin,
-      codeVerifier,
-      codeChallenge,
-      port: addr.port,
-      expiresAt: Date.now() + timeoutMs,
-      server,
-      timer,
-      exchangeCode: options.exchangeCode,
-      finish: resolveFlow,
-      settled: false,
+      serverId: options.serverId, origin, codeVerifier, codeChallenge, port: addr.port,
+      expiresAt: Date.now() + timeoutMs, server, timer, exchangeCode: options.exchangeCode, finish: resolveFlow, settled: false,
     };
 
-    const loginUrl =
-      `${origin}/api/v1/auth/oidc/${encodeURIComponent(slug)}/login` +
-      `?client=desktop&code_challenge=${encodeURIComponent(codeChallenge)}&loopback_port=${addr.port}`;
-
-    try {
-      await options.openExternal(loginUrl);
-    } catch (err) {
-      this.finishPending({ ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) });
-    }
+    const loginUrl = `${origin}/api/v1/auth/oidc/${encodeURIComponent(slug)}/login?client=desktop&code_challenge=${encodeURIComponent(codeChallenge)}&loopback_port=${addr.port}`;
+    try { await options.openExternal(loginUrl); }
+    catch (err) { this.finishPending({ ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) }); }
     return flowPromise;
   }
 
@@ -166,57 +113,26 @@ export class DesktopOidcLoopbackManager {
     const acceptLang = typeof req.headers["accept-language"] === "string" ? req.headers["accept-language"] : undefined;
     const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
     const flow = this.pending;
-    if (!flow || flow.settled) {
-      res.writeHead(410, headers);
-      res.end(renderLoopbackHtml(false, acceptLang, "expired"));
-      return;
-    }
+    if (!flow || flow.settled) { res.writeHead(410, headers); res.end(renderLoopbackHtml(false, acceptLang, "expired")); return; }
     const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${flow.port}`);
-    if (reqUrl.pathname !== "/cb") {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Not Found");
-      return;
-    }
+    if (reqUrl.pathname !== "/cb") { res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("Not Found"); return; }
     const code = reqUrl.searchParams.get("code")?.trim() ?? "";
     const rawOrigin = reqUrl.searchParams.get("origin")?.trim() ?? "";
-    if (!code || !rawOrigin) {
-      res.writeHead(400, headers);
-      res.end(renderLoopbackHtml(false, acceptLang, "missing_params"));
-      return;
-    }
+    if (!code || !rawOrigin) { res.writeHead(400, headers); res.end(renderLoopbackHtml(false, acceptLang, "missing_params")); return; }
     let parsedOrigin: string;
-    try {
-      parsedOrigin = normalizeServerOrigin(rawOrigin);
-    } catch {
-      res.writeHead(400, headers);
-      res.end(renderLoopbackHtml(false, acceptLang, "invalid_origin"));
-      return;
-    }
-    if (parsedOrigin !== flow.origin) {
-      res.writeHead(403, headers);
-      res.end(renderLoopbackHtml(false, acceptLang, "origin_mismatch"));
-      return;
-    }
+    try { parsedOrigin = normalizeServerOrigin(rawOrigin); }
+    catch { res.writeHead(400, headers); res.end(renderLoopbackHtml(false, acceptLang, "invalid_origin")); return; }
+    if (parsedOrigin !== flow.origin) { res.writeHead(403, headers); res.end(renderLoopbackHtml(false, acceptLang, "origin_mismatch")); return; }
     const result = await this.executeExchange(flow, code, true);
     res.writeHead(result.ok ? 200 : 400, { ...headers, Connection: "close" });
-    res.end(renderLoopbackHtml(result.ok, acceptLang, result.ok ? undefined : "exchange_failed"), () => {
-      this.finishPending(result);
-    });
+    res.end(renderLoopbackHtml(result.ok, acceptLang, result.ok ? undefined : "exchange_failed"), () => { this.finishPending(result); });
   }
 
   private async executeExchange(flow: PendingOidcFlow, code: string, deferFinish = false): Promise<OidcLoginResult> {
     if (flow.settled) return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "already_completed" };
     let result: OidcLoginResult;
-    try {
-      result = await flow.exchangeCode({
-        serverId: flow.serverId,
-        origin: flow.origin,
-        code,
-        codeVerifier: flow.codeVerifier,
-      });
-    } catch (err) {
-      result = { ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) };
-    }
+    try { result = await flow.exchangeCode({ serverId: flow.serverId, origin: flow.origin, code, codeVerifier: flow.codeVerifier }); }
+    catch (err) { result = { ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) }; }
     if (!deferFinish) this.finishPending(result);
     return result;
   }
@@ -224,15 +140,8 @@ export class DesktopOidcLoopbackManager {
   private finishPending(result: OidcLoginResult): void {
     const flow = this.pending;
     if (!flow || flow.settled) return;
-    flow.settled = true;
-    this.pending = null;
-    clearTimeout(flow.timer);
-    try {
-      flow.server.closeAllConnections?.();
-      flow.server.close();
-    } catch {
-      // Ignore close errors.
-    }
+    flow.settled = true; this.pending = null; clearTimeout(flow.timer);
+    try { flow.server.closeAllConnections?.(); flow.server.close(); } catch { /* ignore */ }
     flow.finish(result);
   }
 }
