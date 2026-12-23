@@ -1985,21 +1985,15 @@
     emptyGuideEl.appendChild(localBtn);
   }
 
-  // --- Humanized Instance Card Visual Builders (Tone UI v1.3) ---
+  // --- Minimal Tone UI v1.3 Instance Card Builders ---
 
-  function formatHumanEndpoint(rawUrl) {
-    const t = tr();
+  function formatCleanHost(rawUrl) {
     try {
       const u = new URL(rawUrl);
-      const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
-      if (isLoopback) {
-        const portPart = u.port ? `:${u.port}` : u.protocol === "https:" ? ":443" : ":80";
-        return { label: `${t.localPortPrefix} ${portPart}`, isLocal: true, isTls: u.protocol === "https:" };
-      }
-      const hostPort = u.port ? `${u.hostname}:${u.port}` : u.hostname;
-      return { label: hostPort, isLocal: false, isTls: u.protocol === "https:" };
+      const host = u.hostname === "127.0.0.1" || u.hostname === "[::1]" ? "localhost" : u.hostname;
+      return u.port ? `${host}:${u.port}` : host;
     } catch {
-      return { label: String(rawUrl || "").replace(/^https?:\/\//i, ""), isLocal: false, isTls: false };
+      return String(rawUrl || "").replace(/^https?:\/\//i, "");
     }
   }
 
@@ -2013,13 +2007,11 @@
     return el;
   }
 
-  function createInstanceGlyph(opts) {
+  function createInstanceGlyph(status) {
     const wrap = document.createElement("span");
     wrap.className = "instance-glyph";
     wrap.setAttribute("aria-hidden", "true");
-    const status = (opts && opts.status) || "idle";
-    wrap.setAttribute("data-status", status);
-    if (opts && opts.envColor) wrap.setAttribute("data-env", opts.envColor);
+    wrap.setAttribute("data-status", status || "idle");
 
     const svg = createSvgEl("svg", {
       class: "instance-monolith-svg",
@@ -2050,155 +2042,18 @@
         class: "monolith-led",
         cx: "16.8",
         cy: "16.8",
-        r: "1.9",
+        r: "2.1",
       }),
     );
     wrap.appendChild(svg);
-
-    if (opts && opts.pinned) {
-      const pinBadge = document.createElement("span");
-      pinBadge.className = "instance-glyph-badge is-pinned";
-      const lockSvg = createSvgEl("svg", {
-        viewBox: "0 0 12 12",
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "1.35",
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-      });
-      lockSvg.appendChild(createSvgEl("rect", { x: "2.2", y: "5.4", width: "7.6", height: "5.2", rx: "1.4" }));
-      lockSvg.appendChild(createSvgEl("path", { d: "M3.8 5.4V3.9a2.2 2.2 0 0 1 4.4 0v1.5" }));
-      pinBadge.appendChild(lockSvg);
-      wrap.appendChild(pinBadge);
-    } else if (status === "ok" || status === "err") {
-      const dotBadge = document.createElement("span");
-      dotBadge.className = `instance-glyph-badge is-${status}`;
-      wrap.appendChild(dotBadge);
-    }
-
     return wrap;
   }
 
-  function createSignalSpec(latencyMs, offlineLabel) {
-    const item = document.createElement("span");
-    item.className = "instance-spec";
-    let tier = "unknown";
-    let barsLit = 0;
-    if (typeof latencyMs === "number") {
-      if (latencyMs < 60) {
-        tier = "fast";
-        barsLit = 3;
-      } else if (latencyMs < 200) {
-        tier = "mid";
-        barsLit = 2;
-      } else {
-        tier = "slow";
-        barsLit = 1;
-      }
-    } else if (offlineLabel) {
-      tier = "offline";
-      barsLit = 0;
-    }
-    item.setAttribute("data-signal", tier);
-
-    const svg = createSvgEl("svg", {
-      class: "signal-bars-svg",
-      viewBox: "0 0 14 12",
-      fill: "none",
-      "aria-hidden": "true",
-    });
-    const heights = [
-      { x: 1.5, y: 7.5, h: 3.5 },
-      { x: 5.75, y: 4.8, h: 6.2 },
-      { x: 10, y: 2, h: 9 },
-    ];
-    heights.forEach((b, i) => {
-      svg.appendChild(
-        createSvgEl("rect", {
-          class: i < barsLit ? "signal-bar is-lit" : "signal-bar",
-          x: b.x,
-          y: b.y,
-          width: "2.5",
-          height: b.h,
-          rx: "1",
-        }),
-      );
-    });
-    item.appendChild(svg);
-
-    const text = document.createElement("span");
-    text.className = "instance-spec-text tabular";
-    text.textContent = typeof latencyMs === "number" ? `${latencyMs}ms` : offlineLabel || "";
-    item.appendChild(text);
-    return item;
-  }
-
-  function createEndpointSpec(rawUrl) {
-    const info = formatHumanEndpoint(rawUrl);
-    const item = document.createElement("span");
-    item.className = "instance-spec is-endpoint";
-    const svg = createSvgEl("svg", {
-      class: "instance-spec-icon",
-      viewBox: "0 0 14 14",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": "1.35",
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    });
-    if (info.isLocal) {
-      svg.appendChild(createSvgEl("rect", { x: "1.8", y: "2.4", width: "10.4", height: "7.2", rx: "1.6" }));
-      svg.appendChild(createSvgEl("path", { d: "M4.4 11.8h5.2" }));
-      svg.appendChild(createSvgEl("path", { d: "M4.5 5.2l1.3 1.1-1.3 1.1" }));
-    } else {
-      svg.appendChild(createSvgEl("circle", { cx: "7", cy: "7", r: "5.2" }));
-      svg.appendChild(createSvgEl("path", { d: "M1.8 7h10.4" }));
-      svg.appendChild(
-        createSvgEl("path", {
-          d: "M7 1.8a7.8 7.8 0 0 1 2.1 5.2A7.8 7.8 0 0 1 7 12.2a7.8 7.8 0 0 1-2.1-5.2A7.8 7.8 0 0 1 7 1.8z",
-        }),
-      );
-    }
-    item.appendChild(svg);
-
-    const text = document.createElement("span");
-    text.className = "instance-spec-text tabular";
-    text.textContent = info.label;
-    item.appendChild(text);
-    return item;
-  }
-
-  function createVersionSpec(rawVer) {
-    const clean = String(rawVer || "").trim().replace(/^v/i, "");
-    if (!clean) return null;
-    const item = document.createElement("span");
-    item.className = "instance-spec is-version";
-    const svg = createSvgEl("svg", {
-      class: "instance-spec-icon",
-      viewBox: "0 0 14 14",
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": "1.35",
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-      "aria-hidden": "true",
-    });
-    svg.appendChild(
-      createSvgEl("path", {
-        d: "M7.4 2.1L11.9 6.6a1.1 1.1 0 0 1 0 1.56l-3.74 3.74a1.1 1.1 0 0 1-1.56 0L2.1 7.4V2.9a.8.8 0 0 1 .8-.8h4.5z",
-      }),
-    );
-    svg.appendChild(
-      createSvgEl("circle", { cx: "5.1", cy: "5.1", r: "0.9", fill: "currentColor", stroke: "none" }),
-    );
-    item.appendChild(svg);
-
-    const text = document.createElement("span");
-    text.className = "instance-spec-text tabular";
-    text.textContent = `v${clean}`;
-    item.appendChild(text);
-    return item;
+  function buildInstanceTooltip(url, version, latencyMs) {
+    const parts = [url];
+    if (version) parts.push(`v${String(version).replace(/^v/i, "")}`);
+    if (typeof latencyMs === "number") parts.push(`${latencyMs}ms`);
+    return parts.join(" · ");
   }
 
   function renderServers(servers) {
@@ -2268,14 +2123,14 @@
         }
       });
 
+      const ver = (live && live.version) || srv.serverVersion;
       const liveStatus = live ? (live.reachable && live.healthy ? "ok" : "err") : "idle";
-      mainBtn.appendChild(
-        createInstanceGlyph({
-          status: liveStatus,
-          pinned: Boolean(srv.pinnedCertSpkiSha256),
-          envColor: srv.envColor || "",
-        }),
+      mainBtn.title = buildInstanceTooltip(
+        srv.url,
+        ver,
+        live && live.reachable && live.healthy ? live.latencyMs : null,
       );
+      mainBtn.appendChild(createInstanceGlyph(liveStatus));
 
       const copyCol = document.createElement("span");
       copyCol.className = "instance-copy";
@@ -2304,22 +2159,13 @@
         titleLine.appendChild(cBadge);
       }
 
-      const specs = document.createElement("span");
-      specs.className = "instance-specs";
-      specs.appendChild(createEndpointSpec(srv.url));
-      if (live) {
-        if (live.reachable && live.healthy && typeof live.latencyMs === "number") {
-          specs.appendChild(createSignalSpec(live.latencyMs, ""));
-        } else if (!live.reachable) {
-          specs.appendChild(createSignalSpec(null, t.statusOffline));
-        }
-      }
-      const ver = (live && live.version) || srv.serverVersion;
-      const verSpec = createVersionSpec(ver);
-      if (verSpec) specs.appendChild(verSpec);
+      const subLine = document.createElement("span");
+      subLine.className = live && !live.reachable ? "instance-sub is-offline tabular" : "instance-sub tabular";
+      subLine.textContent =
+        live && !live.reachable ? `${formatCleanHost(srv.url)} — ${t.statusOffline}` : formatCleanHost(srv.url);
 
       copyCol.appendChild(titleLine);
-      copyCol.appendChild(specs);
+      copyCol.appendChild(subLine);
       mainBtn.appendChild(copyCol);
 
       const actions = document.createElement("div");
@@ -2684,30 +2530,14 @@
     );
     if (unsavedLocals.length > 0) {
       localSection.classList.remove("hidden");
-      localSectionLabel.textContent = "";
-      const radarSvg = createSvgEl("svg", {
-        class: "section-radar-icon",
-        viewBox: "0 0 14 14",
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "1.35",
-        "stroke-linecap": "round",
-        "aria-hidden": "true",
-      });
-      radarSvg.appendChild(createSvgEl("circle", { cx: "7", cy: "7", r: "1.6", fill: "currentColor", stroke: "none" }));
-      radarSvg.appendChild(createSvgEl("path", { d: "M4.4 4.4a3.7 3.7 0 0 0 0 5.2" }));
-      radarSvg.appendChild(createSvgEl("path", { d: "M9.6 4.4a3.7 3.7 0 0 1 0 5.2" }));
-      radarSvg.appendChild(createSvgEl("path", { d: "M2.5 2.5a6.4 6.4 0 0 0 0 9", opacity: "0.55" }));
-      radarSvg.appendChild(createSvgEl("path", { d: "M11.5 2.5a6.4 6.4 0 0 1 0 9", opacity: "0.55" }));
-      localSectionLabel.appendChild(radarSvg);
-      localSectionLabel.appendChild(document.createTextNode(t.localDiscovered));
-      localSectionHint.textContent = (t.localReadyCount || "{n}").replace("{n}", String(unsavedLocals.length));
+      localSectionLabel.textContent = t.localDiscovered;
+      localSectionHint.textContent = unsavedLocals.length > 1 ? String(unsavedLocals.length) : "";
 
       unsavedLocals.forEach((cand, idx) => {
         const cardBtn = document.createElement("button");
         cardBtn.type = "button";
         cardBtn.className = "local-instance-card";
-        cardBtn.title = cand.url;
+        cardBtn.title = buildInstanceTooltip(cand.url, cand.version, cand.latencyMs);
         cardBtn.style.setProperty("--item-idx", String(Math.min(idx, 5)));
         cardBtn.addEventListener("click", () => {
           void connectTarget(cand.url, {
@@ -2720,38 +2550,26 @@
           });
         });
 
-        cardBtn.appendChild(createInstanceGlyph({ status: "ok" }));
+        cardBtn.appendChild(createInstanceGlyph("ok"));
 
         const copyCol = document.createElement("span");
         copyCol.className = "instance-copy";
 
-        const titleLine = document.createElement("span");
-        titleLine.className = "row-title-line";
         const title = document.createElement("span");
         title.className = "row-title";
         title.textContent = cand.brandName || "Local FDBase";
-        titleLine.appendChild(title);
 
-        const specs = document.createElement("span");
-        specs.className = "instance-specs";
-        specs.appendChild(createEndpointSpec(cand.url));
-        if (typeof cand.latencyMs === "number") {
-          specs.appendChild(createSignalSpec(cand.latencyMs, ""));
-        }
-        const verSpec = createVersionSpec(cand.version);
-        if (verSpec) specs.appendChild(verSpec);
+        const sub = document.createElement("span");
+        sub.className = "instance-sub tabular";
+        sub.textContent = formatCleanHost(cand.url);
 
-        copyCol.appendChild(titleLine);
-        copyCol.appendChild(specs);
+        copyCol.appendChild(title);
+        copyCol.appendChild(sub);
         cardBtn.appendChild(copyCol);
 
-        const enterWrap = document.createElement("span");
-        enterWrap.className = "instance-enter";
-        const enterLabel = document.createElement("span");
-        enterLabel.textContent = t.enterAction || t.openLocal;
         const arrowSvg = createSvgEl("svg", {
           class: "instance-enter-arrow",
-          viewBox: "0 0 14 14",
+          viewBox: "0 0 16 16",
           fill: "none",
           stroke: "currentColor",
           "stroke-width": "1.5",
@@ -2759,11 +2577,9 @@
           "stroke-linejoin": "round",
           "aria-hidden": "true",
         });
-        arrowSvg.appendChild(createSvgEl("path", { d: "M2.75 7h8.5" }));
-        arrowSvg.appendChild(createSvgEl("path", { d: "M7.75 3.5L11.25 7l-3.5 3.5" }));
-        enterWrap.appendChild(enterLabel);
-        enterWrap.appendChild(arrowSvg);
-        cardBtn.appendChild(enterWrap);
+        arrowSvg.appendChild(createSvgEl("path", { d: "M3.25 8h9.5" }));
+        arrowSvg.appendChild(createSvgEl("path", { d: "M8.75 4L12.75 8l-4 4" }));
+        cardBtn.appendChild(arrowSvg);
 
         localCandidatesEl.appendChild(cardBtn);
       });

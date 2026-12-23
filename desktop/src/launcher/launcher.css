@@ -1694,15 +1694,8 @@ kbd {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--tone-ink-muted);
-}
-
-.section-radar-icon {
-  width: 14px;
-  height: 14px;
-  color: var(--tone-success);
-  flex-shrink: 0;
 }
 
 .section-hint {
@@ -1713,14 +1706,14 @@ kbd {
 
 .list-surface {
   border: 1px solid var(--tone-border);
-  border-radius: var(--tone-radius-xl);
+  border-radius: var(--tone-radius-lg);
   corner-shape: var(--tone-corner-shape);
   background: var(--tone-bg-card);
   overflow: hidden;
   transition: border-color 180ms var(--ease-out);
 }
 
-/* Humanized Instance Cards (Tone UI v1.3 Hardware Silhouette + Visual Telemetry Specs) */
+/* Minimal Tone UI v1.3 Instance Card (Strict 2-Line Hierarchy: Hardware Glyph + Name / Clean Host + Arrow) */
 .local-instance-card {
   appearance: none;
   width: 100%;
@@ -1729,10 +1722,10 @@ kbd {
   border-bottom: 1px solid var(--tone-border);
   border-radius: 0;
   background: transparent;
-  padding: 13px 15px;
+  padding: 12px 14px;
   display: flex;
   align-items: center;
-  gap: 13px;
+  gap: 12px;
   text-align: left;
   color: var(--tone-ink);
   cursor: pointer;
@@ -1764,9 +1757,8 @@ kbd {
 }
 
 .instance-glyph {
-  position: relative;
-  width: 38px;
-  height: 38px;
+  width: 36px;
+  height: 36px;
   border-radius: var(--tone-radius-md);
   corner-shape: var(--tone-corner-shape);
   border: 1px solid var(--tone-border);
@@ -1827,146 +1819,34 @@ kbd {
   transform: scale(1.12);
 }
 
-.instance-glyph-badge {
-  position: absolute;
-  top: -3px;
-  right: -3px;
-  width: 10px;
-  height: 10px;
-  border-radius: var(--tone-radius-pill);
-  border: 2px solid var(--tone-bg-card);
-  background: var(--tone-ink-faint);
-}
-
-.instance-glyph-badge.is-ok {
-  background: var(--tone-success);
-}
-
-.instance-glyph-badge.is-err {
-  background: var(--tone-danger);
-}
-
-.instance-glyph-badge.is-pinned {
-  top: auto;
-  bottom: -4px;
-  right: -4px;
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1.5px solid var(--tone-bg-card);
-  background: var(--tone-bg-subtle);
-  color: var(--tone-ink-secondary);
-}
-
-.instance-glyph-badge.is-pinned svg {
-  width: 10px;
-  height: 10px;
-  display: block;
-}
-
 .instance-copy {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
 }
 
-.instance-specs {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 11px;
-  min-width: 0;
-}
-
-.instance-spec {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  font-size: 12px;
-  line-height: 1.25;
-  color: var(--tone-ink-muted);
-}
-
-.instance-spec.is-endpoint .instance-spec-text {
+.instance-sub {
   font-family: var(--tone-font-mono);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--tone-ink-muted);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 170px;
 }
 
-.instance-spec.is-version .instance-spec-text {
-  font-family: var(--tone-font-mono);
-  color: var(--tone-ink-faint);
-}
-
-.instance-spec-icon {
-  width: 12px;
-  height: 12px;
-  color: var(--tone-ink-faint);
-  flex-shrink: 0;
-}
-
-.signal-bars-svg {
-  width: 13px;
-  height: 11px;
-  flex-shrink: 0;
-}
-
-.signal-bars-svg .signal-bar {
-  fill: var(--tone-border-strong);
-}
-
-.instance-spec[data-signal="fast"] .signal-bar.is-lit {
-  fill: var(--tone-success);
-}
-
-.instance-spec[data-signal="fast"] .instance-spec-text {
-  color: var(--tone-ink-secondary);
-}
-
-.instance-spec[data-signal="mid"] .signal-bar.is-lit {
-  fill: var(--tone-warning);
-}
-
-.instance-spec[data-signal="slow"] .signal-bar.is-lit {
-  fill: var(--tone-danger);
-}
-
-.instance-spec[data-signal="offline"] .instance-spec-text {
+.instance-sub.is-offline {
   color: var(--tone-danger-ink);
 }
 
-.instance-enter {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-radius: var(--tone-radius-md);
-  corner-shape: var(--tone-corner-shape);
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--tone-ink-secondary);
-  background: transparent;
-  transition: color 160ms var(--ease-out), background-color 160ms var(--ease-out);
-}
-
 .instance-enter-arrow {
-  width: 13px;
-  height: 13px;
-  color: var(--tone-ink-muted);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--tone-ink-faint);
   transition: transform 180ms var(--spring-snappy), color 160ms var(--ease-out);
-}
-
-.local-instance-card:hover .instance-enter {
-  color: var(--tone-ink);
-  background: var(--tone-bg-card);
 }
 
 .local-instance-card:hover .instance-enter-arrow {
