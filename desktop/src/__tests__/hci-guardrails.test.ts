@@ -1,18 +1,32 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { MenuItemConstructorOptions } from "electron";
+import { FDBaseDesktopApp, type ElectronRuntimeLike } from "../main.js";
 import { renderLoopbackHtml } from "../oidc-loopback.js";
+import { SHELL_APP_ORIGIN, SHELL_APP_SCHEME } from "../security.js";
 import { buildTrayMenuTemplate } from "../tray.js";
 
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const launcherDir = path.join(desktopRoot, "src/launcher");
+const distLauncherDir = path.join(desktopRoot, "dist/launcher");
 
-function readLauncher(name: string): string {
-  return fs.readFileSync(path.join(launcherDir, name), "utf8");
+function readLauncher(relPath: string): string {
+  return fs.readFileSync(path.join(launcherDir, relPath), "utf8");
+}
+
+function listJsFilesRecursive(dir: string, prefix = ""): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...listJsFilesRecursive(path.join(dir, entry.name), rel));
+    else if (entry.isFile() && entry.name.endsWith(".js")) out.push(rel);
+  }
+  return out.sort();
 }
 
 function collectMenuLabels(items: readonly MenuItemConstructorOptions[]): string[] {
@@ -48,6 +62,11 @@ test("HCI guardrail: launcher/*.html uses Tone UI v1.3 tokens with zero hardcode
     "Idle brand mark must remain completely calm at rest (Zero Idle Noise)",
   );
   assert.equal(indexHtml.includes("TLS 安全通道"), false, "index.html ritual must not expose TLS jargon");
+  assert.ok(indexHtml.includes('<script type="module" src="/launcher.js"></script>'), "index.html must load native ESM launcher.js");
+  assert.ok(
+    indexHtml.includes("default-src 'self' fdb-app:; script-src 'self';"),
+    "index.html CSP must remain strictly self-only for scripts",
+  );
 });
 
 test("HCI guardrail: launcher.css obeys Tone UI v1.3 surface, typography, and motion boundaries", () => {
@@ -140,13 +159,19 @@ test("HCI guardrail: oidc-loopback.ts uses natural human copy without technical 
   assert.ok(enOk.includes("Sign-in complete"));
 });
 
-test("HCI guardrail: launcher.js enforces L0 zero-jargon dictionary, error boundary, L2 disclosure, and valid switch", () => {
-  const js = readLauncher("launcher.js");
+test("HCI guardrail: launcher ESM modules enforce L0 zero-jargon dictionary, error boundary, L2 disclosure, and valid switch", () => {
+  const allLauncherJsFiles = listJsFilesRecursive(launcherDir);
+  assert.ok(allLauncherJsFiles.includes("launcher.js"));
+  assert.ok(allLauncherJsFiles.includes("modules/i18n.js"));
+  assert.ok(allLauncherJsFiles.includes("modules/error-humanizer.js"));
+  assert.ok(allLauncherJsFiles.includes("modules/disclosure.js"));
+  assert.ok(allLauncherJsFiles.includes("modules/prefs-view.js"));
 
-  const dictStart = js.indexOf("const DICT = {");
-  const dictEnd = js.indexOf("function tr()", dictStart);
-  assert.ok(dictStart > 0 && dictEnd > dictStart, "Could not locate DICT block in launcher.js");
-  const dictBlock = js.slice(dictStart, dictEnd);
+  const i18nJs = readLauncher("modules/i18n.js");
+  const dictStart = i18nJs.indexOf("export const DICT = {");
+  const dictEnd = i18nJs.indexOf("export function tr()", dictStart);
+  assert.ok(dictStart > 0 && dictEnd > dictStart, "Could not locate DICT block in modules/i18n.js");
+  const dictBlock = i18nJs.slice(dictStart, dictEnd);
 
   const bannedL0Terms: Array<[RegExp, string]> = [
     [/\bfdbase-edge\b/i, "fdbase-edge"],
@@ -168,30 +193,148 @@ test("HCI guardrail: launcher.js enforces L0 zero-jargon dictionary, error bound
   ];
 
   for (const [re, name] of bannedL0Terms) {
-    assert.equal(re.test(dictBlock), false, `launcher.js DICT must not expose L0 jargon: ${name}`);
+    assert.equal(re.test(dictBlock), false, `modules/i18n.js DICT must not expose L0 jargon: ${name}`);
   }
 
-  assert.equal(/\bHITL\b/.test(js), false, "launcher.js must not expose HITL jargon");
-  assert.equal(
-    /brandStageLabelEl\.textContent\s*=\s*"(PROBING|HANDSHAKE|CONNECTED|DESKTOP)"/.test(js),
-    false,
-    "launcher.js colophon must use localized human stage labels instead of hardcoded English states",
+  for (const rel of allLauncherJsFiles) {
+    const content = readLauncher(rel);
+    assert.equal(/\bHITL\b/.test(content), false, `${rel} must not expose HITL jargon`);
+    assert.equal(/\bisZhUI\b/.test(content), false, `${rel} must use modules/i18n.js DICT instead of inline isZhUI`);
+    assert.equal(
+      /brandStageLabelEl\.textContent\s*=\s*"(PROBING|HANDSHAKE|CONNECTED|DESKTOP)"/.test(content),
+      false,
+      `${rel} colophon must use localized human stage labels`,
+    );
+    assert.equal(
+      /showToast\(\s*err\s+instanceof\s+Error\s*\?\s*err\.message/.test(content),
+      false,
+      `${rel} must route all toast errors through humanizeError()`,
+    );
+    assert.equal(
+      /\.className\s*=\s*"switch"/.test(content),
+      false,
+      `${rel} must use createToneSwitch instead of broken className = "switch"`,
+    );
+    assert.equal(
+      /skipped\$\{syncRes\.failed/.test(content),
+      false,
+      `${rel} watch folder toast must not mix raw English 'skipped'/'failed' into Chinese UI`,
+    );
+  }
+
+  assert.ok(readLauncher("modules/error-humanizer.js").includes("export function humanizeError("));
+  assert.ok(readLauncher("modules/disclosure.js").includes("export function createL2Disclosure("));
+  assert.ok(readLauncher("modules/prefs-view.js").includes("navGroupDaily") && readLauncher("modules/prefs-view.js").includes("navGroupAdvanced"));
+});
+
+test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled without wildcard ACAO, and all dist ESM imports resolve", async () => {
+  const mainTs = fs.readFileSync(path.join(desktopRoot, "src/main.ts"), "utf8");
+  assert.ok(
+    /scheme:\s*SHELL_APP_SCHEME[\s\S]*corsEnabled:\s*true/.test(mainTs),
+    "main.ts must register fdb-app:// with corsEnabled: true for same-origin ESM",
   );
   assert.equal(
-    /showToast\(\s*err\s+instanceof\s+Error\s*\?\s*err\.message/.test(js),
+    /Access-Control-Allow-Origin/i.test(mainTs),
     false,
-    "launcher.js must route all toast errors through humanizeError()",
+    "main.ts must NEVER emit Access-Control-Allow-Origin headers (strict same-origin only)",
   );
-  assert.equal(
-    /\.className\s*=\s*"switch"/.test(js),
-    false,
-    'launcher.js must use createToneSwitch instead of broken className = "switch"',
-  );
-  assert.ok(js.includes("function humanizeError("), "launcher.js must define central humanizeError()");
-  assert.ok(js.includes("function createL2Disclosure("), "launcher.js must define L2 disclosure helper");
-  assert.equal(
-    /skipped\$\{syncRes\.failed/.test(js),
-    false,
-    "launcher.js watch folder toast must not mix raw English 'skipped'/'failed' into Chinese UI",
-  );
+
+  // Verify every relative ESM import in dist/launcher/ resolves to a real file on disk
+  const distFiles = listJsFilesRecursive(distLauncherDir);
+  assert.ok(distFiles.includes("launcher.js"), "dist/launcher/launcher.js must exist");
+  assert.ok(distFiles.includes("modules/i18n.js"), "dist/launcher/modules/i18n.js must exist");
+  const importRe = /\bfrom\s+["'](\.[^"']+)["']/g;
+  let importCount = 0;
+  for (const rel of distFiles) {
+    const absFile = path.join(distLauncherDir, rel);
+    const src = fs.readFileSync(absFile, "utf8");
+    for (const match of src.matchAll(importRe)) {
+      importCount++;
+      const targetPath = path.resolve(path.dirname(absFile), match[1]!);
+      assert.equal(fs.existsSync(targetPath), true, `Broken ESM import in dist/launcher/${rel}: ${match[1]}`);
+    }
+  }
+  assert.ok(importCount >= 8, `Expected modular ESM imports across launcher, found ${importCount}`);
+
+  // Exercise the actual fdb-app:// protocol handler registered by FDBaseDesktopApp
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-shell-proto-"));
+  try {
+    const captured: { handler: ((req: Request) => Response | Promise<Response>) | null } = { handler: null };
+    let readyResolve!: () => void;
+    const mockRuntime: ElectronRuntimeLike = {
+      app: {
+        requestSingleInstanceLock: () => true,
+        setAsDefaultProtocolClient: () => true,
+        whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
+        getPath: () => userDataDir,
+        getVersion: () => "0.3.0",
+        setName: () => {},
+        quit: () => {},
+        on: () => {},
+      },
+      BrowserWindow: class {} as never,
+      BaseWindow: class {
+        readonly contentView = { addChildView() {}, removeChildView() {} };
+        getContentBounds() { return { x: 0, y: 0, width: 1360, height: 860 }; }
+        show() {} hide() {} focus() {} restore() {} isMinimized() { return false; } isDestroyed() { return false; }
+        setTitle() {} setBackgroundColor() {} on() { return this; }
+      } as never,
+      WebContentsView: class {
+        readonly webContents = {
+          id: 1,
+          loadURL: async () => {},
+          getURL: () => `${SHELL_APP_ORIGIN}/`,
+          send: () => {},
+          setWindowOpenHandler: () => {},
+          on: () => {},
+          isDestroyed: () => false,
+          close: () => {},
+        };
+        setBounds() {}
+      } as never,
+      protocol: {
+        handle: (scheme, fn) => {
+          if (scheme === SHELL_APP_SCHEME) captured.handler = fn;
+        },
+      },
+      session: { fromPartition: () => ({ protocol: { handle: () => {} } }) },
+      Menu: { buildFromTemplate: (items) => ({ items }) },
+      Tray: class { setToolTip() {} setContextMenu() {} on() { return this; } destroy() {} } as never,
+      nativeImage: { createEmpty: () => ({ isEmpty: () => true }) },
+      nativeTheme: { shouldUseDarkColors: false },
+      shell: { openExternal: async () => {} },
+      ipcMain: { handle: () => {} },
+    };
+
+    const app = new FDBaseDesktopApp(mockRuntime, {
+      userDataDir,
+      launcherDir: distLauncherDir,
+      disableEdgeSidecar: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    readyResolve();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(captured.handler, "fdb-app:// protocol handler must be registered");
+    const invokeShell = captured.handler;
+
+    const okRes = await invokeShell(new Request(`${SHELL_APP_ORIGIN}/modules/i18n.js`));
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("content-type"), "application/javascript; charset=utf-8");
+    assert.equal(okRes.headers.get("access-control-allow-origin"), null, "Must never emit ACAO header");
+
+    const wrongOriginRes = await invokeShell(new Request("fdb-app://evil/modules/i18n.js"));
+    assert.equal(wrongOriginRes.status, 403, "Non-shell fdb-app host must be rejected with 403");
+
+    const traversalRes = await invokeShell(new Request(`${SHELL_APP_ORIGIN}/..%2fpackage.json`));
+    assert.equal(traversalRes.status, 403, "Raw .. traversal must be rejected with 403");
+
+    const normalizedEscapeRes = await invokeShell(new Request(`${SHELL_APP_ORIGIN}/../package.json`));
+    assert.ok(
+      normalizedEscapeRes.status === 403 || normalizedEscapeRes.status === 404,
+      "Normalized traversal must never escape launcherDir",
+    );
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
 });

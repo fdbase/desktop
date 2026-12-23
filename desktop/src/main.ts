@@ -734,12 +734,14 @@ export class FDBaseDesktopApp {
   }
 
   private registerShellProtocol(): void {
-    const launcherDir = this.opts.launcherDir ?? path.join(moduleDir(), "launcher");
+    const launcherDir = path.resolve(this.opts.launcherDir ?? path.join(moduleDir(), "launcher"));
     const handler = (request: Request): Response => {
+      if (!isShellAppOrigin(request.url)) return new Response("Forbidden", { status: 403 });
       const p = new URL(request.url).pathname;
       const rel = p === "/" || p === "/confirm-pair" || p === "/offline" || p === "/preferences" ? "index.html" : p.replace(/^\/+/, "");
       if (rel.includes("..") || rel.includes("\\")) return new Response("Forbidden", { status: 403 });
-      const filePath = path.join(launcherDir, rel);
+      const filePath = path.resolve(launcherDir, rel);
+      if (!filePath.startsWith(`${launcherDir}${path.sep}`)) return new Response("Forbidden", { status: 403 });
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return new Response("Not Found", { status: 404 });
       return new Response(fs.readFileSync(filePath), { status: 200, headers: { "Content-Type": MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "application/octet-stream" } });
     };
@@ -1256,7 +1258,7 @@ export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> 
   const electron = await import("electron");
   electron.app.setName("FDBase");
   electron.protocol.registerSchemesAsPrivileged([
-    { scheme: SHELL_APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false } },
+    { scheme: SHELL_APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
   ]);
   const app = new FDBaseDesktopApp(electron as unknown as ElectronRuntimeLike);
   app.start();
