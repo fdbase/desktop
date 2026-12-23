@@ -20,22 +20,24 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 use tokio_tungstenite::connect_async_tls_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use url::Url;
 
 use crate::discovery::{
     DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult,
-    get_cli_agent_spec, get_local_model_server_spec, resolve_local_model_base_url,
+    get_cli_agent_spec, get_local_model_server_spec, is_forbidden_env_key,
+    resolve_local_model_base_url,
 };
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::start_harness_session;
 use crate::harness::types::{
-    LocalHarnessEventPayload, LocalHarnessRunRequest, PermissionDecision,
+    LocalHarnessEventPayload, LocalHarnessRunRequest, PermissionDecision, sanitize_extra_args,
 };
 use crate::task_executor::{
     HostHardwareInfo, assert_loopback_url, collect_host_hardware_info,
@@ -47,6 +49,43 @@ pub const COMPUTE_HEARTBEAT_PATH: &str = "/api/v1/compute-nodes/heartbeat";
 pub const COMPUTE_NODE_WS_PATH_PREFIX: &str = "/api/v1/compute-nodes";
 pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_INBOUND_WS_REQUESTS: usize = 32;
+
+/// Char-boundary-safe UTF-8 byte truncation (never panics when a multi-byte character straddles `max_bytes`).
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Streams a `reqwest::Response` body up to `max_bytes` without ever allocating an unbounded buffer.
+pub(crate) async fn read_reqwest_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(format!("response exceeded {max_bytes} byte ceiling"));
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeded {max_bytes} byte ceiling"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 /// Terminal WS close codes matching `compute_node_hub.go` & `compute-node.ts`.
 pub const WS_CLOSE_CODE_AUTH_REVOKED: u16 = 4401;
@@ -316,6 +355,10 @@ pub struct NodeCapabilitiesPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsRunDispatchParams {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
     pub engine: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -450,7 +493,7 @@ pub fn build_compute_node_ws_url(
         host.to_ascii_lowercase().as_str(),
         "127.0.0.1" | "localhost" | "[::1]" | "::1"
     );
-    if parsed.scheme() == "http" && !is_loopback && !allow_insecure_remote_ws {
+    if matches!(parsed.scheme(), "http" | "ws") && !is_loopback && !allow_insecure_remote_ws {
         return Err(EdgeError::ComputeNodeRpc {
             rpc_code: -32001,
             error_code: "INSECURE_TRANSPORT",
@@ -530,23 +573,23 @@ pub fn validate_run_dispatch_params(
             message: format!("engine '{}' is not allowlisted", params.engine),
         });
     }
-    if params.args.len() > 64
-        || params
-            .args
-            .iter()
-            .any(|a| a.len() > 4096 || a.bytes().any(|b| b < 0x20 || b == 0x7f))
-    {
+    if params.args.len() > 64 {
         return Err(EdgeError::ComputeNodeRpc {
             rpc_code: -32012,
             error_code: "INJECTION_BLOCKED",
-            message: "run.dispatch args contain disallowed control characters or exceed limits"
-                .to_string(),
+            message: "run.dispatch args exceed maximum argument count".to_string(),
         });
     }
+    sanitize_extra_args(&params.args).map_err(|e| EdgeError::ComputeNodeRpc {
+        rpc_code: -32012,
+        error_code: "INJECTION_BLOCKED",
+        message: e.to_string(),
+    })?;
     if let Some(ref env_map) = params.env {
         for (k, v) in env_map {
             let up = k.to_ascii_uppercase();
-            if FORBIDDEN_DISPATCH_ENV_KEYS.contains(&up.as_str())
+            if is_forbidden_env_key(k)
+                || FORBIDDEN_DISPATCH_ENV_KEYS.contains(&up.as_str())
                 || v.len() > 4096
                 || v.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
@@ -782,14 +825,35 @@ impl ComputeNodeClient {
 
     pub async fn set_local_capabilities(&self, caps: LocalCapabilities) {
         *self.local_capabilities.write().await = caps;
+        let _ = self.send_register_capabilities().await;
     }
 
     pub async fn set_allowed_roots(&self, roots: Vec<PathBuf>) {
         *self.allowed_roots.write().await = roots;
+        let _ = self.send_register_capabilities().await;
     }
 
     pub async fn set_discovery_snapshot(&self, discovery: LocalIntelligenceDiscoveryResult) {
         *self.last_discovery.write().await = Some(discovery);
+        let _ = self.send_register_capabilities().await;
+    }
+
+    /// Re-sends `node.register_capabilities` over the active Reverse WS tunnel if connected.
+    pub async fn send_register_capabilities(&self) -> EdgeResult<()> {
+        let tx = self.ws_outbound_tx.read().await.clone();
+        let Some(tx) = tx else {
+            return Ok(());
+        };
+        let cap_payload = self.build_register_capabilities_payload().await;
+        let cap_val = serde_json::to_value(cap_payload)?;
+        let cap_id = format!("cap-{}", self.req_seq.fetch_add(1, Ordering::Relaxed) + 1);
+        tx.send(NodeRpcFrame::request(
+            serde_json::Value::String(cap_id),
+            METHOD_NODE_REGISTER_CAPABILITIES,
+            cap_val,
+        ))
+        .await
+        .map_err(|_| EdgeError::Ipc("Reverse WS outbound channel closed".into()))
     }
 
     pub async fn set_dispatch_handler(&self, handler: RunDispatchHandler) {
@@ -808,11 +872,13 @@ impl ComputeNodeClient {
             let client = Arc::clone(&client_ref);
             tokio::spawn(async move {
                 let run_id = params.run_id.clone();
+                let dispatch_conv_id = params.conversation_id.clone();
+                let dispatch_space_id = params.space_id.clone();
                 let roots = client.allowed_roots.read().await.clone();
                 let req = LocalHarnessRunRequest {
                     run_id: run_id.clone(),
                     server_id: None,
-                    conversation_id: None,
+                    conversation_id: dispatch_conv_id.clone(),
                     lease_epoch: None,
                     external_message_id: None,
                     engine: params.engine.clone(),
@@ -834,7 +900,7 @@ impl ComputeNodeClient {
                         let _ = ev_tx
                             .send(WsRunEventParams {
                                 run_id: run_id.clone(),
-                                conversation_id: None,
+                                conversation_id: dispatch_conv_id.clone(),
                                 seq: 1,
                                 kind: "error".to_string(),
                                 payload: serde_json::json!({ "error": err.to_string() }),
@@ -848,6 +914,15 @@ impl ComputeNodeClient {
 
                 let mut seq: i64 = 0;
                 let mut terminal_sent = false;
+                let run_timeout = params
+                    .timeout_ms
+                    .map(|ms| Duration::from_millis(ms.max(50).saturating_add(500)));
+                let timeout_sleep = tokio::time::sleep(
+                    run_timeout.unwrap_or_else(|| Duration::from_secs(86_400 * 365)),
+                );
+                tokio::pin!(timeout_sleep);
+                let has_timeout = run_timeout.is_some();
+
                 loop {
                     tokio::select! {
                         _ = cancel_token.cancelled() => {
@@ -856,10 +931,26 @@ impl ComputeNodeClient {
                                 seq += 1;
                                 let _ = ev_tx.send(WsRunEventParams {
                                     run_id: run_id.clone(),
-                                    conversation_id: None,
+                                    conversation_id: dispatch_conv_id.clone(),
                                     seq,
                                     kind: "error".to_string(),
                                     payload: serde_json::json!({ "error": "run cancelled", "cancelled": true }),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                }).await;
+                                terminal_sent = true;
+                            }
+                            break;
+                        }
+                        _ = &mut timeout_sleep, if has_timeout => {
+                            session.cancel("timeout").await;
+                            if !terminal_sent {
+                                seq += 1;
+                                let _ = ev_tx.send(WsRunEventParams {
+                                    run_id: run_id.clone(),
+                                    conversation_id: dispatch_conv_id.clone(),
+                                    seq,
+                                    kind: "error".to_string(),
+                                    payload: serde_json::json!({ "code": "TIMEOUT", "error": "run timed out" }),
                                     timestamp: Utc::now().to_rfc3339(),
                                 }).await;
                                 terminal_sent = true;
@@ -921,8 +1012,13 @@ impl ComputeNodeClient {
                                     // so the suspended local harness receives allow/deny without deadlocking.
                                     let perm_client = Arc::clone(&client);
                                     let perm_session = Arc::clone(&session);
+                                    let perm_cancel = cancel_token.clone();
                                     let perm_run_id = run_id.clone();
-                                    let perm_conv_id = ev.conversation_id.clone();
+                                    let perm_conv_id = ev
+                                        .conversation_id
+                                        .clone()
+                                        .or_else(|| dispatch_conv_id.clone());
+                                    let perm_space_id = dispatch_space_id.clone();
                                     let perm_req_id = request_id.clone();
                                     let perm_tool = tool_name.clone();
                                     let perm_summary = description
@@ -931,45 +1027,52 @@ impl ComputeNodeClient {
                                         .unwrap_or_else(|| format!("Approve tool '{tool_name}'"));
                                     let perm_payload = input.clone();
                                     tokio::spawn(async move {
-                                        let decision = match perm_client
-                                            .send_permission_request(
+                                        let decision = tokio::select! {
+                                            _ = perm_cancel.cancelled() => PermissionDecision {
+                                                request_id: perm_req_id,
+                                                behavior: "deny".to_string(),
+                                                option_id: None,
+                                                scope: None,
+                                                reason: Some("run cancelled".to_string()),
+                                                updated_input: None,
+                                            },
+                                            res = perm_client.send_permission_request(
                                                 WsPermissionRequestParams {
                                                     run_id: perm_run_id,
                                                     request_id: perm_req_id.clone(),
                                                     conversation_id: perm_conv_id,
-                                                    space_id: None,
+                                                    space_id: perm_space_id,
                                                     tool_name: Some(perm_tool),
                                                     summary: perm_summary,
                                                     payload: perm_payload,
                                                 },
                                                 Duration::from_secs(300),
-                                            )
-                                            .await
-                                        {
-                                            Ok(resp) if resp.approved => PermissionDecision {
-                                                request_id: perm_req_id,
-                                                behavior: "allow".to_string(),
-                                                option_id: None,
-                                                scope: Some("once".to_string()),
-                                                reason: resp.note,
-                                                updated_input: None,
-                                            },
-                                            Ok(resp) => PermissionDecision {
-                                                request_id: perm_req_id,
-                                                behavior: "deny".to_string(),
-                                                option_id: None,
-                                                scope: None,
-                                                reason: resp.note.or_else(|| Some("denied by control plane".to_string())),
-                                                updated_input: None,
-                                            },
-                                            Err(err) => PermissionDecision {
-                                                request_id: perm_req_id,
-                                                behavior: "deny".to_string(),
-                                                option_id: None,
-                                                scope: None,
-                                                reason: Some(err.to_string()),
-                                                updated_input: None,
-                                            },
+                                            ) => match res {
+                                                Ok(resp) if resp.approved => PermissionDecision {
+                                                    request_id: perm_req_id,
+                                                    behavior: "allow".to_string(),
+                                                    option_id: None,
+                                                    scope: Some("once".to_string()),
+                                                    reason: resp.note,
+                                                    updated_input: None,
+                                                },
+                                                Ok(resp) => PermissionDecision {
+                                                    request_id: perm_req_id,
+                                                    behavior: "deny".to_string(),
+                                                    option_id: None,
+                                                    scope: None,
+                                                    reason: resp.note.or_else(|| Some("denied by control plane".to_string())),
+                                                    updated_input: None,
+                                                },
+                                                Err(err) => PermissionDecision {
+                                                    request_id: perm_req_id,
+                                                    behavior: "deny".to_string(),
+                                                    option_id: None,
+                                                    scope: None,
+                                                    reason: Some(err.to_string()),
+                                                    updated_input: None,
+                                                },
+                                            }
                                         };
                                         perm_session.respond_permission(decision).await;
                                     });
@@ -988,7 +1091,9 @@ impl ComputeNodeClient {
                             let _ = ev_tx
                                 .send(WsRunEventParams {
                                     run_id: run_id.clone(),
-                                    conversation_id: ev.conversation_id,
+                                    conversation_id: ev
+                                        .conversation_id
+                                        .or_else(|| dispatch_conv_id.clone()),
                                     seq,
                                     kind: kind.to_string(),
                                     payload,
@@ -1008,7 +1113,7 @@ impl ComputeNodeClient {
                     let _ = ev_tx
                         .send(WsRunEventParams {
                             run_id: run_id.clone(),
-                            conversation_id: None,
+                            conversation_id: dispatch_conv_id,
                             seq,
                             kind: "done".to_string(),
                             payload: serde_json::json!({}),
@@ -1168,13 +1273,20 @@ impl ComputeNodeClient {
             .map_err(|e| EdgeError::Io(std::io::Error::other(e.to_string())))?;
         if !resp.status().is_success() {
             let st = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let raw = read_reqwest_body_bounded(resp, 4096)
+                .await
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw);
             return Err(EdgeError::Auth(format!(
                 "heartbeat HTTP {st}: {}",
-                &text[..text.len().min(200)]
+                truncate_utf8_bytes(&text, 200)
             )));
         }
-        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        let raw_ok = read_reqwest_body_bounded(resp, 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body: serde_json::Value =
+            serde_json::from_slice(&raw_ok).unwrap_or_else(|_| serde_json::json!({}));
         self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
         *self.last_heartbeat_at.write().await = Some(Utc::now().to_rfc3339());
         *self.last_error.write().await = None;
@@ -1189,6 +1301,9 @@ impl ComputeNodeClient {
             if shutdown.is_cancelled() {
                 break;
             }
+            if self.node_token.read().await.is_empty() {
+                break;
+            }
             match self.send_heartbeat("online").await {
                 Ok(_) => {
                     self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -1199,8 +1314,20 @@ impl ComputeNodeClient {
                     }
                 }
                 Err(err) => {
+                    let msg = err.to_string();
                     self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
-                    *self.last_error.write().await = Some(err.to_string());
+                    *self.last_error.write().await = Some(msg.clone());
+                    if matches!(err, EdgeError::Auth(_))
+                        && (msg.contains("HTTP 401") || msg.contains("HTTP 403"))
+                    {
+                        let code = if msg.contains("HTTP 403") {
+                            WS_CLOSE_CODE_USER_DISABLED
+                        } else {
+                            WS_CLOSE_CODE_AUTH_REVOKED
+                        };
+                        self.trigger_offboarding_kill_switch(code, &msg).await;
+                        break;
+                    }
                     warn!(%err, backoff_ms, "compute node heartbeat failed; backing off");
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
@@ -1323,18 +1450,26 @@ impl ComputeNodeClient {
 
         // Response to one of our outbound requests
         if frame.method.is_none() {
-            if let Some(ref id_val) = frame.id {
-                let key = id_val
-                    .as_str()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| id_val.to_string());
-                if let Some(tx) = self.pending_outbound.lock().await.remove(&key) {
-                    let _ = tx.send(frame);
-                }
-            }
+            self.resolve_outbound_response(frame).await;
             return None;
         }
 
+        self.handle_inbound_request(frame).await
+    }
+
+    async fn resolve_outbound_response(&self, frame: NodeRpcFrame) {
+        if let Some(ref id_val) = frame.id {
+            let key = id_val
+                .as_str()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| id_val.to_string());
+            if let Some(tx) = self.pending_outbound.lock().await.remove(&key) {
+                let _ = tx.send(frame);
+            }
+        }
+    }
+
+    async fn handle_inbound_request(&self, frame: NodeRpcFrame) -> Option<NodeRpcFrame> {
         let method = frame.method.as_deref().unwrap_or_default();
         let req_id = frame.id.clone();
         let params = frame.params.unwrap_or(serde_json::Value::Null);
@@ -1377,6 +1512,14 @@ impl ComputeNodeClient {
         let roots = self.allowed_roots.read().await.clone();
         let validated = validate_run_dispatch_params(params, caps, &roots)?;
 
+        let Some(handler) = self.dispatch_handler.read().await.clone() else {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32003,
+                error_code: "DISPATCHER_UNAVAILABLE",
+                message: "run.dispatch rejected: no run dispatch handler registered".to_string(),
+            });
+        };
+
         let mut runs = self.active_runs.lock().await;
         if runs.contains_key(&validated.run_id) {
             return Err(EdgeError::ComputeNodeRpc {
@@ -1397,20 +1540,18 @@ impl ComputeNodeClient {
         runs.insert(validated.run_id.clone(), cancel_token.clone());
         drop(runs);
 
-        if let Some(handler) = self.dispatch_handler.read().await.clone() {
-            let (ev_tx, mut ev_rx) = mpsc::channel::<WsRunEventParams>(64);
-            let outbound_clone = self.ws_outbound_tx.read().await.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = ev_rx.recv().await {
-                    if let Some(ref tx) = outbound_clone
-                        && let Ok(val) = serde_json::to_value(ev)
-                    {
-                        let _ = tx.send(NodeRpcFrame::notification(METHOD_RUN_EVENT, val)).await;
-                    }
+        let (ev_tx, mut ev_rx) = mpsc::channel::<WsRunEventParams>(64);
+        let outbound_clone = self.ws_outbound_tx.read().await.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if let Some(ref tx) = outbound_clone
+                    && let Ok(val) = serde_json::to_value(ev)
+                {
+                    let _ = tx.send(NodeRpcFrame::notification(METHOD_RUN_EVENT, val)).await;
                 }
-            });
-            let _handle = handler(validated.clone(), ev_tx, cancel_token);
-        }
+            }
+        });
+        let _handle = handler(validated.clone(), ev_tx, cancel_token);
 
         Ok(serde_json::json!({
             "run_id": validated.run_id,
@@ -1476,18 +1617,23 @@ impl ComputeNodeClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let bytes = resp.bytes().await.map_err(|e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32000,
-            error_code: "LOCAL_LLM_ERROR",
-            message: format!("failed reading local LLM body: {e}"),
-        })?;
-        if bytes.len() > MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES {
-            return Err(EdgeError::ComputeNodeRpc {
-                rpc_code: -32018,
-                error_code: "RESPONSE_TOO_LARGE",
-                message: "local LLM response exceeded 4 MiB ceiling".to_string(),
-            });
-        }
+        let bytes = read_reqwest_body_bounded(resp, MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES)
+            .await
+            .map_err(|msg| {
+                if msg.contains("ceiling") {
+                    EdgeError::ComputeNodeRpc {
+                        rpc_code: -32018,
+                        error_code: "RESPONSE_TOO_LARGE",
+                        message: "local LLM response exceeded 4 MiB ceiling".to_string(),
+                    }
+                } else {
+                    EdgeError::ComputeNodeRpc {
+                        rpc_code: -32000,
+                        error_code: "LOCAL_LLM_ERROR",
+                        message: format!("failed reading local LLM body: {msg}"),
+                    }
+                }
+            })?;
         let body = serde_json::from_slice::<serde_json::Value>(&bytes)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
         Ok(serde_json::to_value(LocalLlmProxyResponse {
@@ -1551,7 +1697,18 @@ impl ComputeNodeClient {
                     .unwrap(),
             );
 
-            match connect_async_tls_with_config(req, None, false, Some(connector.clone())).await {
+            let mut ws_config = WebSocketConfig::default();
+            ws_config.max_message_size = Some(MAX_WS_FRAME_BYTES);
+            ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+
+            match connect_async_tls_with_config(
+                req,
+                Some(ws_config),
+                false,
+                Some(connector.clone()),
+            )
+            .await
+            {
                 Ok((ws_stream, _)) => {
                     attempt = 0;
                     *self.ws_state.write().await = "connected".to_string();
@@ -1560,6 +1717,7 @@ impl ComputeNodeClient {
 
                     let (mut ws_sink, mut ws_read) = ws_stream.split();
                     let (out_tx, mut out_rx) = mpsc::channel::<NodeRpcFrame>(128);
+                    let (flush_tx, mut flush_rx) = mpsc::channel::<()>(16);
                     *self.ws_outbound_tx.write().await = Some(out_tx.clone());
 
                     // Immediately register capabilities on connect
@@ -1576,11 +1734,22 @@ impl ComputeNodeClient {
                             .await;
                     }
 
-                    let writer_shutdown = shutdown.clone();
+                    let conn_cancel = shutdown.child_token();
+                    let writer_cancel = conn_cancel.clone();
                     let writer = tokio::spawn(async move {
                         loop {
                             tokio::select! {
-                                _ = writer_shutdown.cancelled() => break,
+                                _ = writer_cancel.cancelled() => break,
+                                maybe_flush = flush_rx.recv() => {
+                                    if maybe_flush.is_none() {
+                                        break;
+                                    }
+                                    // Flush tungstenite's auto-queued Pong response immediately so
+                                    // idle server Ping/Pong liveness succeeds without waiting for app frames.
+                                    if ws_sink.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
                                 maybe_frame = out_rx.recv() => {
                                     let Some(frame) = maybe_frame else { break };
                                     if let Ok(text) = serde_json::to_string(&frame)
@@ -1593,6 +1762,10 @@ impl ComputeNodeClient {
                         }
                     });
 
+                    // Bounded concurrent inbound request dispatcher prevents slow RPCs (e.g.
+                    // local_llm.proxy up to 120s) from head-of-line blocking Close(4401),
+                    // run.cancel, HITL permission responses, or Ping/Pong frames.
+                    let inbound_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_WS_REQUESTS));
                     let mut terminal_offboard: Option<(u16, String)> = None;
                     loop {
                         tokio::select! {
@@ -1600,15 +1773,23 @@ impl ComputeNodeClient {
                             msg = ws_read.next() => {
                                 match msg {
                                     Some(Ok(Message::Text(txt))) => {
-                                        if let Some(resp) = self.handle_raw_frame(&txt).await {
-                                            let _ = out_tx.send(resp).await;
-                                        }
+                                        self.dispatch_ws_raw_text(
+                                            txt.as_str(),
+                                            &out_tx,
+                                            &inbound_sem,
+                                            &conn_cancel,
+                                        )
+                                        .await;
                                     }
                                     Some(Ok(Message::Binary(bin))) => {
                                         let txt = String::from_utf8_lossy(&bin);
-                                        if let Some(resp) = self.handle_raw_frame(&txt).await {
-                                            let _ = out_tx.send(resp).await;
-                                        }
+                                        self.dispatch_ws_raw_text(
+                                            &txt,
+                                            &out_tx,
+                                            &inbound_sem,
+                                            &conn_cancel,
+                                        )
+                                        .await;
                                     }
                                     Some(Ok(Message::Close(frame))) => {
                                         if let Some(cf) = frame {
@@ -1620,7 +1801,10 @@ impl ComputeNodeClient {
                                         }
                                         break;
                                     }
-                                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                                    Some(Ok(Message::Ping(_))) => {
+                                        let _ = flush_tx.try_send(());
+                                    }
+                                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                                     Some(Err(err)) => {
                                         *self.last_error.write().await = Some(err.to_string());
                                         break;
@@ -1631,9 +1815,18 @@ impl ComputeNodeClient {
                         }
                     }
 
+                    conn_cancel.cancel();
                     *self.ws_outbound_tx.write().await = None;
                     self.pending_outbound.lock().await.clear();
+                    // Cancel all active runs orphaned by the WS disconnect unless terminal offboard handles it.
+                    if terminal_offboard.is_none() {
+                        let mut runs = self.active_runs.lock().await;
+                        for (_, tok) in runs.drain() {
+                            tok.cancel();
+                        }
+                    }
                     writer.abort();
+                    let _ = writer.await;
 
                     if let Some((code, reason)) = terminal_offboard {
                         self.trigger_offboarding_kill_switch(code, &reason).await;
@@ -1692,6 +1885,77 @@ impl ComputeNodeClient {
 
         *self.ws_state.write().await = "disconnected".to_string();
         Ok(())
+    }
+
+    async fn dispatch_ws_raw_text(
+        self: &Arc<Self>,
+        raw: &str,
+        out_tx: &mpsc::Sender<NodeRpcFrame>,
+        inbound_sem: &Arc<Semaphore>,
+        conn_cancel: &CancellationToken,
+    ) {
+        let frame = match NodeRpcFrame::parse_bounded(raw) {
+            Ok(f) => f,
+            Err(EdgeError::ComputeNodeRpc {
+                rpc_code,
+                error_code,
+                message,
+            }) => {
+                let _ = out_tx
+                    .send(NodeRpcFrame::error_response(
+                        None, rpc_code, error_code, message,
+                    ))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = out_tx
+                    .send(NodeRpcFrame::error_response(
+                        None,
+                        -32700,
+                        "PARSE_ERROR",
+                        e.to_string(),
+                    ))
+                    .await;
+                return;
+            }
+        };
+
+        // Resolve responses to our outbound RPCs inline immediately (never queued behind slow requests).
+        if frame.method.is_none() {
+            self.resolve_outbound_response(frame).await;
+            return;
+        }
+
+        // Dispatch inbound requests onto bounded concurrent tasks to avoid head-of-line blocking.
+        let Ok(permit) = Arc::clone(inbound_sem).try_acquire_owned() else {
+            if let Some(id) = frame.id {
+                let _ = out_tx
+                    .send(NodeRpcFrame::error_response(
+                        Some(id),
+                        -32017,
+                        "TOO_MANY_REQUESTS",
+                        "too many concurrent inbound WS requests",
+                    ))
+                    .await;
+            }
+            return;
+        };
+
+        let client = Arc::clone(self);
+        let reply_tx = out_tx.clone();
+        let cancel = conn_cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                maybe_resp = client.handle_inbound_request(frame) => {
+                    if let Some(resp) = maybe_resp {
+                        let _ = reply_tx.send(resp).await;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1786,6 +2050,19 @@ mod tests {
             })
             .await;
         client.set_allowed_roots(vec![dir.path().to_path_buf()]).await;
+
+        // Rejects dispatch cleanly when no dispatch handler is registered
+        let no_handler_resp = client.handle_raw_frame(&dispatch_frame).await.unwrap();
+        assert_eq!(no_handler_resp.error.as_ref().unwrap().code, -32003);
+
+        // Register a mock dispatch handler -> dispatches cleanly
+        client
+            .set_dispatch_handler(Arc::new(|_params, _ev_tx, cancel_token| {
+                tokio::spawn(async move {
+                    cancel_token.cancelled().await;
+                })
+            }))
+            .await;
 
         let ok_resp = client.handle_raw_frame(&dispatch_frame).await.unwrap();
         assert!(ok_resp.error.is_none());

@@ -370,8 +370,12 @@ pub async fn inspect_server_tls_certificate(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
 
-    let server_name = ServerName::try_from(hostname.clone())
-        .map_err(|e| EdgeError::Tls(format!("invalid TLS server name '{hostname}': {e}")))?;
+    let sni_host = hostname
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&hostname);
+    let server_name = ServerName::try_from(sni_host.to_string())
+        .map_err(|e| EdgeError::Tls(format!("invalid TLS server name '{sni_host}': {e}")))?;
 
     let addr = format!("{hostname}:{port}");
     let connector = TlsConnector::from(Arc::new(tls_config));
@@ -394,7 +398,7 @@ pub async fn inspect_server_tls_certificate(
         .and_then(|g| g.clone())
         .ok_or_else(|| EdgeError::Tls("remote server did not present a TLS certificate".into()))?;
 
-    parse_cert_inspection_result(&origin, &hostname, port, &cert_der)
+    parse_cert_inspection_result(&origin, sni_host, port, &cert_der)
 }
 
 /// Parses raw leaf DER certificate bytes into a `ServerCertInspectionResult`.

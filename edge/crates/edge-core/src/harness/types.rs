@@ -11,7 +11,8 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{EdgeError, EdgeResult};
 use crate::task_executor::validate_path_in_allowed_roots;
@@ -445,9 +446,49 @@ impl RunRaceStateMachine {
     }
 }
 
-/// Validates CLI extra arguments against control/NUL characters and oversized payloads.
+const FORBIDDEN_PERMISSION_BYPASS_FLAGS: &[&str] = &[
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+    "--no-sandbox",
+    "--disable-sandbox",
+];
+
+fn is_dangerous_flag_value_pair(flag_lower: &str, value_lower: &str) -> bool {
+    matches!(
+        (flag_lower, value_lower),
+        ("--permission-mode", "bypasspermissions" | "dontask")
+            | ("--approval-mode", "yolo" | "auto-edit" | "never")
+            | ("--approval-policy", "never")
+            | ("--sandbox", "danger-full-access" | "off" | "none")
+    )
+}
+
+/// Validates a single CLI option value (e.g. `model`, `external_session_id`) so untrusted values
+/// cannot inject extra flags (leading `-`), control characters, or oversized arguments.
+pub fn sanitize_cli_option_value(label: &str, value: &str) -> EdgeResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(EdgeError::Harness {
+            code: "INVALID_REQUEST",
+            message: format!(
+                "harness CLI option '{label}' must be a non-empty non-flag value without control characters"
+            ),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates CLI extra arguments against control/NUL characters, oversized payloads, and
+/// dangerous permission/sandbox bypass flags.
 pub fn sanitize_extra_args(args: &[String]) -> EdgeResult<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
+    let mut prev_flag_lower: Option<String> = None;
     for arg in args {
         if arg.len() > 4096 || arg.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(EdgeError::Harness {
@@ -455,6 +496,38 @@ pub fn sanitize_extra_args(args: &[String]) -> EdgeResult<Vec<String>> {
                 message: "harness CLI arguments must not contain control characters".to_string(),
             });
         }
+        let lower = arg.to_ascii_lowercase();
+        let (flag_part, eq_val) = match lower.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (lower.as_str(), None),
+        };
+        if FORBIDDEN_PERMISSION_BYPASS_FLAGS.contains(&flag_part) {
+            return Err(EdgeError::Harness {
+                code: "INJECTION_BLOCKED",
+                message: format!("harness CLI flag '{arg}' is strictly forbidden"),
+            });
+        }
+        if let Some(val) = eq_val
+            && is_dangerous_flag_value_pair(flag_part, val)
+        {
+            return Err(EdgeError::Harness {
+                code: "INJECTION_BLOCKED",
+                message: format!("harness CLI flag '{arg}' is strictly forbidden"),
+            });
+        }
+        if let Some(ref prev) = prev_flag_lower
+            && is_dangerous_flag_value_pair(prev, lower.as_str())
+        {
+            return Err(EdgeError::Harness {
+                code: "INJECTION_BLOCKED",
+                message: format!("harness CLI flag pair '{prev} {arg}' is strictly forbidden"),
+            });
+        }
+        prev_flag_lower = if eq_val.is_none() && lower.starts_with('-') {
+            Some(lower)
+        } else {
+            None
+        };
         clean.push(arg.clone());
     }
     Ok(clean)
@@ -475,9 +548,13 @@ pub fn resolve_sandboxed_cwd(raw_cwd: &str, allowed_roots: &[PathBuf]) -> EdgeRe
 /// Cross-platform child process handle backed by `process-wrap` (`tokio1`):
 /// - Unix: `ProcessGroup::leader()` + `KillOnDrop` (signals entire `-pgid` process group)
 /// - Windows: `JobObject` + `CreationFlags(CREATE_NO_WINDOW)` + `KillOnDrop`
+///
+/// Uses a dedicated supervisor task owning `Box<dyn ChildWrapper>` so concurrent `wait()` and
+/// `kill_tree()` calls NEVER deadlock on a shared mutex.
 pub struct ManagedProcess {
-    child: Mutex<Box<dyn ChildWrapper>>,
     pid: Option<u32>,
+    kill_tx: mpsc::Sender<(Duration, oneshot::Sender<()>)>,
+    exit_rx: watch::Receiver<Option<Result<std::process::ExitStatus, String>>>,
 }
 
 pub struct SpawnedManagedProcess {
@@ -539,10 +616,40 @@ impl ManagedProcess {
             message: "failed to capture child stderr".to_string(),
         })?;
 
+        let (kill_tx, mut kill_rx) = mpsc::channel::<(Duration, oneshot::Sender<()>)>(8);
+        let (exit_tx, exit_rx) = watch::channel(None);
+
+        tokio::spawn(async move {
+            let mut kill_waiters: Vec<oneshot::Sender<()>> = Vec::new();
+            let final_status: Result<std::process::ExitStatus, String> = tokio::select! {
+                res = child.wait() => res.map_err(|e| e.to_string()),
+                maybe_kill = kill_rx.recv() => {
+                    let grace = match maybe_kill {
+                        Some((g, ack)) => {
+                            kill_waiters.push(ack);
+                            g
+                        }
+                        None => Duration::from_millis(50),
+                    };
+                    Self::terminate_child(&mut *child, grace).await
+                }
+            };
+            let _ = exit_tx.send(Some(final_status));
+            // Notify any pending or queued kill_tree() callers cleanly.
+            for ack in kill_waiters {
+                let _ = ack.send(());
+            }
+            kill_rx.close();
+            while let Some((_, ack)) = kill_rx.recv().await {
+                let _ = ack.send(());
+            }
+        });
+
         Ok(SpawnedManagedProcess {
             process: Arc::new(Self {
-                child: Mutex::new(child),
                 pid,
+                kill_tx,
+                exit_rx,
             }),
             stdin,
             stdout,
@@ -550,51 +657,160 @@ impl ManagedProcess {
         })
     }
 
-    pub fn pid(&self) -> Option<u32> {
-        self.pid
-    }
-
-    /// Gracefully terminates the entire process tree (Unix PGID `SIGTERM` -> `SIGKILL`,
-    /// Windows `JobObject` termination) within `<= 1s`.
-    pub async fn kill_tree(&self, grace: Duration) {
-        let mut guard = self.child.lock().await;
+    async fn terminate_child(
+        child: &mut dyn ChildWrapper,
+        grace: Duration,
+    ) -> Result<std::process::ExitStatus, String> {
         #[cfg(unix)]
         {
-            let _ = guard.signal(libc::SIGTERM);
+            let _ = child.signal(libc::SIGTERM);
             let bounded = grace.clamp(Duration::from_millis(50), Duration::from_millis(500));
-            if tokio::time::timeout(bounded, guard.wait()).await.is_ok() {
-                return;
+            if let Ok(res) = tokio::time::timeout(bounded, child.wait()).await {
+                return res.map_err(|e| e.to_string());
             }
         }
         #[cfg(not(unix))]
         let _ = grace;
 
-        let _ = std::pin::Pin::from(guard.kill()).await;
-        let _ = tokio::time::timeout(Duration::from_millis(400), guard.wait()).await;
+        let _ = std::pin::Pin::from(child.kill()).await;
+        match tokio::time::timeout(Duration::from_millis(400), child.wait()).await {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("timed out waiting for killed child process".to_string()),
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Gracefully terminates the entire process tree (Unix PGID `SIGTERM` -> `SIGKILL`,
+    /// Windows `JobObject` termination) within `<= 1s` without ever deadlocking `wait()`.
+    pub async fn kill_tree(&self, grace: Duration) {
+        if self.exit_rx.borrow().is_some() {
+            return;
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.kill_tx.send((grace, ack_tx)).await.is_ok() {
+            let _ = ack_rx.await;
+        } else {
+            // Supervisor already exited or is draining; await exit_rx completion.
+            let mut rx = self.exit_rx.clone();
+            let _ = rx.wait_for(|v| v.is_some()).await;
+        }
     }
 
     pub async fn wait(&self) -> std::io::Result<std::process::ExitStatus> {
-        let mut guard = self.child.lock().await;
-        guard.wait().await
+        let mut rx = self.exit_rx.clone();
+        if rx.wait_for(|v| v.is_some()).await.is_err() {
+            return Err(std::io::Error::other("managed process supervisor exited"));
+        }
+        match rx.borrow().as_ref() {
+            Some(Ok(status)) => Ok(*status),
+            Some(Err(msg)) => Err(std::io::Error::other(msg.clone())),
+            None => Err(std::io::Error::other("managed process status unavailable")),
+        }
     }
 }
 
 /// Spawns an NDJSON writer task owning `ChildStdin`.
-pub fn spawn_stdin_json_writer(mut stdin: ChildStdin) -> mpsc::Sender<serde_json::Value> {
+pub fn spawn_stdin_json_writer(stdin: ChildStdin) -> mpsc::Sender<serde_json::Value> {
+    spawn_stdin_json_writer_with_shutdown(stdin, CancellationToken::new())
+}
+
+/// Spawns an NDJSON writer task owning `ChildStdin` that immediately closes stdin when `shutdown`
+/// is cancelled (ensuring persistent RPC daemons see EOF on turn completion even if detached tasks
+/// still hold cloned senders).
+pub fn spawn_stdin_json_writer_with_shutdown(
+    mut stdin: ChildStdin,
+    shutdown: CancellationToken,
+) -> mpsc::Sender<serde_json::Value> {
     let (tx, mut rx) = mpsc::channel::<serde_json::Value>(64);
     tokio::spawn(async move {
-        while let Some(val) = rx.recv().await {
-            if let Ok(mut line) = serde_json::to_string(&val) {
-                line.push('\n');
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                maybe_val = rx.recv() => {
+                    let Some(val) = maybe_val else { break };
+                    if let Ok(mut line) = serde_json::to_string(&val) {
+                        line.push('\n');
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
                 }
-                let _ = stdin.flush().await;
             }
         }
         let _ = stdin.shutdown().await;
     });
     tx
+}
+
+/// Backpressured async NDJSON line reader forwarding every non-empty line to `line_tx` via
+/// `.send().await` (ZERO silent `try_send` drops under burst load), while enforcing the strict
+/// 8 MiB single-line OOM guard.
+pub async fn read_ndjson_lines_to_channel<R>(stdout: R, line_tx: mpsc::Sender<String>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::with_capacity(4096);
+    let mut discarding = false;
+    let mut ready_lines: Vec<String> = Vec::new();
+    loop {
+        let avail = match reader.fill_buf().await {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(_) => break,
+        };
+        let mut consumed = 0usize;
+        while consumed < avail.len() {
+            let rem = &avail[consumed..];
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                if !discarding {
+                    let seg = &rem[..nl];
+                    if buf.len() + seg.len() <= MAX_NDJSON_LINE_BYTES {
+                        buf.extend_from_slice(seg);
+                        if let Ok(text) = std::str::from_utf8(&buf) {
+                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                ready_lines.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                    buf.clear();
+                } else {
+                    discarding = false;
+                }
+                consumed += nl + 1;
+            } else {
+                if !discarding {
+                    if buf.len() + rem.len() > MAX_NDJSON_LINE_BYTES {
+                        buf.clear();
+                        discarding = true;
+                    } else {
+                        buf.extend_from_slice(rem);
+                    }
+                }
+                consumed = avail.len();
+            }
+        }
+        reader.consume(consumed);
+        for line in ready_lines.drain(..) {
+            if line_tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    }
+    if !discarding && !buf.is_empty()
+        && let Ok(text) = std::str::from_utf8(&buf)
+    {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            let _ = line_tx.send(trimmed.to_owned()).await;
+        }
+    }
 }
 
 /// Reads NDJSON lines from any `AsyncRead` stream with a strict 8 MiB single-line OOM guard.

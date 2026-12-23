@@ -204,15 +204,67 @@ pub fn fingerprint_bytes_blake3_fastcdc(bytes: &[u8]) -> FileContentFingerprint 
     }
 }
 
-/// Streams a file via `tokio::fs::File` with a bounded 512 KiB sliding buffer to compute
-/// whole-file BLAKE3 + FastCDC chunk hashes identically to `fingerprint_bytes_blake3_fastcdc`
+/// Opens a regular file without following symlinks (`O_NOFOLLOW` on Unix) and verifies
+/// via `fstat` that the opened descriptor is a regular file (closes symlink-swap TOCTOU).
+fn open_regular_file_nofollow(path: &Path) -> EdgeResult<std::fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(EdgeError::WatchFolder(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Validates server-returned `upload_id` or `space_slug` URL path segments to prevent path traversal
+/// or query/fragment injection in multipart upload requests.
+fn validate_upload_path_segment<'a>(label: &str, value: &'a str) -> EdgeResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(EdgeError::WatchFolder(format!(
+            "invalid {label} '{value}' in upload request"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Streams a file via `tokio::fs::File` with `O_NOFOLLOW` and a bounded 512 KiB sliding buffer
+/// to compute whole-file BLAKE3 + FastCDC chunk hashes identically to `fingerprint_bytes_blake3_fastcdc`
 /// without loading the entire file into memory.
 pub async fn fingerprint_file_streaming(path: &Path) -> EdgeResult<FileContentFingerprint> {
-    let mut file = tokio::fs::File::open(path).await?;
+    fingerprint_file_streaming_bounded(path, u64::MAX).await
+}
+
+/// Bounded variant of `fingerprint_file_streaming` that aborts immediately if the file grows
+/// past `max_bytes` while being read (closing file-growth TOCTOU).
+pub async fn fingerprint_file_streaming_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> EdgeResult<FileContentFingerprint> {
+    let std_file = open_regular_file_nofollow(path)?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let max_size = CDC_MAX_SIZE as usize;
     let mut buf = vec![0u8; max_size * 2];
     let mut filled = 0usize;
     let mut eof = false;
+    let mut bytes_read_total: u64 = 0;
 
     let mut whole_hasher = blake3::Hasher::new();
     let mut total_bytes: u64 = 0;
@@ -225,6 +277,13 @@ pub async fn fingerprint_file_streaming(path: &Path) -> EdgeResult<FileContentFi
             if n == 0 {
                 eof = true;
             } else {
+                bytes_read_total = bytes_read_total.saturating_add(n as u64);
+                if bytes_read_total > max_bytes {
+                    return Err(EdgeError::WatchFolder(format!(
+                        "file '{}' exceeded maximum allowed size of {max_bytes} bytes while streaming",
+                        path.display()
+                    )));
+                }
                 filled += n;
             }
         }
@@ -529,11 +588,11 @@ impl SpaceVfsUploader {
             .json()
             .await
             .map_err(|e| EdgeError::WatchFolder(format!("invalid upload init JSON: {e}")))?;
-        let upload_id = init_json
+        let raw_upload_id = init_json
             .get("upload_id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| EdgeError::WatchFolder("upload init missing upload_id".into()))?
-            .to_string();
+            .ok_or_else(|| EdgeError::WatchFolder("upload init missing upload_id".into()))?;
+        let upload_id = validate_upload_path_segment("upload_id", raw_upload_id)?.to_string();
         let part_size = init_json
             .get("part_size_bytes")
             .or_else(|| init_json.get("part_size"))
@@ -545,8 +604,10 @@ impl SpaceVfsUploader {
     }
 
     async fn complete_upload(&self, space_slug: &str, upload_id: &str) -> EdgeResult<()> {
+        let safe_space = validate_upload_path_segment("space_slug", space_slug)?;
+        let safe_upload = validate_upload_path_segment("upload_id", upload_id)?;
         let complete_url = format!(
-            "{}/api/v1/spaces/{space_slug}/uploads/{upload_id}/complete",
+            "{}/api/v1/spaces/{safe_space}/uploads/{safe_upload}/complete",
             self.server_origin
         );
         let mut c_req = self.client.post(&complete_url);
@@ -575,8 +636,10 @@ impl SpaceVfsUploader {
         part_num: usize,
         body: Bytes,
     ) -> EdgeResult<()> {
+        let safe_space = validate_upload_path_segment("space_slug", space_slug)?;
+        let safe_upload = validate_upload_path_segment("upload_id", upload_id)?;
         let part_url = format!(
-            "{server_origin}/api/v1/spaces/{space_slug}/uploads/{upload_id}/parts/{part_num}"
+            "{server_origin}/api/v1/spaces/{safe_space}/uploads/{safe_upload}/parts/{part_num}"
         );
         let mut p_req = client
             .put(&part_url)
@@ -698,7 +761,8 @@ impl WatchUploader for SpaceVfsUploader {
                     let body = if part_len == 0 {
                         Bytes::new()
                     } else {
-                        let mut file = tokio::fs::File::open(&local_path).await?;
+                        let std_file = open_regular_file_nofollow(&local_path)?;
+                        let mut file = tokio::fs::File::from_std(std_file);
                         if offset > 0 {
                             file.seek(SeekFrom::Start(offset)).await?;
                         }
@@ -1062,8 +1126,9 @@ impl WatchFolderManager {
                 continue;
             }
 
-            // Streaming BLAKE3 + FastCDC via `tokio::fs::File` (bounded 512 KiB buffer).
-            let fp = match fingerprint_file_streaming(&real_file).await {
+            // Streaming BLAKE3 + FastCDC via O_NOFOLLOW bounded reader (512 KiB buffer + max_file_bytes cap).
+            let fp = match fingerprint_file_streaming_bounded(&real_file, self.max_file_bytes).await
+            {
                 Ok(fp) => {
                     bytes_hashed += fp.size_bytes;
                     fp

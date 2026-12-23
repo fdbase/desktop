@@ -388,11 +388,43 @@ fn validate_secret_key(key: &str) -> EdgeResult<()> {
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = unsafe { libc::geteuid() };
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(EdgeError::Credentials(format!(
+                        "private directory '{}' must be a real directory (not a symlink)",
+                        dir.display()
+                    )));
+                }
+                if meta.uid() != expected_uid {
+                    return Err(EdgeError::Credentials(format!(
+                        "private directory '{}' is owned by uid {}, expected {expected_uid}",
+                        dir.display(),
+                        meta.uid()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+                let meta = fs::symlink_metadata(dir)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
+                    return Err(EdgeError::Credentials(format!(
+                        "private directory '{}' failed ownership/non-symlink verification",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(EdgeError::Io(e)),
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
     }
     Ok(())
 }

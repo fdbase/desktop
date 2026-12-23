@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 use url::Url;
 
+use crate::compute_node::{read_reqwest_body_bounded, truncate_utf8_bytes};
 use crate::error::{EdgeError, EdgeResult};
 use crate::tls::build_http_client;
 
@@ -653,17 +654,36 @@ impl LocalTaskExecutor {
     }
 
     pub async fn execute(&self, request: LocalTaskRequest) -> EdgeResult<LocalTaskResult> {
-        // Acquire concurrency slot atomically
-        let max = self.max_slots.load(Ordering::Relaxed);
-        let prev = self.active_slots.fetch_add(1, Ordering::AcqRel);
-        if prev >= max {
-            self.active_slots.fetch_sub(1, Ordering::AcqRel);
-            self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(EdgeError::TaskExecutor {
-                code: "SLOTS_EXHAUSTED",
-                message: format!("local task concurrency limit reached ({prev}/{max})"),
-            });
+        struct SlotGuard<'a>(&'a AtomicUsize);
+        impl Drop for SlotGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
         }
+
+        // Acquire concurrency slot atomically via CAS and release via RAII Drop guard so
+        // cancelling/dropping the future mid-await NEVER leaks slots.
+        let max = self.max_slots.load(Ordering::Relaxed);
+        let mut cur = self.active_slots.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                self.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return Err(EdgeError::TaskExecutor {
+                    code: "SLOTS_EXHAUSTED",
+                    message: format!("local task concurrency limit reached ({cur}/{max})"),
+                });
+            }
+            match self.active_slots.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        let _slot_guard = SlotGuard(&self.active_slots);
 
         let started_at = Utc::now().to_rfc3339();
         let started = Instant::now();
@@ -727,7 +747,7 @@ impl LocalTaskExecutor {
         })
         .await;
 
-        self.active_slots.fetch_sub(1, Ordering::AcqRel);
+        drop(_slot_guard);
 
         match exec_res {
             Ok(Ok(output)) => {
@@ -861,26 +881,34 @@ impl LocalTaskExecutor {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
+            let raw = read_reqwest_body_bounded(resp, 4096)
+                .await
+                .unwrap_or_default();
+            let detail = String::from_utf8_lossy(&raw);
             return Err(EdgeError::TaskExecutor {
                 code: "OLLAMA_ERROR",
                 message: format!(
                     "Ollama returned HTTP {status}: {}",
-                    &detail[..detail.len().min(200)]
+                    truncate_utf8_bytes(&detail, 200)
                 ),
             });
         }
 
-        let bytes = resp.bytes().await.map_err(|e| EdgeError::TaskExecutor {
-            code: "OLLAMA_ERROR",
-            message: format!("failed reading Ollama response: {e}"),
-        })?;
-        if bytes.len() > MAX_OLLAMA_CHAT_RESPONSE_BYTES {
-            return Err(EdgeError::TaskExecutor {
-                code: "OLLAMA_ERROR",
-                message: "Ollama response exceeded 4 MiB ceiling".to_string(),
-            });
-        }
+        let bytes = read_reqwest_body_bounded(resp, MAX_OLLAMA_CHAT_RESPONSE_BYTES)
+            .await
+            .map_err(|msg| {
+                if msg.contains("ceiling") {
+                    EdgeError::TaskExecutor {
+                        code: "OLLAMA_ERROR",
+                        message: "Ollama response exceeded 4 MiB ceiling".to_string(),
+                    }
+                } else {
+                    EdgeError::TaskExecutor {
+                        code: "OLLAMA_ERROR",
+                        message: format!("failed reading Ollama response: {msg}"),
+                    }
+                }
+            })?;
 
         let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
         let role = parsed

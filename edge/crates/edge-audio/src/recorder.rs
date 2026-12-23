@@ -23,6 +23,23 @@ pub struct CrashSafeWavWriter {
     flush_interval_samples: u64,
 }
 
+fn create_private_file(path: &Path) -> AudioResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 impl CrashSafeWavWriter {
     pub fn create(path: impl AsRef<Path>, sample_rate: u32, channels: u16) -> AudioResult<Self> {
         let path = path.as_ref().to_path_buf();
@@ -35,12 +52,7 @@ impl CrashSafeWavWriter {
             bits_per_sample: 16,
             sample_format: SampleFormat::Int,
         };
-        let file = File::create(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        let file = create_private_file(&path)?;
         let writer = WavWriter::new(BufWriter::new(file), spec)
             .map_err(|e| AudioError::Encode(format!("failed creating WAV writer: {e}")))?;
 
@@ -114,8 +126,9 @@ impl CrashSafeWavWriter {
     }
 }
 
-/// Repairs RIFF chunk size (offset 4) and `data` chunk size (offset 40) of a standard 44-byte
-/// PCM WAV file left unfinalized after a hard crash/power loss.
+/// Parses RIFF chunks starting at offset 12 to locate the real `data` chunk header and repairs
+/// both the top-level `RIFF` chunk size (offset 4) and the `data` chunk size (even when extra
+/// metadata chunks like `JUNK`, `LIST`, `fact`, or `bext` precede `data`).
 pub fn recover_unfinalized_wav(path: impl AsRef<Path>) -> AudioResult<u64> {
     let path = path.as_ref();
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -137,11 +150,44 @@ pub fn recover_unfinalized_wav(path: impl AsRef<Path>) -> AudioResult<u64> {
             "file is not a valid RIFF/WAVE header".to_string(),
         ));
     }
+
+    // Walk RIFF sub-chunks starting at offset 12 to find the actual `data` chunk.
+    let mut pos: u64 = 12;
+    let mut data_chunk_offset: Option<u64> = None;
+    let mut hdr = [0u8; 8];
+    while pos.saturating_add(8) <= total_len {
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut hdr)?;
+        let chunk_id = &hdr[0..4];
+        let chunk_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if chunk_id == b"data" {
+            data_chunk_offset = Some(pos);
+            break;
+        }
+        // RIFF chunks are word-aligned (odd sizes include 1 padding byte).
+        let padded_size = chunk_size + (chunk_size & 1);
+        let next_pos = pos.saturating_add(8).saturating_add(padded_size);
+        if next_pos <= pos || next_pos > total_len {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    let data_offset = data_chunk_offset.ok_or_else(|| {
+        AudioError::Encode("RIFF/WAVE file is missing a 'data' chunk".to_string())
+    })?;
+    let data_payload_start = data_offset.saturating_add(8);
+    if data_payload_start > total_len {
+        return Err(AudioError::Encode(
+            "WAV 'data' chunk header is truncated".to_string(),
+        ));
+    }
+
     let riff_size = (total_len - 8) as u32;
-    let data_size = (total_len - 44) as u32;
+    let data_size = (total_len - data_payload_start) as u32;
     file.seek(SeekFrom::Start(4))?;
     file.write_all(&riff_size.to_le_bytes())?;
-    file.seek(SeekFrom::Start(40))?;
+    file.seek(SeekFrom::Start(data_offset + 4))?;
     file.write_all(&data_size.to_le_bytes())?;
     file.sync_all()?;
     Ok(data_size as u64)
@@ -300,12 +346,7 @@ pub fn transcode_wav_to_flac_file(
     if let Some(parent) = flac_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out_file = File::create(flac_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(flac_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let out_file = create_private_file(flac_path)?;
     let writer = BufWriter::with_capacity(64 * 1024, out_file);
     let iter = reader
         .samples::<i16>()

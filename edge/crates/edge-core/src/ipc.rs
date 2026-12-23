@@ -836,6 +836,8 @@ async fn handle_node_enabled(
     let roots = state.task_executor.get_allowed_roots().await;
     client.set_local_capabilities(caps).await;
     client.set_allowed_roots(roots).await;
+    let discovery = discover_local_intelligence_with_options(false).await;
+    client.set_discovery_snapshot(discovery).await;
     client.attach_default_harness_dispatcher().await;
 
     let run_cancel = state.shutdown.token().child_token();
@@ -933,6 +935,7 @@ struct DiscoverRequest {
 }
 
 async fn handle_discover(
+    State(state): State<Arc<IpcAppState>>,
     Query(query): Query<DiscoverRequest>,
     body: bytes::Bytes,
 ) -> impl IntoResponse {
@@ -944,6 +947,9 @@ async fn handle_discover(
             .unwrap_or(false)
     };
     let result = discover_local_intelligence_with_options(query.force_refresh || body_force).await;
+    if let Some(node) = state.compute_node.read().await.as_ref() {
+        node.set_discovery_snapshot(result.clone()).await;
+    }
     Json(result)
 }
 
@@ -1256,26 +1262,55 @@ async fn handle_start_local_run(
         allow_personal_cli_opt_in: req.allow_personal_cli_opt_in,
         timeout_ms: req.timeout_ms,
     };
+    {
+        let active = state.active_runs.lock().await;
+        if active.contains_key(&h_req.run_id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("run '{}' is already active", h_req.run_id)
+                })),
+            )
+                .into_response();
+        }
+    }
     let (ev_tx, mut ev_rx) = mpsc::channel(128);
     match start_harness_session(h_req, &roots, ev_tx).await {
         Ok(session) => {
             let run_id = session.run_id.clone();
             let engine = session.engine.clone();
             let session = Arc::new(session);
-            state
-                .active_runs
-                .lock()
-                .await
-                .insert(run_id.clone(), session.clone());
+            {
+                let mut active = state.active_runs.lock().await;
+                if active.contains_key(&run_id) {
+                    drop(active);
+                    session.cancel("duplicate run_id").await;
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": format!("run '{run_id}' is already active")
+                        })),
+                    )
+                        .into_response();
+                }
+                active.insert(run_id.clone(), session.clone());
+            }
             let state_ev = state.clone();
             let rid_ev = run_id.clone();
+            let sess_ev = session.clone();
             tokio::spawn(async move {
                 while let Some(ev) = ev_rx.recv().await {
                     if let Ok(val) = serde_json::to_value(&ev) {
                         state_ev.emit_event("local_run_event", val);
                     }
                 }
-                state_ev.active_runs.lock().await.remove(&rid_ev);
+                let mut active = state_ev.active_runs.lock().await;
+                if active
+                    .get(&rid_ev)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &sess_ev))
+                {
+                    active.remove(&rid_ev);
+                }
             });
             (
                 StatusCode::CREATED,
@@ -1416,20 +1451,64 @@ pub async fn serve_unix_ipc(
     router: Router,
     shutdown: ShutdownController,
 ) -> EdgeResult<()> {
-    use std::os::unix::fs::PermissionsExt;
+    serve_unix_ipc_with_ready(socket_path, router, shutdown, || {}).await
+}
+
+/// Same as `serve_unix_ipc`, invoking `on_ready` strictly AFTER the UDS listener has bound and
+/// `0600` permissions are set (eliminating readiness-before-bind startup races).
+#[cfg(unix)]
+pub async fn serve_unix_ipc_with_ready<F>(
+    socket_path: PathBuf,
+    router: Router,
+    shutdown: ShutdownController,
+    on_ready: F,
+) -> EdgeResult<()>
+where
+    F: FnOnce(),
+{
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
+    let expected_uid = unsafe { libc::geteuid() };
     if let Some(parent) = socket_path.parent() {
-        ensure_private_dir(parent)?;
+        // Distinguish shared sticky root-owned temp dirs (e.g. /tmp -> /private/tmp on macOS)
+        // from dedicated private IPC directories (e.g. /tmp/fdbase-ipc-<uid> or <data_dir>/ipc).
+        let is_sticky_system_tmp = std::fs::metadata(parent)
+            .map(|m| {
+                m.is_dir()
+                    && m.uid() == 0
+                    && (m.permissions().mode() & 0o1000) != 0
+                    && (parent == std::path::Path::new("/tmp")
+                        || parent == std::path::Path::new("/private/tmp"))
+            })
+            .unwrap_or(false);
+        if !is_sticky_system_tmp {
+            ensure_private_dir(parent)?;
+            let pmeta = std::fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() || pmeta.uid() != expected_uid {
+                return Err(EdgeError::Ipc(format!(
+                    "refusing to bind IPC socket in untrusted directory '{}'",
+                    parent.display()
+                )));
+            }
+        }
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
+    if let Ok(smeta) = std::fs::symlink_metadata(&socket_path) {
+        if smeta.file_type().is_symlink() {
+            return Err(EdgeError::Ipc(format!(
+                "refusing to unlink symlink at IPC socket path '{}'",
+                socket_path.display()
+            )));
+        }
+        if smeta.file_type().is_socket() || smeta.is_file() {
+            std::fs::remove_file(&socket_path)?;
+        }
     }
 
     let listener = UnixListener::bind(&socket_path)?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-    let expected_uid = unsafe { libc::geteuid() };
     info!(path = %socket_path.display(), uid = expected_uid, "UDS IPC server listening (0600)");
+    on_ready();
 
     let token = shutdown.token();
     loop {
@@ -1482,9 +1561,23 @@ pub async fn serve_windows_named_pipe_ipc(
     router: Router,
     shutdown: ShutdownController,
 ) -> EdgeResult<()> {
+    serve_windows_named_pipe_ipc_with_ready(pipe_name, router, shutdown, || {}).await
+}
+
+#[cfg(windows)]
+pub async fn serve_windows_named_pipe_ipc_with_ready<F>(
+    pipe_name: String,
+    router: Router,
+    shutdown: ShutdownController,
+    on_ready: F,
+) -> EdgeResult<()>
+where
+    F: FnOnce(),
+{
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
     let mut is_first = true;
+    let mut ready_cb = Some(on_ready);
     let token = shutdown.token();
     info!(%pipe_name, "Windows Named Pipe IPC server listening");
 
@@ -1497,6 +1590,9 @@ pub async fn serve_windows_named_pipe_ipc(
         is_first = false;
 
         let server = create_pipe_with_owner_dacl(&opts, &pipe_name)?;
+        if let Some(cb) = ready_cb.take() {
+            cb();
+        }
 
         tokio::select! {
             _ = token.cancelled() => break,
@@ -1602,11 +1698,28 @@ pub async fn serve_ipc(
     router: Router,
     shutdown: ShutdownController,
 ) -> EdgeResult<()> {
+    serve_ipc_with_ready(endpoint, router, shutdown, || {}).await
+}
+
+/// Platform-dispatched IPC entrypoint invoking `on_ready` strictly after the listener is bound.
+pub async fn serve_ipc_with_ready<F>(
+    endpoint: IpcEndpoint,
+    router: Router,
+    shutdown: ShutdownController,
+    on_ready: F,
+) -> EdgeResult<()>
+where
+    F: FnOnce(),
+{
     match endpoint {
         #[cfg(unix)]
-        IpcEndpoint::UnixSocket(path) => serve_unix_ipc(path, router, shutdown).await,
+        IpcEndpoint::UnixSocket(path) => {
+            serve_unix_ipc_with_ready(path, router, shutdown, on_ready).await
+        }
         #[cfg(windows)]
-        IpcEndpoint::NamedPipe(name) => serve_windows_named_pipe_ipc(name, router, shutdown).await,
+        IpcEndpoint::NamedPipe(name) => {
+            serve_windows_named_pipe_ipc_with_ready(name, router, shutdown, on_ready).await
+        }
     }
 }
 
