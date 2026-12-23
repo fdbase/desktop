@@ -1,0 +1,269 @@
+//! Audio DSP primitives:
+//! - `AudioResampler` (`rubato::FastFixedIn` resampling arbitrary device rates to 16 kHz mono)
+//! - `VadProcessor` (`earshot` pure-Rust VAD over 16 kHz 20ms PCM frames)
+//! - `SilenceDetector` (all-zero PCM silence detection triggering macOS TCC permission warning)
+//! - RMS linear / dBFS / peak metering
+
+use earshot::{VoiceActivityDetector, VoiceActivityProfile};
+use rubato::{FastFixedIn, PolynomialDegree, Resampler};
+use serde::{Deserialize, Serialize};
+
+use crate::{AudioError, AudioResult};
+
+/// Target sample rate for VAD & ASR pipelines (16 kHz mono).
+pub const TARGET_ASR_SAMPLE_RATE: u32 = 16_000;
+/// 20ms frame at 16 kHz = 320 samples (valid `earshot` 16 kHz frame size).
+pub const VAD_FRAME_SAMPLES_16K: usize = 320;
+
+/// Real-time audio level + VAD + TCC silence telemetry broadcast over IPC SSE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLevelFrame {
+    pub session_id: String,
+    pub rms_linear: f32,
+    pub rms_dbfs: f32,
+    pub peak_linear: f32,
+    pub speech_detected: bool,
+    pub consecutive_silent_ms: u64,
+    pub tcc_permission_suspected: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Computes linear RMS, dBFS (clamped at -96.0 dB), and linear peak for `samples`.
+pub fn compute_rms_dbfs_and_peak(samples: &[f32]) -> (f32, f32, f32) {
+    if samples.is_empty() {
+        return (0.0, -96.0, 0.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += (s as f64) * (s as f64);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    let dbfs = if rms <= 1e-5 {
+        -96.0
+    } else {
+        (20.0 * rms.log10()).clamp(-96.0, 0.0)
+    };
+    (rms, dbfs, peak)
+}
+
+/// Downmixes interleaved multi-channel f32 audio into mono.
+pub fn downmix_interleaved_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return interleaved.to_vec();
+    }
+    let frames = interleaved.len() / channels;
+    let mut mono = Vec::with_capacity(frames);
+    let inv = 1.0_f32 / channels as f32;
+    for frame in interleaved.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push(sum * inv);
+    }
+    mono
+}
+
+/// Converts normalized `[-1.0, 1.0]` f32 PCM samples into `i16`.
+pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
+}
+
+/// Detects sustained all-zero PCM buffers (the classic symptom on macOS when Screen & System
+/// Audio Recording or Microphone TCC permission was denied, because CoreAudio still delivers
+/// zero-filled buffers rather than an OS error).
+#[derive(Debug, Clone)]
+pub struct SilenceDetector {
+    zero_epsilon: f32,
+    tcc_warning_threshold_ms: u64,
+    consecutive_silent_ms: u64,
+    saw_non_zero_ever: bool,
+}
+
+impl SilenceDetector {
+    pub fn new(tcc_warning_threshold_ms: u64) -> Self {
+        Self {
+            zero_epsilon: 1e-7,
+            tcc_warning_threshold_ms: tcc_warning_threshold_ms.max(200),
+            consecutive_silent_ms: 0,
+            saw_non_zero_ever: false,
+        }
+    }
+
+    /// Feeds a chunk of f32 samples and returns `(consecutive_silent_ms, tcc_permission_suspected)`.
+    pub fn observe(&mut self, samples: &[f32], sample_rate: u32) -> (u64, bool) {
+        if samples.is_empty() || sample_rate == 0 {
+            return (self.consecutive_silent_ms, self.is_tcc_suspected());
+        }
+        let duration_ms = ((samples.len() as u64) * 1000) / sample_rate as u64;
+        let all_zero = samples.iter().all(|s| s.abs() <= self.zero_epsilon);
+        if all_zero {
+            self.consecutive_silent_ms = self.consecutive_silent_ms.saturating_add(duration_ms.max(1));
+        } else {
+            self.saw_non_zero_ever = true;
+            self.consecutive_silent_ms = 0;
+        }
+        (self.consecutive_silent_ms, self.is_tcc_suspected())
+    }
+
+    pub fn is_tcc_suspected(&self) -> bool {
+        !self.saw_non_zero_ever && self.consecutive_silent_ms >= self.tcc_warning_threshold_ms
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_silent_ms = 0;
+        self.saw_non_zero_ever = false;
+    }
+}
+
+/// Mono audio resampler converting arbitrary device sample rates (e.g. 48 kHz / 44.1 kHz)
+/// to 16 kHz mono using `rubato::FastFixedIn`.
+pub struct MonoResampler {
+    source_rate: u32,
+    target_rate: u32,
+    chunk_size: usize,
+    resampler: Option<FastFixedIn<f32>>,
+    pending_in: Vec<f32>,
+}
+
+impl MonoResampler {
+    pub fn new(source_rate: u32, target_rate: u32) -> AudioResult<Self> {
+        if source_rate == 0 || target_rate == 0 {
+            return Err(AudioError::Dsp("sample rate must be non-zero".to_string()));
+        }
+        let chunk_size = 1024;
+        let resampler = if source_rate == target_rate {
+            None
+        } else {
+            let ratio = target_rate as f64 / source_rate as f64;
+            let r = FastFixedIn::<f32>::new(ratio, 1.1, PolynomialDegree::Cubic, chunk_size, 1)
+                .map_err(|e| AudioError::Dsp(format!("rubato resampler init failed: {e}")))?;
+            Some(r)
+        };
+        Ok(Self {
+            source_rate,
+            target_rate,
+            chunk_size,
+            resampler,
+            pending_in: Vec::new(),
+        })
+    }
+
+    pub fn source_rate(&self) -> u32 {
+        self.source_rate
+    }
+
+    pub fn target_rate(&self) -> u32 {
+        self.target_rate
+    }
+
+    /// Feeds mono f32 samples at `source_rate` and returns resampled mono samples at `target_rate`.
+    pub fn process(&mut self, mono_in: &[f32]) -> AudioResult<Vec<f32>> {
+        let Some(ref mut resampler) = self.resampler else {
+            return Ok(mono_in.to_vec());
+        };
+        self.pending_in.extend_from_slice(mono_in);
+        let mut out = Vec::new();
+        while self.pending_in.len() >= self.chunk_size {
+            let chunk: Vec<f32> = self.pending_in.drain(..self.chunk_size).collect();
+            let waves_in = [chunk];
+            let waves_out = resampler
+                .process(&waves_in, None)
+                .map_err(|e| AudioError::Dsp(format!("rubato resample failed: {e}")))?;
+            if let Some(ch0) = waves_out.first() {
+                out.extend_from_slice(ch0);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Pure-Rust voice activity detector wrapping `earshot` over 16 kHz mono 20ms (`320`-sample) frames.
+pub struct VadProcessor {
+    vad: VoiceActivityDetector,
+    pending_16k: Vec<i16>,
+    last_speech: bool,
+}
+
+impl Default for VadProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VadProcessor {
+    pub fn new() -> Self {
+        Self {
+            vad: VoiceActivityDetector::new(VoiceActivityProfile::QUALITY),
+            pending_16k: Vec::new(),
+            last_speech: false,
+        }
+    }
+
+    /// Feeds 16 kHz mono `i16` samples and returns whether speech was detected in any 20ms frame.
+    pub fn process_16k_i16(&mut self, samples: &[i16]) -> bool {
+        self.pending_16k.extend_from_slice(samples);
+        let mut any_speech = false;
+        while self.pending_16k.len() >= VAD_FRAME_SAMPLES_16K {
+            let frame: Vec<i16> = self.pending_16k.drain(..VAD_FRAME_SAMPLES_16K).collect();
+            if let Ok(is_speech) = self.vad.predict_16khz(&frame) {
+                self.last_speech = is_speech;
+                if is_speech {
+                    any_speech = true;
+                }
+            }
+        }
+        any_speech || self.last_speech
+    }
+
+    pub fn reset(&mut self) {
+        self.vad.reset();
+        self.pending_16k.clear();
+        self.last_speech = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_detector_flags_sustained_all_zero_pcm_for_tcc_prompt() {
+        let mut det = SilenceDetector::new(1_000);
+        let zeros = vec![0.0_f32; 16_000]; // 1.0s at 16 kHz
+        let (ms, suspected) = det.observe(&zeros, 16_000);
+        assert_eq!(ms, 1_000);
+        assert!(suspected);
+
+        // Once real non-zero signal arrives, TCC warning clears permanently
+        let tone = vec![0.25_f32; 160];
+        let (ms2, suspected2) = det.observe(&tone, 16_000);
+        assert_eq!(ms2, 0);
+        assert!(!suspected2);
+    }
+
+    #[test]
+    fn resampler_converts_48k_to_16k_and_vad_runs_cleanly() {
+        let mut resampler = MonoResampler::new(48_000, TARGET_ASR_SAMPLE_RATE).unwrap();
+        let mut input = Vec::with_capacity(4800);
+        for i in 0..4800 {
+            let t = i as f32 / 48_000.0;
+            input.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4);
+        }
+        let out = resampler.process(&input).unwrap();
+        assert!(out.len() >= 1000 && out.len() <= 2000);
+
+        let (rms, dbfs, peak) = compute_rms_dbfs_and_peak(&out);
+        assert!(rms > 0.1 && peak > 0.2 && dbfs > -20.0);
+
+        let mut vad = VadProcessor::new();
+        let i16_buf = f32_to_i16(&out);
+        let _ = vad.process_16k_i16(&i16_buf);
+    }
+}

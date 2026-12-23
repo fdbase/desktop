@@ -1,0 +1,29 @@
+[package]
+name = "fdbase-edge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FDBase Desktop native Rust sidecar integrating edge-core and edge-audio"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fdbase-edge"
+path = "src/main.rs"
+
+[dependencies]
+edge-core = { path = "../edge-core" }
+edge-audio = { path = "../edge-audio" }
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

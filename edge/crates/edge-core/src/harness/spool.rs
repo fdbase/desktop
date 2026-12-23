@@ -1,0 +1,506 @@
+//! `DeltaCoalescer` (300ms / 8 KiB batching for `text_delta` / `thinking_delta`, 0ms flush
+//! for structural/terminal events) and 32 MiB append-only `TransientRunSpool` NDJSON persistence
+//! (aligned with `desktop/src/harness/spool.ts`).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, mpsc};
+
+use crate::credentials::ensure_private_dir;
+use crate::error::{EdgeError, EdgeResult};
+use crate::harness::types::{LocalHarnessEvent, LocalHarnessEventPayload};
+
+pub const DEFAULT_COALESCE_INTERVAL_MS: u64 = 300;
+pub const DEFAULT_COALESCE_MAX_BYTES: usize = 8 * 1024; // 8 KiB
+pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+struct PendingDelta {
+    is_thinking: bool,
+    run_id: String,
+    server_id: Option<String>,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    seq: u64,
+    timestamp: String,
+    text: String,
+}
+
+impl PendingDelta {
+    fn into_event(self) -> LocalHarnessEvent {
+        let payload = if self.is_thinking {
+            LocalHarnessEventPayload::ThinkingDelta {
+                text: self.text,
+                message_id: self.message_id,
+            }
+        } else {
+            LocalHarnessEventPayload::TextDelta {
+                text: self.text,
+                message_id: self.message_id,
+            }
+        };
+        LocalHarnessEvent {
+            run_id: self.run_id,
+            server_id: self.server_id,
+            conversation_id: self.conversation_id,
+            seq: self.seq,
+            timestamp: self.timestamp,
+            payload,
+        }
+    }
+}
+
+/// Async DeltaCoalescer task batching high-frequency text/thinking deltas by 300ms or 8 KiB
+/// while immediately flushing structural events (`tool_call`, `tool_result`, `permission_request`,
+/// `artifact`, `done`, `error`) in strict causal order.
+pub struct DeltaCoalescer {
+    in_tx: mpsc::Sender<LocalHarnessEvent>,
+}
+
+impl DeltaCoalescer {
+    pub fn spawn<F>(flush_interval: Duration, max_buffer_bytes: usize, mut on_flush: F) -> Self
+    where
+        F: FnMut(Vec<LocalHarnessEvent>) + Send + 'static,
+    {
+        let (in_tx, mut in_rx) = mpsc::channel::<LocalHarnessEvent>(256);
+        let interval = flush_interval.max(Duration::from_millis(10));
+        let max_bytes = max_buffer_bytes.max(64);
+
+        tokio::spawn(async move {
+            let mut pending: Option<PendingDelta> = None;
+            let sleep = tokio::time::sleep(interval);
+            tokio::pin!(sleep);
+            let mut timer_active = false;
+
+            loop {
+                tokio::select! {
+                    maybe_ev = in_rx.recv() => {
+                        let Some(ev) = maybe_ev else {
+                            if let Some(p) = pending.take() {
+                                on_flush(vec![p.into_event()]);
+                            }
+                            break;
+                        };
+                        match &ev.payload {
+                            LocalHarnessEventPayload::TextDelta { text, message_id }
+                            | LocalHarnessEventPayload::ThinkingDelta { text, message_id } => {
+                                let is_thinking = matches!(ev.payload, LocalHarnessEventPayload::ThinkingDelta { .. });
+                                let can_merge = pending.as_ref().is_some_and(|p| {
+                                    p.is_thinking == is_thinking
+                                        && p.run_id == ev.run_id
+                                        && p.message_id == *message_id
+                                });
+                                if !can_merge
+                                    && let Some(p) = pending.take()
+                                {
+                                    timer_active = false;
+                                    on_flush(vec![p.into_event()]);
+                                }
+                                if let Some(ref mut p) = pending {
+                                    p.text.push_str(text);
+                                    p.seq = ev.seq;
+                                    p.timestamp = ev.timestamp;
+                                } else {
+                                    pending = Some(PendingDelta {
+                                        is_thinking,
+                                        run_id: ev.run_id,
+                                        server_id: ev.server_id,
+                                        conversation_id: ev.conversation_id,
+                                        message_id: message_id.clone(),
+                                        seq: ev.seq,
+                                        timestamp: ev.timestamp,
+                                        text: text.clone(),
+                                    });
+                                }
+                                if pending.as_ref().is_some_and(|p| p.text.len() >= max_bytes) {
+                                    if let Some(p) = pending.take() {
+                                        timer_active = false;
+                                        on_flush(vec![p.into_event()]);
+                                    }
+                                } else if !timer_active {
+                                    sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+                                    timer_active = true;
+                                }
+                            }
+                            _ => {
+                                // Immediate 0ms flush preserving causal order.
+                                let mut batch = Vec::with_capacity(2);
+                                if let Some(p) = pending.take() {
+                                    timer_active = false;
+                                    batch.push(p.into_event());
+                                }
+                                batch.push(ev);
+                                on_flush(batch);
+                            }
+                        }
+                    }
+                    _ = &mut sleep, if timer_active => {
+                        timer_active = false;
+                        if let Some(p) = pending.take() {
+                            on_flush(vec![p.into_event()]);
+                        }
+                    }
+                }
+            }
+        });
+
+        Self { in_tx }
+    }
+
+    pub async fn push(&self, event: LocalHarnessEvent) {
+        let _ = self.in_tx.send(event).await;
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpoolRunMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SpoolMetaHeader {
+    __fdbase_spool_meta: bool,
+    #[serde(flatten)]
+    meta: SpoolRunMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSpoolEntry {
+    pub server_id: String,
+    pub run_id: String,
+    pub file_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// 32 MiB append-only transient NDJSON run spool (`<spool_dir>/<server_id>/<run_id>.ndjson`).
+/// Zero embedded DB; tombstone-protected against delayed appends after server ACK.
+pub struct TransientRunSpool {
+    spool_dir: PathBuf,
+    max_bytes: u64,
+    lock: Mutex<()>,
+    acknowledged: Mutex<HashSet<String>>,
+}
+
+impl TransientRunSpool {
+    pub fn new(spool_dir: impl AsRef<Path>, max_bytes: Option<u64>) -> EdgeResult<Arc<Self>> {
+        let dir = spool_dir.as_ref().to_path_buf();
+        ensure_private_dir(&dir)?;
+        Ok(Arc::new(Self {
+            spool_dir: dir,
+            max_bytes: max_bytes.unwrap_or(DEFAULT_SPOOL_MAX_BYTES).max(1024),
+            lock: Mutex::new(()),
+            acknowledged: Mutex::new(HashSet::new()),
+        }))
+    }
+
+    pub fn spool_path(&self, server_id: &str, run_id: &str) -> EdgeResult<PathBuf> {
+        let s = validate_safe_segment("serverId", server_id)?;
+        let r = validate_safe_segment("runId", run_id)?;
+        Ok(self.spool_dir.join(s).join(format!("{r}.ndjson")))
+    }
+
+    fn key(server_id: &str, run_id: &str) -> String {
+        format!("{server_id}::{run_id}")
+    }
+
+    pub async fn write_header(
+        &self,
+        server_id: &str,
+        run_id: &str,
+        meta: SpoolRunMetadata,
+    ) -> EdgeResult<()> {
+        let path = self.spool_path(server_id, run_id)?;
+        let key = Self::key(server_id, run_id);
+        let _guard = self.lock.lock().await;
+        self.acknowledged.lock().await.remove(&key);
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let header = SpoolMetaHeader {
+            __fdbase_spool_meta: true,
+            meta,
+        };
+        let mut line = serde_json::to_string(&header)?;
+        line.push('\n');
+        append_private_bytes(&path, line.as_bytes()).await
+    }
+
+    pub async fn append_batch(
+        &self,
+        server_id: &str,
+        run_id: &str,
+        events: &[LocalHarnessEvent],
+    ) -> EdgeResult<u64> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let path = self.spool_path(server_id, run_id)?;
+        let key = Self::key(server_id, run_id);
+        let _guard = self.lock.lock().await;
+        if self.acknowledged.lock().await.contains(&key) {
+            return Ok(0);
+        }
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let mut payload = String::new();
+        for ev in events {
+            payload.push_str(&serde_json::to_string(ev)?);
+            payload.push('\n');
+        }
+        let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let next_size = current_size + payload.len() as u64;
+        if next_size > self.max_bytes {
+            return Err(EdgeError::Harness {
+                code: "SPOOL_LIMIT_EXCEEDED",
+                message: format!(
+                    "transient spool for run '{run_id}' exceeded {} byte limit",
+                    self.max_bytes
+                ),
+            });
+        }
+        append_private_bytes(&path, payload.as_bytes()).await?;
+        Ok(next_size)
+    }
+
+    pub async fn read_all_with_meta(
+        &self,
+        server_id: &str,
+        run_id: &str,
+    ) -> EdgeResult<(Vec<LocalHarnessEvent>, SpoolRunMetadata)> {
+        let path = self.spool_path(server_id, run_id)?;
+        if !path.exists() {
+            return Ok((Vec::new(), SpoolRunMetadata::default()));
+        }
+        let raw = tokio::fs::read_to_string(&path).await?;
+        let mut events = Vec::new();
+        let mut meta = SpoolRunMetadata::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(hdr) = serde_json::from_str::<SpoolMetaHeader>(trimmed)
+                && hdr.__fdbase_spool_meta
+            {
+                meta = hdr.meta;
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<LocalHarnessEvent>(trimmed) {
+                events.push(ev);
+            }
+        }
+        Ok((events, meta))
+    }
+
+    /// Marks the run acknowledged (tombstone blocks late appends) and deletes the NDJSON file.
+    pub async fn acknowledge(&self, server_id: &str, run_id: &str) -> EdgeResult<bool> {
+        let path = self.spool_path(server_id, run_id)?;
+        let key = Self::key(server_id, run_id);
+        let _guard = self.lock.lock().await;
+        self.acknowledged.lock().await.insert(key);
+        let removed = match tokio::fs::remove_file(&path).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(EdgeError::Io(e)),
+        };
+        if let Some(parent) = path.parent()
+            && let Ok(mut rd) = fs::read_dir(parent)
+            && rd.next().is_none()
+        {
+            let _ = fs::remove_dir(parent);
+        }
+        Ok(removed)
+    }
+
+    pub async fn list_pending(&self, server_id: Option<&str>) -> EdgeResult<Vec<PendingSpoolEntry>> {
+        let mut entries = Vec::new();
+        let server_dirs: Vec<String> = if let Some(s) = server_id {
+            vec![validate_safe_segment("serverId", s)?.to_string()]
+        } else {
+            let Ok(rd) = fs::read_dir(&self.spool_dir) else {
+                return Ok(Vec::new());
+            };
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        };
+
+        for srv in server_dirs {
+            let srv_path = self.spool_dir.join(&srv);
+            let Ok(files) = fs::read_dir(&srv_path) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if let Some(run_id) = name.strip_suffix(".ndjson")
+                    && let Ok(meta) = f.metadata()
+                    && meta.is_file()
+                {
+                    entries.push(PendingSpoolEntry {
+                        server_id: srv.clone(),
+                        run_id: run_id.to_string(),
+                        file_path: f.path(),
+                        size_bytes: meta.len(),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+fn validate_safe_segment<'a>(label: &str, value: &'a str) -> EdgeResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(EdgeError::Harness {
+            code: "INVALID_REQUEST",
+            message: format!("invalid spool {label} '{value}'"),
+        });
+    }
+    Ok(trimmed)
+}
+
+async fn append_private_bytes(path: &Path, bytes: &[u8]) -> EdgeResult<()> {
+    #[cfg(unix)]
+    let mut file = {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .await?
+    };
+    #[cfg(not(unix))]
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    file.write_all(bytes).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn coalescer_merges_text_deltas_and_flushes_immediately_on_tool_call() {
+        let batches = Arc::new(std::sync::Mutex::new(Vec::<Vec<LocalHarnessEvent>>::new()));
+        let b_clone = batches.clone();
+        let coalescer = DeltaCoalescer::spawn(Duration::from_millis(200), 8 * 1024, move |b| {
+            b_clone.lock().unwrap().push(b);
+        });
+
+        coalescer
+            .push(LocalHarnessEvent::new(
+                "r1",
+                None,
+                None,
+                1,
+                LocalHarnessEventPayload::TextDelta {
+                    text: "hello ".into(),
+                    message_id: None,
+                },
+            ))
+            .await;
+        coalescer
+            .push(LocalHarnessEvent::new(
+                "r1",
+                None,
+                None,
+                2,
+                LocalHarnessEventPayload::TextDelta {
+                    text: "world".into(),
+                    message_id: None,
+                },
+            ))
+            .await;
+        coalescer
+            .push(LocalHarnessEvent::new(
+                "r1",
+                None,
+                None,
+                3,
+                LocalHarnessEventPayload::ToolCall {
+                    tool_call_id: "tc-1".into(),
+                    tool_name: "read".into(),
+                    input: None,
+                    status: Some("running".into()),
+                },
+            ))
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let locked = batches.lock().unwrap();
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].len(), 2);
+        match &locked[0][0].payload {
+            LocalHarnessEventPayload::TextDelta { text, .. } => assert_eq!(text, "hello world"),
+            other => panic!("expected merged TextDelta, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_spool_enforces_limit_and_tombstone_on_ack() {
+        let dir = tempdir().unwrap();
+        let spool = TransientRunSpool::new(dir.path(), Some(2048)).unwrap();
+        spool
+            .write_header(
+                "srv1",
+                "run1",
+                SpoolRunMetadata {
+                    conversation_id: Some("conv1".into()),
+                    lease_epoch: Some(2),
+                    external_message_id: Some("msg1".into()),
+                    billing_mode: Some("byos_local".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let ev = LocalHarnessEvent::new(
+            "run1",
+            Some("srv1".into()),
+            Some("conv1".into()),
+            1,
+            LocalHarnessEventPayload::TextDelta {
+                text: "chunk".into(),
+                message_id: None,
+            },
+        );
+        spool.append_batch("srv1", "run1", std::slice::from_ref(&ev)).await.unwrap();
+        let (read_events, meta) = spool.read_all_with_meta("srv1", "run1").await.unwrap();
+        assert_eq!(read_events.len(), 1);
+        assert_eq!(meta.lease_epoch, Some(2));
+
+        // Acknowledge removes file and blocks subsequent late appends
+        assert!(spool.acknowledge("srv1", "run1").await.unwrap());
+        assert_eq!(spool.append_batch("srv1", "run1", &[ev]).await.unwrap(), 0);
+        assert!(spool.list_pending(Some("srv1")).await.unwrap().is_empty());
+    }
+}

@@ -1,0 +1,499 @@
+//! Secure credential storage backed by OS Keyring (macOS Keychain, Windows Credential
+//! Manager, Linux pure-Rust `zbus` Secret Service) with a verifiable AES-256-GCM + `zeroize`
+//! `0600` encrypted file fallback for headless servers and unsigned dev builds.
+//!
+//! Plaintext tokens/PATs are NEVER accepted via CLI `argv` and NEVER written to disk unencrypted.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+use zeroize::Zeroizing;
+
+use crate::error::{EdgeError, EdgeResult};
+
+const KEYRING_SERVICE: &str = "com.fdbase.edge";
+const AES_GCM_PREFIX: &str = "enc:aes256gcm:v1:";
+const AES_GCM_AAD: &[u8] = b"fdbase-edge-secret:v1";
+const AES_KEY_BYTES: usize = 32;
+const AES_NONCE_BYTES: usize = 12;
+
+/// Trait implemented by secure secret storage backends.
+pub trait CredentialStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn set_secret(&self, key: &str, secret: &str) -> EdgeResult<()>;
+    fn get_secret(&self, key: &str) -> EdgeResult<Option<Zeroizing<String>>>;
+    fn delete_secret(&self, key: &str) -> EdgeResult<bool>;
+}
+
+/// OS-native keyring backend powered by `keyring` (`apple-native`, `windows-native`,
+/// and Linux pure-Rust `sync-secret-service` / `zbus` + `crypto-rust`).
+pub struct KeyringCredentialStore {
+    service: String,
+}
+
+impl Default for KeyringCredentialStore {
+    fn default() -> Self {
+        Self::new(KEYRING_SERVICE)
+    }
+}
+
+impl KeyringCredentialStore {
+    pub fn new(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+
+    fn entry(&self, key: &str) -> EdgeResult<keyring::Entry> {
+        validate_secret_key(key)?;
+        keyring::Entry::new(&self.service, key)
+            .map_err(|e| EdgeError::Credentials(format!("keyring init failed: {e}")))
+    }
+}
+
+impl CredentialStore for KeyringCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        "os-keyring"
+    }
+
+    fn set_secret(&self, key: &str, secret: &str) -> EdgeResult<()> {
+        let entry = self.entry(key)?;
+        entry
+            .set_password(secret)
+            .map_err(|e| EdgeError::Credentials(format!("keyring set_password failed: {e}")))
+    }
+
+    fn get_secret(&self, key: &str) -> EdgeResult<Option<Zeroizing<String>>> {
+        let entry = self.entry(key)?;
+        match entry.get_password() {
+            Ok(pw) => Ok(Some(Zeroizing::new(pw))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(EdgeError::Credentials(format!(
+                "keyring get_password failed: {e}"
+            ))),
+        }
+    }
+
+    fn delete_secret(&self, key: &str) -> EdgeResult<bool> {
+        let entry = self.entry(key)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(EdgeError::Credentials(format!(
+                "keyring delete_credential failed: {e}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct EncryptedVaultFile {
+    version: u32,
+    entries: BTreeMap<String, String>,
+}
+
+/// Headless-safe AES-256-GCM encrypted file store (`0700` dir, `0600` key & vault files,
+/// zeroized in-memory key and plaintext buffers).
+pub struct EncryptedFileCredentialStore {
+    vault_path: PathBuf,
+    key: Zeroizing<[u8; AES_KEY_BYTES]>,
+    lock: Mutex<()>,
+}
+
+impl EncryptedFileCredentialStore {
+    /// Opens or initializes an encrypted file store inside `dir`.
+    pub fn open_in_dir(dir: impl AsRef<Path>) -> EdgeResult<Self> {
+        let dir = dir.as_ref();
+        ensure_private_dir(dir)?;
+        let key_path = dir.join("credentials.key");
+        let vault_path = dir.join("credentials.enc.json");
+        let key = load_or_create_key_file(&key_path)?;
+        Ok(Self {
+            vault_path,
+            key,
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Creates a store backed by an explicit 32-byte key (useful for deterministic tests).
+    pub fn with_explicit_key(vault_path: PathBuf, raw_key: [u8; AES_KEY_BYTES]) -> EdgeResult<Self> {
+        if let Some(parent) = vault_path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        Ok(Self {
+            vault_path,
+            key: Zeroizing::new(raw_key),
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Encrypts a plaintext secret into the versioned AES-256-GCM envelope.
+    pub fn encrypt_value(&self, plaintext: &str) -> EdgeResult<String> {
+        let cipher = Aes256Gcm::new_from_slice(&*self.key)
+            .map_err(|e| EdgeError::Credentials(format!("cipher init failed: {e}")))?;
+        let mut nonce_bytes = [0u8; AES_NONCE_BYTES];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: AES_GCM_AAD,
+                },
+            )
+            .map_err(|e| EdgeError::Credentials(format!("AES-256-GCM encryption failed: {e}")))?;
+
+        Ok(format!(
+            "{}{}:{}",
+            AES_GCM_PREFIX,
+            BASE64.encode(nonce_bytes),
+            BASE64.encode(ciphertext)
+        ))
+    }
+
+    /// Decrypts a versioned AES-256-GCM envelope into a zeroizing string buffer.
+    pub fn decrypt_value(&self, envelope: &str) -> EdgeResult<Zeroizing<String>> {
+        let rest = envelope.strip_prefix(AES_GCM_PREFIX).ok_or_else(|| {
+            EdgeError::Credentials("invalid AES-256-GCM ciphertext envelope prefix".to_string())
+        })?;
+        let (nonce_b64, ct_b64) = rest.split_once(':').ok_or_else(|| {
+            EdgeError::Credentials("malformed AES-256-GCM ciphertext envelope".to_string())
+        })?;
+        let nonce_bytes = BASE64
+            .decode(nonce_b64)
+            .map_err(|e| EdgeError::Credentials(format!("invalid nonce base64: {e}")))?;
+        if nonce_bytes.len() != AES_NONCE_BYTES {
+            return Err(EdgeError::Credentials(
+                "invalid AES-256-GCM nonce length".to_string(),
+            ));
+        }
+        let ct = BASE64
+            .decode(ct_b64)
+            .map_err(|e| EdgeError::Credentials(format!("invalid ciphertext base64: {e}")))?;
+
+        let cipher = Aes256Gcm::new_from_slice(&*self.key)
+            .map_err(|e| EdgeError::Credentials(format!("cipher init failed: {e}")))?;
+        let plain_bytes = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: &ct,
+                        aad: AES_GCM_AAD,
+                    },
+                )
+                .map_err(|_| {
+                    EdgeError::Credentials(
+                        "AES-256-GCM decryption failed (wrong key or tampered ciphertext)"
+                            .to_string(),
+                    )
+                })?,
+        );
+        let text = String::from_utf8(plain_bytes.to_vec())
+            .map_err(|e| EdgeError::Credentials(format!("decrypted secret is not UTF-8: {e}")))?;
+        Ok(Zeroizing::new(text))
+    }
+
+    fn read_vault(&self) -> EdgeResult<EncryptedVaultFile> {
+        if !self.vault_path.exists() {
+            return Ok(EncryptedVaultFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            });
+        }
+        let raw = fs::read_to_string(&self.vault_path)?;
+        let vault: EncryptedVaultFile = serde_json::from_str(&raw)?;
+        for (k, v) in &vault.entries {
+            if !v.starts_with(AES_GCM_PREFIX) {
+                return Err(EdgeError::Credentials(format!(
+                    "refusing to load unencrypted credential entry for key '{k}'"
+                )));
+            }
+        }
+        Ok(vault)
+    }
+
+    fn write_vault(&self, vault: &EncryptedVaultFile) -> EdgeResult<()> {
+        let mut data = serde_json::to_string_pretty(vault)?;
+        data.push('\n');
+        atomic_write_private_file(&self.vault_path, data.as_bytes())
+    }
+}
+
+impl CredentialStore for EncryptedFileCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        "aes-256-gcm-file"
+    }
+
+    fn set_secret(&self, key: &str, secret: &str) -> EdgeResult<()> {
+        validate_secret_key(key)?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| EdgeError::Credentials("credential store mutex poisoned".to_string()))?;
+        let mut vault = self.read_vault()?;
+        vault.version = 1;
+        vault
+            .entries
+            .insert(key.to_string(), self.encrypt_value(secret)?);
+        self.write_vault(&vault)
+    }
+
+    fn get_secret(&self, key: &str) -> EdgeResult<Option<Zeroizing<String>>> {
+        validate_secret_key(key)?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| EdgeError::Credentials("credential store mutex poisoned".to_string()))?;
+        let vault = self.read_vault()?;
+        match vault.entries.get(key) {
+            Some(enc) => Ok(Some(self.decrypt_value(enc)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn delete_secret(&self, key: &str) -> EdgeResult<bool> {
+        validate_secret_key(key)?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| EdgeError::Credentials("credential store mutex poisoned".to_string()))?;
+        let mut vault = self.read_vault()?;
+        let removed = vault.entries.remove(key).is_some();
+        if removed {
+            self.write_vault(&vault)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Hybrid store that uses OS keyring when available and falls back to `aes-256-gcm` `0600`
+/// encrypted file storage in headless / CI / unsigned desktop environments.
+pub struct HybridCredentialStore {
+    keyring: Option<KeyringCredentialStore>,
+    file_fallback: EncryptedFileCredentialStore,
+}
+
+impl HybridCredentialStore {
+    pub fn open(fallback_dir: impl AsRef<Path>, prefer_file_fallback: bool) -> EdgeResult<Self> {
+        let file_fallback = EncryptedFileCredentialStore::open_in_dir(fallback_dir)?;
+        let keyring = if prefer_file_fallback {
+            None
+        } else {
+            Some(KeyringCredentialStore::default())
+        };
+        Ok(Self {
+            keyring,
+            file_fallback,
+        })
+    }
+
+    pub fn backend_summary(&self) -> &'static str {
+        if self.keyring.is_some() {
+            "os-keyring+aes-256-gcm-fallback"
+        } else {
+            "aes-256-gcm-file"
+        }
+    }
+}
+
+impl CredentialStore for HybridCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        self.backend_summary()
+    }
+
+    fn set_secret(&self, key: &str, secret: &str) -> EdgeResult<()> {
+        if let Some(ref kr) = self.keyring {
+            match kr.set_secret(key, secret) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!(%err, "OS keyring unavailable; storing secret in AES-256-GCM 0600 fallback");
+                }
+            }
+        }
+        self.file_fallback.set_secret(key, secret)
+    }
+
+    fn get_secret(&self, key: &str) -> EdgeResult<Option<Zeroizing<String>>> {
+        if let Some(ref kr) = self.keyring {
+            match kr.get_secret(key) {
+                Ok(Some(v)) => return Ok(Some(v)),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(%err, "OS keyring read failed; checking AES-256-GCM 0600 fallback");
+                }
+            }
+        }
+        self.file_fallback.get_secret(key)
+    }
+
+    fn delete_secret(&self, key: &str) -> EdgeResult<bool> {
+        let mut deleted = false;
+        if let Some(ref kr) = self.keyring
+            && let Ok(true) = kr.delete_secret(key)
+        {
+            deleted = true;
+        }
+        if self.file_fallback.delete_secret(key)? {
+            deleted = true;
+        }
+        Ok(deleted)
+    }
+}
+
+/// Safely acquires a token from an environment variable or a single stdin line,
+/// eliminating plaintext PAT leakage via process `argv`.
+pub fn read_secret_from_env_or_stdin(env_var: &str) -> EdgeResult<Zeroizing<String>> {
+    if let Ok(val) = std::env::var(env_var) {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed));
+        }
+    }
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(EdgeError::Auth(format!(
+            "missing secret: provide via env {env_var} or stdin (CLI argv is prohibited)"
+        )));
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn validate_secret_key(key: &str) -> EdgeResult<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return Err(EdgeError::Credentials(format!("invalid secret key '{key}'")));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> EdgeResult<()> {
+    if let Some(parent) = target.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let suffix: u64 = rand::thread_rng().next_u64();
+    let tmp = target.with_extension(format!("tmp.{}.{suffix:016x}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, bytes)?;
+    }
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+fn load_or_create_key_file(key_path: &Path) -> EdgeResult<Zeroizing<[u8; AES_KEY_BYTES]>> {
+    if key_path.exists() {
+        let raw_hex = Zeroizing::new(fs::read_to_string(key_path)?);
+        let decoded = Zeroizing::new(
+            hex::decode(raw_hex.trim())
+                .map_err(|e| EdgeError::Credentials(format!("invalid key file hex: {e}")))?,
+        );
+        if decoded.len() != AES_KEY_BYTES {
+            return Err(EdgeError::Credentials(format!(
+                "invalid key file length at {}",
+                key_path.display()
+            )));
+        }
+        let mut out = Zeroizing::new([0u8; AES_KEY_BYTES]);
+        out.copy_from_slice(&decoded);
+        return Ok(out);
+    }
+
+    let mut key = Zeroizing::new([0u8; AES_KEY_BYTES]);
+    rand::thread_rng().fill_bytes(&mut *key);
+    let encoded = Zeroizing::new(hex::encode(*key));
+    atomic_write_private_file(key_path, encoded.as_bytes())?;
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn encrypted_file_store_roundtrip_and_zero_plaintext_on_disk() {
+        let dir = tempdir().unwrap();
+        let store = EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap();
+        let secret = "fdbnode_super_secret_token_2026";
+        store.set_secret("server-prod:node_token", secret).unwrap();
+
+        // Raw file must never contain plaintext secret
+        let raw_disk = fs::read_to_string(dir.path().join("credentials.enc.json")).unwrap();
+        assert!(!raw_disk.contains(secret));
+        assert!(raw_disk.contains(AES_GCM_PREFIX));
+
+        let loaded = store
+            .get_secret("server-prod:node_token")
+            .unwrap()
+            .expect("secret should exist");
+        assert_eq!(loaded.as_str(), secret);
+
+        // Tampering ciphertext must fail AEAD authentication
+        let tampered = raw_disk.replace("enc:aes256gcm:v1:", "enc:aes256gcm:v1:AAAA");
+        fs::write(dir.path().join("credentials.enc.json"), tampered).unwrap();
+        assert!(store.get_secret("server-prod:node_token").is_err());
+
+        // Fresh store with same key file can delete & re-write cleanly
+        fs::remove_file(dir.path().join("credentials.enc.json")).unwrap();
+        let store2 = EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap();
+        store2.set_secret("k1", "v1").unwrap();
+        assert!(store2.delete_secret("k1").unwrap());
+        assert!(store2.get_secret("k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_unencrypted_vault_entries() {
+        let dir = tempdir().unwrap();
+        let store = EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap();
+        fs::write(
+            dir.path().join("credentials.enc.json"),
+            r#"{"version":1,"entries":{"bad":"plaintext_pat"}}"#,
+        )
+        .unwrap();
+        assert!(store.get_secret("bad").is_err());
+    }
+}

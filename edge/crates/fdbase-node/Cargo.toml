@@ -1,0 +1,25 @@
+[package]
+name = "fdbase-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone headless FDBase edge compute node daemon (zero desktop/audio dependencies)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fdbase-node"
+path = "src/main.rs"
+
+[dependencies]
+edge-core = { path = "../edge-core" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true

@@ -1,0 +1,67 @@
+[package]
+name = "edge-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless core engine for FDBase compute nodes and desktop sidecar (zero audio/desktop FFI)"
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+tokio-rustls.workspace = true
+x509-parser.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+aes-gcm.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+rand.workspace = true
+hex.workspace = true
+base64.workspace = true
+
+keyring.workspace = true
+process-wrap.workspace = true
+notify.workspace = true
+notify-debouncer-full.workspace = true
+ignore.workspace = true
+fastcdc.workspace = true
+mdns-sd.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+url.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen.workspace = true

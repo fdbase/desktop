@@ -1,0 +1,1487 @@
+//! Compute Node HTTP Heartbeat lease daemon + JSON-RPC 2.0 Reverse WebSocket client,
+//! 100% aligned with `server/internal/ext/bridge/compute_node_hub.go` and
+//! `desktop/src/compute-node.ts`.
+//!
+//! Includes:
+//! - HTTP Heartbeat lease renewal (`POST /api/v1/compute-nodes/heartbeat`)
+//! - Reverse WS (`/api/v1/compute-nodes/{slug}/ws`) with Scoped Desktop Bearer Token & SPKI pinning
+//! - Bidirectional JSON-RPC 2.0 (`node.register_capabilities`, `run.dispatch`, `run.cancel`,
+//!   `local_llm.proxy`, `run.event`, `run.permission_request`)
+//! - Exponential backoff reconnect with jitter
+//! - **3-second Offboarding Kill Switch** on terminal close codes `4401` / `4403` / `4495`
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio_tungstenite::connect_async_tls_with_config;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use url::Url;
+
+use crate::discovery::{
+    DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult,
+    get_cli_agent_spec, get_local_model_server_spec,
+};
+use crate::error::{EdgeError, EdgeResult};
+use crate::task_executor::{
+    HostHardwareInfo, assert_loopback_url, collect_host_hardware_info,
+    validate_path_in_allowed_roots,
+};
+use crate::tls::{build_http_client, build_ws_connector};
+
+pub const COMPUTE_HEARTBEAT_PATH: &str = "/api/v1/compute-nodes/heartbeat";
+pub const COMPUTE_NODE_WS_PATH_PREFIX: &str = "/api/v1/compute-nodes";
+pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Terminal WS close codes matching `compute_node_hub.go` & `compute-node.ts`.
+pub const WS_CLOSE_CODE_AUTH_REVOKED: u16 = 4401;
+pub const WS_CLOSE_CODE_USER_DISABLED: u16 = 4403;
+pub const WS_CLOSE_CODE_TLS_PIN_MISMATCH: u16 = 4495;
+
+/// Hard upper bound for Offboarding Kill Switch teardown (3 seconds).
+pub const OFFBOARDING_KILL_SWITCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub const METHOD_NODE_REGISTER_CAPABILITIES: &str = "node.register_capabilities";
+pub const METHOD_RUN_DISPATCH: &str = "run.dispatch";
+pub const METHOD_RUN_EVENT: &str = "run.event";
+pub const METHOD_RUN_CANCEL: &str = "run.cancel";
+pub const METHOD_RUN_PERMISSION_REQUEST: &str = "run.permission_request";
+pub const METHOD_LOCAL_LLM_PROXY: &str = "local_llm.proxy";
+
+const ALLOWED_LOCAL_LLM_PROXY_PATHS: &[&str] = &[
+    "/api/tags",
+    "/api/chat",
+    "/api/generate",
+    "/api/embeddings",
+    "/api/embed",
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/embeddings",
+];
+
+const FORBIDDEN_DISPATCH_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "DATABASE_URL",
+    "FDBASE_DATABASE_URL",
+    "FDBASE_DATABASE_DIRECT_URL",
+    "FDBASE_MASTER_KEY",
+];
+
+/// Fine-grained local capability switches (all default to `false`, fail-closed).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCapabilities {
+    #[serde(default)]
+    pub local_files: bool,
+    #[serde(default)]
+    pub browser_automation: bool,
+    #[serde(default)]
+    pub local_cli_agents: bool,
+    #[serde(default)]
+    pub local_model_bridge: bool,
+}
+
+/// JSON-RPC 2.0 error object matching `bridge.NodeRPCError`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NodeRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// JSON-RPC 2.0 wire envelope matching `bridge.NodeRPCFrame`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NodeRpcFrame {
+    pub jsonrpc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<NodeRpcError>,
+}
+
+impl NodeRpcFrame {
+    pub fn request(id: impl Into<serde_json::Value>, method: &str, params: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: Some(id.into()),
+            method: Some(method.to_string()),
+            params: Some(params),
+            result: None,
+            error: None,
+        }
+    }
+
+    pub fn notification(method: &str, params: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            method: Some(method.to_string()),
+            params: Some(params),
+            result: None,
+            error: None,
+        }
+    }
+
+    pub fn ok_response(id: serde_json::Value, result: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: Some(id),
+            method: None,
+            params: None,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn error_response(
+        id: Option<serde_json::Value>,
+        code: i32,
+        error_code: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: None,
+            params: None,
+            result: None,
+            error: Some(NodeRpcError {
+                code,
+                message: message.into(),
+                data: Some(serde_json::json!({ "error_code": error_code })),
+            }),
+        }
+    }
+
+    pub fn parse_bounded(raw: &str) -> EdgeResult<Self> {
+        if raw.len() > MAX_WS_FRAME_BYTES {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32600,
+                error_code: "FRAME_TOO_LARGE",
+                message: format!("WS frame exceeds {MAX_WS_FRAME_BYTES} byte limit"),
+            });
+        }
+        let frame: Self = serde_json::from_str(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32700,
+            error_code: "PARSE_ERROR",
+            message: format!("malformed JSON in WS frame: {e}"),
+        })?;
+        if frame.jsonrpc != "2.0" {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32600,
+                error_code: "INVALID_REQUEST",
+                message: "WS frame must declare jsonrpc: \"2.0\"".to_string(),
+            });
+        }
+        Ok(frame)
+    }
+}
+
+/// Exact JSON payload for `POST /api/v1/compute-nodes/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeNodeHeartbeatPayload {
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub runtime_driver: String,
+    pub labels: serde_json::Map<String, serde_json::Value>,
+    pub capabilities: serde_json::Map<String, serde_json::Value>,
+    pub max_slots: usize,
+    pub active_slots: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    pub status: String,
+    pub lease_ttl_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_agents: Option<Vec<DiscoveredCliAgent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_models: Option<Vec<DiscoveredLocalModelServer>>,
+}
+
+/// Exact JSON payload for `node.register_capabilities` matching `bridge.NodeCapabilitiesPayload`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCapabilitiesPayload {
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub protocol_version: String,
+    pub max_slots: usize,
+    pub active_slots: usize,
+    pub local_capabilities: LocalCapabilities,
+    pub capabilities: serde_json::Map<String, serde_json::Value>,
+    pub installed_agents: Vec<DiscoveredCliAgent>,
+    pub local_models: Vec<DiscoveredLocalModelServer>,
+    pub allowed_roots_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsRunDispatchParams {
+    pub run_id: String,
+    pub engine: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsRunCancelParams {
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalLlmProxyRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub engine: String,
+    #[serde(default = "default_post")]
+    pub method: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_post() -> String {
+    "POST".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalLlmProxyResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsRunEventParams {
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsPermissionRequestParams {
+    pub run_id: String,
+    pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsPermissionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    pub approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Normalizes a raw hostname/string into a Go `devstudio.validateResourceSlug`-compatible slug.
+pub fn normalize_node_slug(raw: &str, fallback_prefix: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_sep = false;
+        } else if lower == '-' || lower == '_' {
+            if !out.is_empty() && !prev_sep {
+                out.push(lower);
+                prev_sep = true;
+            }
+        } else if !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    while out.starts_with(|c: char| !c.is_ascii_lowercase()) {
+        out.remove(0);
+    }
+    while out.ends_with(['-', '_']) {
+        out.pop();
+    }
+    if out.len() > 64 {
+        out.truncate(64);
+        while out.ends_with(['-', '_']) {
+            out.pop();
+        }
+    }
+    if out.is_empty() || out.contains("--") || out.contains("__") {
+        format!("{fallback_prefix}-local")
+    } else {
+        out
+    }
+}
+
+/// Builds the canonical Reverse WS URL `/api/v1/compute-nodes/{slug}/ws`, enforcing `wss://`
+/// for non-loopback servers unless `allow_insecure_remote_ws` is explicitly true.
+pub fn build_compute_node_ws_url(
+    server_url: &str,
+    slug: &str,
+    allow_insecure_remote_ws: bool,
+) -> EdgeResult<String> {
+    let parsed = Url::parse(server_url.trim())
+        .map_err(|e| EdgeError::InvalidConfig(format!("invalid server URL '{server_url}': {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| EdgeError::InvalidConfig("server URL missing host".into()))?;
+    let is_loopback = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    );
+    if parsed.scheme() == "http" && !is_loopback && !allow_insecure_remote_ws {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32001,
+            error_code: "INSECURE_TRANSPORT",
+            message: "refusing plaintext ws:// to non-loopback server; HTTPS/WSS is required"
+                .to_string(),
+        });
+    }
+    let ws_scheme = match parsed.scheme() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        other => {
+            return Err(EdgeError::InvalidConfig(format!(
+                "unsupported scheme '{other}'"
+            )));
+        }
+    };
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!(
+        "{ws_scheme}://{host}{port_suffix}{COMPUTE_NODE_WS_PATH_PREFIX}/{slug}/ws"
+    ))
+}
+
+/// Strictly validates `run.dispatch` params with `local_cli_agents` gating, allowlisted engine,
+/// env injection defense, and `allowed_roots` `canonicalize` jail.
+pub fn validate_run_dispatch_params(
+    raw: &serde_json::Value,
+    caps: LocalCapabilities,
+    allowed_roots: &[PathBuf],
+) -> EdgeResult<WsRunDispatchParams> {
+    if !caps.local_cli_agents {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32010,
+            error_code: "TOOL_GROUP_DISABLED",
+            message: "run.dispatch rejected: localCapabilities.localCliAgents is disabled"
+                .to_string(),
+        });
+    }
+    let obj = raw.as_object().ok_or_else(|| EdgeError::ComputeNodeRpc {
+        rpc_code: -32602,
+        error_code: "INVALID_PARAMS",
+        message: "run.dispatch params must be a JSON object".to_string(),
+    })?;
+    for forbidden in ["shell", "command", "cmd", "binary", "executable", "bin", "execPath"] {
+        if obj.get(forbidden).is_some_and(|v| !v.is_null()) {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "INJECTION_BLOCKED",
+                message: format!("run.dispatch parameter '{forbidden}' is forbidden"),
+            });
+        }
+    }
+
+    let mut params: WsRunDispatchParams =
+        serde_json::from_value(raw.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid run.dispatch params: {e}"),
+        })?;
+    params.run_id = params.run_id.trim().to_string();
+    if params.run_id.is_empty()
+        || params.run_id.len() > 128
+        || !params
+            .run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: "run.dispatch requires a valid run_id".to_string(),
+        });
+    }
+    if get_cli_agent_spec(&params.engine).is_none() {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32011,
+            error_code: "INVALID_ENGINE",
+            message: format!("engine '{}' is not allowlisted", params.engine),
+        });
+    }
+    if params.args.len() > 64
+        || params
+            .args
+            .iter()
+            .any(|a| a.len() > 4096 || a.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32012,
+            error_code: "INJECTION_BLOCKED",
+            message: "run.dispatch args contain disallowed control characters or exceed limits"
+                .to_string(),
+        });
+    }
+    if let Some(ref env_map) = params.env {
+        for (k, v) in env_map {
+            let up = k.to_ascii_uppercase();
+            if FORBIDDEN_DISPATCH_ENV_KEYS.contains(&up.as_str())
+                || v.len() > 4096
+                || v.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(EdgeError::ComputeNodeRpc {
+                    rpc_code: -32012,
+                    error_code: "INJECTION_BLOCKED",
+                    message: format!("run.dispatch env key '{k}' is strictly forbidden"),
+                });
+            }
+        }
+    }
+
+    let raw_cwd = if params.cwd.trim().is_empty() {
+        allowed_roots
+            .first()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        params.cwd.trim().to_string()
+    };
+    let canonical_cwd = validate_path_in_allowed_roots(&raw_cwd, allowed_roots, true).map_err(
+        |e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32014,
+            error_code: "INVALID_CWD",
+            message: e.to_string(),
+        },
+    )?;
+    params.cwd = canonical_cwd.to_string_lossy().to_string();
+    Ok(params)
+}
+
+/// Validates `local_llm.proxy` params against allowlisted loopback engines and inference paths.
+pub fn validate_local_llm_proxy_params(
+    raw: &serde_json::Value,
+    caps: LocalCapabilities,
+) -> EdgeResult<(LocalLlmProxyRequest, String)> {
+    if !caps.local_model_bridge {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32010,
+            error_code: "TOOL_GROUP_DISABLED",
+            message: "local_llm.proxy rejected: localCapabilities.localModelBridge is disabled"
+                .to_string(),
+        });
+    }
+    let obj = raw.as_object().ok_or_else(|| EdgeError::ComputeNodeRpc {
+        rpc_code: -32602,
+        error_code: "INVALID_PARAMS",
+        message: "local_llm.proxy params must be an object".to_string(),
+    })?;
+    if obj.contains_key("url") || obj.contains_key("base_url") || obj.contains_key("endpoint_url") {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32012,
+            error_code: "SSRF_BLOCKED",
+            message: "arbitrary URLs are forbidden on local_llm.proxy".to_string(),
+        });
+    }
+
+    let mut req: LocalLlmProxyRequest =
+        serde_json::from_value(raw.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid local_llm.proxy params: {e}"),
+        })?;
+    req.method = req.method.to_ascii_uppercase();
+    if req.method != "GET" && req.method != "POST" {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: "local_llm.proxy method must be GET or POST".to_string(),
+        });
+    }
+    let spec = get_local_model_server_spec(req.engine.trim()).ok_or_else(|| {
+        EdgeError::ComputeNodeRpc {
+            rpc_code: -32011,
+            error_code: "INVALID_ENGINE",
+            message: format!("unknown local model engine '{}'", req.engine),
+        }
+    })?;
+    if !ALLOWED_LOCAL_LLM_PROXY_PATHS.contains(&req.path.trim()) {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32012,
+            error_code: "SSRF_BLOCKED",
+            message: format!("path '{}' is not in allowlisted inference paths", req.path),
+        });
+    }
+    let target = format!("{}{}", spec.base_url, req.path.trim());
+    let validated = assert_loopback_url(&target).map_err(|e| EdgeError::ComputeNodeRpc {
+        rpc_code: -32012,
+        error_code: "SSRF_BLOCKED",
+        message: e.to_string(),
+    })?;
+    Ok((req, validated.to_string()))
+}
+
+pub fn is_terminal_offboard_close_code(code: u16) -> bool {
+    matches!(
+        code,
+        WS_CLOSE_CODE_AUTH_REVOKED | WS_CLOSE_CODE_USER_DISABLED | WS_CLOSE_CODE_TLS_PIN_MISMATCH
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeNodeConfig {
+    pub server_url: String,
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub runtime_driver: String,
+    pub max_slots: usize,
+    pub lease_ttl_sec: u64,
+    pub heartbeat_interval_ms: u64,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub allow_insecure_remote_ws: bool,
+    pub pinned_cert_spki_sha256: Option<String>,
+}
+
+impl ComputeNodeConfig {
+    pub fn default_for_server(server_url: impl Into<String>, kind: &str) -> Self {
+        let hw = collect_host_hardware_info();
+        let prefix = if kind == "electron_local" {
+            "desktop"
+        } else {
+            "node"
+        };
+        let slug = normalize_node_slug(&format!("{prefix}-{}", hw.hostname), prefix);
+        Self {
+            server_url: server_url.into(),
+            slug,
+            name: format!("FDBase Edge ({})", hw.hostname),
+            kind: kind.to_string(),
+            runtime_driver: "process".to_string(),
+            max_slots: hw.cpu_count.clamp(2, 8),
+            lease_ttl_sec: 30,
+            heartbeat_interval_ms: 10_000,
+            initial_backoff_ms: 1_000,
+            max_backoff_ms: 30_000,
+            allow_insecure_remote_ws: false,
+            pinned_cert_spki_sha256: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeNodeStatusSnapshot {
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub server_url: String,
+    pub ws_state: String,
+    pub heartbeat_count: u64,
+    pub consecutive_failures: u64,
+    pub max_slots: usize,
+    pub active_slots: usize,
+    pub local_capabilities: LocalCapabilities,
+    pub allowed_roots_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub hardware: HostHardwareInfo,
+}
+
+/// Callback invoked when the Reverse WS client receives a `run.dispatch` frame.
+pub type RunDispatchHandler = Arc<
+    dyn Fn(WsRunDispatchParams, mpsc::Sender<WsRunEventParams>) -> tokio::task::JoinHandle<()>
+        + Send
+        + Sync,
+>;
+
+/// Callback invoked on terminal offboarding (4401/4403/4495) to wipe local credentials & kill runs.
+pub type OffboardHandler = Arc<dyn Fn(u16, String) + Send + Sync>;
+
+/// Unified Compute Node client managing both HTTP Heartbeat lease renewals and the
+/// Reverse WebSocket JSON-RPC 2.0 tunnel with a 3-second Offboarding Kill Switch.
+pub struct ComputeNodeClient {
+    config: ComputeNodeConfig,
+    node_token: RwLock<String>,
+    http_client: reqwest::Client,
+    loopback_client: reqwest::Client,
+    local_capabilities: RwLock<LocalCapabilities>,
+    allowed_roots: RwLock<Vec<PathBuf>>,
+    last_discovery: RwLock<Option<LocalIntelligenceDiscoveryResult>>,
+    active_runs: Mutex<HashMap<String, CancellationToken>>,
+    pending_outbound: Mutex<HashMap<String, oneshot::Sender<NodeRpcFrame>>>,
+    ws_outbound_tx: RwLock<Option<mpsc::Sender<NodeRpcFrame>>>,
+    ws_state: RwLock<String>,
+    last_heartbeat_at: RwLock<Option<String>>,
+    last_error: RwLock<Option<String>>,
+    heartbeat_count: AtomicU64,
+    consecutive_failures: AtomicU64,
+    req_seq: AtomicU64,
+    dispatch_handler: RwLock<Option<RunDispatchHandler>>,
+    offboard_handler: RwLock<Option<OffboardHandler>>,
+}
+
+impl ComputeNodeClient {
+    pub fn new(config: ComputeNodeConfig, node_token: String) -> EdgeResult<Arc<Self>> {
+        let http_client = build_http_client(
+            config.pinned_cert_spki_sha256.as_deref(),
+            Duration::from_secs(10),
+            false,
+        )?;
+        let loopback_client = build_http_client(None, Duration::from_secs(30), true)?;
+        Ok(Arc::new(Self {
+            config,
+            node_token: RwLock::new(node_token),
+            http_client,
+            loopback_client,
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            allowed_roots: RwLock::new(Vec::new()),
+            last_discovery: RwLock::new(None),
+            active_runs: Mutex::new(HashMap::new()),
+            pending_outbound: Mutex::new(HashMap::new()),
+            ws_outbound_tx: RwLock::new(None),
+            ws_state: RwLock::new("disconnected".to_string()),
+            last_heartbeat_at: RwLock::new(None),
+            last_error: RwLock::new(None),
+            heartbeat_count: AtomicU64::new(0),
+            consecutive_failures: AtomicU64::new(0),
+            req_seq: AtomicU64::new(0),
+            dispatch_handler: RwLock::new(None),
+            offboard_handler: RwLock::new(None),
+        }))
+    }
+
+    pub async fn set_local_capabilities(&self, caps: LocalCapabilities) {
+        *self.local_capabilities.write().await = caps;
+    }
+
+    pub async fn set_allowed_roots(&self, roots: Vec<PathBuf>) {
+        *self.allowed_roots.write().await = roots;
+    }
+
+    pub async fn set_discovery_snapshot(&self, discovery: LocalIntelligenceDiscoveryResult) {
+        *self.last_discovery.write().await = Some(discovery);
+    }
+
+    pub async fn set_dispatch_handler(&self, handler: RunDispatchHandler) {
+        *self.dispatch_handler.write().await = Some(handler);
+    }
+
+    pub async fn set_offboard_handler(&self, handler: OffboardHandler) {
+        *self.offboard_handler.write().await = Some(handler);
+    }
+
+    pub async fn status_snapshot(&self) -> ComputeNodeStatusSnapshot {
+        let active_slots = self.active_runs.lock().await.len();
+        ComputeNodeStatusSnapshot {
+            slug: self.config.slug.clone(),
+            name: self.config.name.clone(),
+            kind: self.config.kind.clone(),
+            server_url: self.config.server_url.clone(),
+            ws_state: self.ws_state.read().await.clone(),
+            heartbeat_count: self.heartbeat_count.load(Ordering::Relaxed),
+            consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed),
+            max_slots: self.config.max_slots,
+            active_slots,
+            local_capabilities: *self.local_capabilities.read().await,
+            allowed_roots_count: self.allowed_roots.read().await.len(),
+            last_heartbeat_at: self.last_heartbeat_at.read().await.clone(),
+            last_error: self.last_error.read().await.clone(),
+            hardware: collect_host_hardware_info(),
+        }
+    }
+
+    pub async fn build_heartbeat_payload(&self, status: &str) -> ComputeNodeHeartbeatPayload {
+        let hw = collect_host_hardware_info();
+        let caps = *self.local_capabilities.read().await;
+        let discovery = self.last_discovery.read().await.clone();
+        let active_slots = if status == "offline" {
+            0
+        } else {
+            self.active_runs
+                .lock()
+                .await
+                .len()
+                .min(self.config.max_slots)
+        };
+        let allowed_roots_count = self.allowed_roots.read().await.len();
+
+        let mut labels = serde_json::Map::new();
+        labels.insert("hostname".into(), hw.hostname.into());
+        labels.insert("platform".into(), hw.platform.into());
+        labels.insert("arch".into(), hw.arch.into());
+        labels.insert("cpus".into(), (hw.cpu_count as u64).into());
+        labels.insert("total_mem_bytes".into(), hw.total_mem_bytes.into());
+        labels.insert("total_mem_mb".into(), hw.total_mem_mb.into());
+        labels.insert("runtime_version".into(), hw.runtime_version.into());
+        labels.insert("client".into(), "fdbase-edge-rust".into());
+        labels.insert("allowed_roots_count".into(), (allowed_roots_count as u64).into());
+
+        let mut cap_map = serde_json::Map::new();
+        let mut tags = Vec::new();
+        if caps.local_files {
+            cap_map.insert("local_files".into(), true.into());
+            tags.push(serde_json::Value::String("local_files".into()));
+        }
+        if caps.local_model_bridge {
+            cap_map.insert("local_llm".into(), true.into());
+            tags.push(serde_json::Value::String("local_llm".into()));
+        }
+        if caps.local_cli_agents {
+            cap_map.insert("local_cli_agents".into(), true.into());
+            tags.push(serde_json::Value::String("local_cli_agents".into()));
+        }
+        cap_map.insert("tags".into(), serde_json::Value::Array(tags));
+
+        let installed_agents = if caps.local_cli_agents {
+            discovery.as_ref().map(|d| d.installed_agents.clone())
+        } else {
+            None
+        };
+        let local_models = if caps.local_model_bridge {
+            discovery.as_ref().map(|d| {
+                d.local_models
+                    .iter()
+                    .filter(|m| m.status == "online")
+                    .cloned()
+                    .collect()
+            })
+        } else {
+            None
+        };
+
+        ComputeNodeHeartbeatPayload {
+            slug: self.config.slug.clone(),
+            name: self.config.name.clone(),
+            kind: self.config.kind.clone(),
+            runtime_driver: self.config.runtime_driver.clone(),
+            labels,
+            capabilities: cap_map,
+            max_slots: self.config.max_slots,
+            active_slots,
+            endpoint_url: None,
+            status: status.to_string(),
+            lease_ttl_sec: self.config.lease_ttl_sec,
+            installed_agents,
+            local_models,
+        }
+    }
+
+    pub async fn build_register_capabilities_payload(&self) -> NodeCapabilitiesPayload {
+        let caps = *self.local_capabilities.read().await;
+        let discovery = self.last_discovery.read().await.clone();
+        let active_slots = self.active_runs.lock().await.len();
+        let allowed_roots_count = self.allowed_roots.read().await.len();
+
+        let installed_agents = if caps.local_cli_agents {
+            discovery
+                .as_ref()
+                .map(|d| d.installed_agents.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let local_models = if caps.local_model_bridge {
+            discovery
+                .as_ref()
+                .map(|d| {
+                    d.local_models
+                        .iter()
+                        .filter(|m| m.status == "online")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        NodeCapabilitiesPayload {
+            slug: self.config.slug.clone(),
+            name: self.config.name.clone(),
+            kind: self.config.kind.clone(),
+            protocol_version: "1.0".to_string(),
+            max_slots: self.config.max_slots,
+            active_slots,
+            local_capabilities: caps,
+            capabilities: serde_json::Map::new(),
+            installed_agents,
+            local_models,
+            allowed_roots_count,
+        }
+    }
+
+    /// Sends a single HTTP heartbeat (`online` or `offline`) with Scoped Bearer Token.
+    pub async fn send_heartbeat(&self, status: &str) -> EdgeResult<serde_json::Value> {
+        let payload = self.build_heartbeat_payload(status).await;
+        let url = format!(
+            "{}{COMPUTE_HEARTBEAT_PATH}",
+            self.config.server_url.trim_end_matches('/')
+        );
+        let token = self.node_token.read().await.clone();
+        let mut req = self.http_client.post(&url).json(&payload);
+        if !token.is_empty() {
+            req = req.bearer_auth(&token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| EdgeError::Io(std::io::Error::other(e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(EdgeError::Auth(format!(
+                "heartbeat HTTP {st}: {}",
+                &text[..text.len().min(200)]
+            )));
+        }
+        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+        *self.last_heartbeat_at.write().await = Some(Utc::now().to_rfc3339());
+        *self.last_error.write().await = None;
+        Ok(body)
+    }
+
+    /// Runs the periodic HTTP heartbeat lease loop until `shutdown` is cancelled, then sends
+    /// a graceful `status: "offline"` lease release.
+    pub async fn run_heartbeat_loop(self: Arc<Self>, shutdown: CancellationToken) {
+        let mut backoff_ms = self.config.initial_backoff_ms.max(100);
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            match self.send_heartbeat("online").await {
+                Ok(_) => {
+                    self.consecutive_failures.store(0, Ordering::Relaxed);
+                    backoff_ms = self.config.initial_backoff_ms.max(100);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(self.config.heartbeat_interval_ms)) => {}
+                    }
+                }
+                Err(err) => {
+                    self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+                    *self.last_error.write().await = Some(err.to_string());
+                    warn!(%err, backoff_ms, "compute node heartbeat failed; backing off");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms * 2).min(self.config.max_backoff_ms);
+                }
+            }
+        }
+        // Best-effort offline release within 2s
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.send_heartbeat("offline")).await;
+    }
+
+    /// Sends a `run.event` notification over the active Reverse WS tunnel.
+    pub async fn send_run_event(&self, event: WsRunEventParams) -> EdgeResult<()> {
+        let frame = NodeRpcFrame::notification(METHOD_RUN_EVENT, serde_json::to_value(event)?);
+        self.enqueue_outbound(frame).await
+    }
+
+    /// Sends a `run.permission_request` over the Reverse WS tunnel and awaits the control plane's
+    /// correlated approval/denial response.
+    pub async fn send_permission_request(
+        &self,
+        params: WsPermissionRequestParams,
+        timeout: Duration,
+    ) -> EdgeResult<WsPermissionResponse> {
+        let id_str = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let (tx, rx) = oneshot::channel();
+        self.pending_outbound.lock().await.insert(id_str.clone(), tx);
+
+        let frame = NodeRpcFrame::request(
+            serde_json::Value::String(id_str.clone()),
+            METHOD_RUN_PERMISSION_REQUEST,
+            serde_json::to_value(params)?,
+        );
+        if let Err(err) = self.enqueue_outbound(frame).await {
+            self.pending_outbound.lock().await.remove(&id_str);
+            return Err(err);
+        }
+
+        let resp = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| {
+                EdgeError::Timeout("run.permission_request timed out waiting for control plane".into())
+            })?
+            .map_err(|_| EdgeError::Ipc("Reverse WS closed before permission response".into()))?;
+
+        if let Some(err) = resp.error {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: err.code,
+                error_code: "REMOTE_ERROR",
+                message: err.message,
+            });
+        }
+        let val = resp.result.unwrap_or_else(|| serde_json::json!({ "approved": false }));
+        Ok(serde_json::from_value(val)?)
+    }
+
+    /// 3-second Offboarding Kill Switch: cancels all active dispatched runs, wipes in-memory
+    /// token, invokes registered offboard handler, and tears down WS cleanly within 3s.
+    pub async fn trigger_offboarding_kill_switch(&self, code: u16, reason: &str) -> usize {
+        warn!(code, reason, "executing 3s Offboarding Kill Switch");
+        tokio::time::timeout(OFFBOARDING_KILL_SWITCH_TIMEOUT, async {
+            let mut runs = self.active_runs.lock().await;
+            let count = runs.len();
+            for (_, tok) in runs.drain() {
+                tok.cancel();
+            }
+            drop(runs);
+
+            // Wipe in-memory bearer token
+            *self.node_token.write().await = String::new();
+            // Drop active outbound channel
+            *self.ws_outbound_tx.write().await = None;
+            *self.ws_state.write().await = "disconnected".to_string();
+            *self.last_error.write().await = Some(format!("offboarded ({code}): {reason}"));
+
+            if let Some(handler) = self.offboard_handler.read().await.clone() {
+                handler(code, reason.to_string());
+            }
+            count
+        })
+        .await
+        .unwrap_or(0)
+    }
+
+    /// Handles a single raw JSON-RPC 2.0 frame and returns an optional response frame.
+    pub async fn handle_raw_frame(&self, raw: &str) -> Option<NodeRpcFrame> {
+        let frame = match NodeRpcFrame::parse_bounded(raw) {
+            Ok(f) => f,
+            Err(EdgeError::ComputeNodeRpc {
+                rpc_code,
+                error_code,
+                message,
+            }) => {
+                return Some(NodeRpcFrame::error_response(
+                    None, rpc_code, error_code, message,
+                ));
+            }
+            Err(e) => {
+                return Some(NodeRpcFrame::error_response(
+                    None,
+                    -32700,
+                    "PARSE_ERROR",
+                    e.to_string(),
+                ));
+            }
+        };
+
+        // Response to one of our outbound requests
+        if frame.method.is_none() {
+            if let Some(ref id_val) = frame.id {
+                let key = id_val
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| id_val.to_string());
+                if let Some(tx) = self.pending_outbound.lock().await.remove(&key) {
+                    let _ = tx.send(frame);
+                }
+            }
+            return None;
+        }
+
+        let method = frame.method.as_deref().unwrap_or_default();
+        let req_id = frame.id.clone();
+        let params = frame.params.unwrap_or(serde_json::Value::Null);
+
+        let result: EdgeResult<serde_json::Value> = match method {
+            METHOD_RUN_DISPATCH => self.handle_run_dispatch(&params).await,
+            METHOD_RUN_CANCEL => self.handle_run_cancel(&params).await,
+            METHOD_LOCAL_LLM_PROXY => self.handle_local_llm_proxy(&params).await,
+            other => Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32601,
+                error_code: "METHOD_NOT_FOUND",
+                message: format!("inbound WS method '{other}' is not allowlisted"),
+            }),
+        };
+
+        let id = req_id?;
+        match result {
+            Ok(val) => Some(NodeRpcFrame::ok_response(id, val)),
+            Err(EdgeError::ComputeNodeRpc {
+                rpc_code,
+                error_code,
+                message,
+            }) => Some(NodeRpcFrame::error_response(
+                Some(id),
+                rpc_code,
+                error_code,
+                message,
+            )),
+            Err(err) => Some(NodeRpcFrame::error_response(
+                Some(id),
+                -32000,
+                "INTERNAL_ERROR",
+                err.to_string(),
+            )),
+        }
+    }
+
+    async fn handle_run_dispatch(&self, params: &serde_json::Value) -> EdgeResult<serde_json::Value> {
+        let caps = *self.local_capabilities.read().await;
+        let roots = self.allowed_roots.read().await.clone();
+        let validated = validate_run_dispatch_params(params, caps, &roots)?;
+
+        let mut runs = self.active_runs.lock().await;
+        if runs.contains_key(&validated.run_id) {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32016,
+                error_code: "DUPLICATE_RUN_ID",
+                message: format!("run '{}' is already active", validated.run_id),
+            });
+        }
+        if runs.len() >= self.config.max_slots {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32017,
+                error_code: "SLOTS_EXHAUSTED",
+                message: format!("max_slots ({}) exhausted", self.config.max_slots),
+            });
+        }
+
+        let cancel_token = CancellationToken::new();
+        runs.insert(validated.run_id.clone(), cancel_token);
+        drop(runs);
+
+        if let Some(handler) = self.dispatch_handler.read().await.clone() {
+            let (ev_tx, mut ev_rx) = mpsc::channel::<WsRunEventParams>(64);
+            let outbound_clone = self.ws_outbound_tx.read().await.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    if let Some(ref tx) = outbound_clone
+                        && let Ok(val) = serde_json::to_value(ev)
+                    {
+                        let _ = tx.send(NodeRpcFrame::notification(METHOD_RUN_EVENT, val)).await;
+                    }
+                }
+            });
+            let _handle = handler(validated.clone(), ev_tx);
+        }
+
+        Ok(serde_json::json!({
+            "run_id": validated.run_id,
+            "engine": validated.engine,
+            "status": "dispatched",
+        }))
+    }
+
+    async fn handle_run_cancel(&self, params: &serde_json::Value) -> EdgeResult<serde_json::Value> {
+        let parsed: WsRunCancelParams =
+            serde_json::from_value(params.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
+                rpc_code: -32602,
+                error_code: "INVALID_PARAMS",
+                message: format!("invalid run.cancel params: {e}"),
+            })?;
+        let cancelled = if let Some(tok) = self.active_runs.lock().await.remove(&parsed.run_id) {
+            tok.cancel();
+            true
+        } else {
+            false
+        };
+        Ok(serde_json::json!({
+            "run_id": parsed.run_id,
+            "cancelled": cancelled,
+        }))
+    }
+
+    async fn handle_local_llm_proxy(
+        &self,
+        params: &serde_json::Value,
+    ) -> EdgeResult<serde_json::Value> {
+        let caps = *self.local_capabilities.read().await;
+        let (req, target_url) = validate_local_llm_proxy_params(params, caps)?;
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(30_000).clamp(200, 120_000));
+
+        let mut builder = if req.method == "GET" {
+            self.loopback_client.get(&target_url)
+        } else {
+            self.loopback_client.post(&target_url)
+        };
+        builder = builder.timeout(timeout).header("Accept", "application/json");
+        if req.method == "POST"
+            && let Some(body) = req.body
+        {
+            builder = builder.json(&body);
+        }
+        let resp = builder.send().await.map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32000,
+            error_code: "LOCAL_LLM_ERROR",
+            message: format!("local_llm.proxy request failed: {e}"),
+        })?;
+        if resp.status().is_redirection() {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message: "HTTP redirect blocked on local_llm.proxy".to_string(),
+            });
+        }
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32000,
+            error_code: "LOCAL_LLM_ERROR",
+            message: format!("failed reading local LLM body: {e}"),
+        })?;
+        if bytes.len() > MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32018,
+                error_code: "RESPONSE_TOO_LARGE",
+                message: "local LLM response exceeded 4 MiB ceiling".to_string(),
+            });
+        }
+        let body = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        Ok(serde_json::to_value(LocalLlmProxyResponse {
+            status,
+            content_type,
+            body,
+        })?)
+    }
+
+    async fn enqueue_outbound(&self, frame: NodeRpcFrame) -> EdgeResult<()> {
+        let tx = self
+            .ws_outbound_tx
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| EdgeError::ComputeNodeRpc {
+                rpc_code: -32002,
+                error_code: "WS_NOT_CONNECTED",
+                message: "Reverse WebSocket is not connected".to_string(),
+            })?;
+        tx.send(frame)
+            .await
+            .map_err(|_| EdgeError::Ipc("Reverse WS outbound channel closed".into()))
+    }
+
+    /// Runs the Reverse WebSocket tunnel loop with exponential backoff + jitter and automatic
+    /// 3-second Offboarding Kill Switch on terminal auth/pin revocation.
+    pub async fn run_ws_loop(self: Arc<Self>, shutdown: CancellationToken) -> EdgeResult<()> {
+        let ws_url = build_compute_node_ws_url(
+            &self.config.server_url,
+            &self.config.slug,
+            self.config.allow_insecure_remote_ws,
+        )?;
+        let connector = build_ws_connector(self.config.pinned_cert_spki_sha256.as_deref())?;
+        let mut attempt: u32 = 0;
+
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let token = self.node_token.read().await.clone();
+            if token.is_empty() {
+                break;
+            }
+
+            *self.ws_state.write().await = "connecting".to_string();
+            let mut req = ws_url
+                .clone()
+                .into_client_request()
+                .map_err(|e| EdgeError::InvalidConfig(format!("invalid WS request: {e}")))?;
+            req.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| EdgeError::Auth("invalid node token header value".into()))?,
+            );
+            req.headers_mut().insert(
+                "User-Agent",
+                "FDBase-Edge-ComputeNode/0.2.0".parse().unwrap(),
+            );
+
+            match connect_async_tls_with_config(req, None, false, Some(connector.clone())).await {
+                Ok((ws_stream, _)) => {
+                    attempt = 0;
+                    *self.ws_state.write().await = "connected".to_string();
+                    *self.last_error.write().await = None;
+                    info!(%ws_url, slug = %self.config.slug, "Reverse WS connected");
+
+                    let (mut ws_sink, mut ws_read) = ws_stream.split();
+                    let (out_tx, mut out_rx) = mpsc::channel::<NodeRpcFrame>(128);
+                    *self.ws_outbound_tx.write().await = Some(out_tx.clone());
+
+                    // Immediately register capabilities on connect
+                    let cap_payload = self.build_register_capabilities_payload().await;
+                    if let Ok(cap_val) = serde_json::to_value(cap_payload) {
+                        let cap_id =
+                            format!("cap-{}", self.req_seq.fetch_add(1, Ordering::Relaxed) + 1);
+                        let _ = out_tx
+                            .send(NodeRpcFrame::request(
+                                serde_json::Value::String(cap_id),
+                                METHOD_NODE_REGISTER_CAPABILITIES,
+                                cap_val,
+                            ))
+                            .await;
+                    }
+
+                    let writer_shutdown = shutdown.clone();
+                    let writer = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = writer_shutdown.cancelled() => break,
+                                maybe_frame = out_rx.recv() => {
+                                    let Some(frame) = maybe_frame else { break };
+                                    if let Ok(text) = serde_json::to_string(&frame)
+                                        && ws_sink.send(Message::Text(text.into())).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    let mut terminal_offboard: Option<(u16, String)> = None;
+                    loop {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            msg = ws_read.next() => {
+                                match msg {
+                                    Some(Ok(Message::Text(txt))) => {
+                                        if let Some(resp) = self.handle_raw_frame(&txt).await {
+                                            let _ = out_tx.send(resp).await;
+                                        }
+                                    }
+                                    Some(Ok(Message::Binary(bin))) => {
+                                        let txt = String::from_utf8_lossy(&bin);
+                                        if let Some(resp) = self.handle_raw_frame(&txt).await {
+                                            let _ = out_tx.send(resp).await;
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(frame))) => {
+                                        if let Some(cf) = frame {
+                                            let code: u16 = cf.code.into();
+                                            let reason = cf.reason.to_string();
+                                            if is_terminal_offboard_close_code(code) {
+                                                terminal_offboard = Some((code, reason));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                                    Some(Err(err)) => {
+                                        *self.last_error.write().await = Some(err.to_string());
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+
+                    *self.ws_outbound_tx.write().await = None;
+                    writer.abort();
+
+                    if let Some((code, reason)) = terminal_offboard {
+                        self.trigger_offboarding_kill_switch(code, &reason).await;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    *self.last_error.write().await = Some(msg.clone());
+                    if msg.contains("TLS SPKI fingerprint mismatch") {
+                        self.trigger_offboarding_kill_switch(
+                            WS_CLOSE_CODE_TLS_PIN_MISMATCH,
+                            "tls_pin_mismatch",
+                        )
+                        .await;
+                        break;
+                    }
+                    if msg.contains("401") || msg.contains("403") {
+                        let code = if msg.contains("403") {
+                            WS_CLOSE_CODE_USER_DISABLED
+                        } else {
+                            WS_CLOSE_CODE_AUTH_REVOKED
+                        };
+                        self.trigger_offboarding_kill_switch(code, &msg).await;
+                        break;
+                    }
+                    warn!(%err, %ws_url, "Reverse WS connect failed; scheduling backoff");
+                }
+            }
+
+            if shutdown.is_cancelled() {
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+            *self.ws_state.write().await = "backoff".to_string();
+            let delay = compute_backoff_with_jitter(
+                self.config.initial_backoff_ms,
+                self.config.max_backoff_ms,
+                attempt,
+            );
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+
+        *self.ws_state.write().await = "disconnected".to_string();
+        Ok(())
+    }
+}
+
+pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(1).min(10);
+    let base = initial_ms.saturating_mul(1u64 << exp).min(max_ms.max(initial_ms));
+    let jitter_span = (base / 5).max(1);
+    let offset = rand::thread_rng().gen_range(0..=jitter_span * 2);
+    let adjusted = base.saturating_add(offset).saturating_sub(jitter_span);
+    Duration::from_millis(adjusted.max(20))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    #[test]
+    fn json_rpc_frame_roundtrip_and_slug_normalization() {
+        assert_eq!(normalize_node_slug("My MacBook Pro!!", "desktop"), "my-macbook-pro");
+        assert_eq!(normalize_node_slug("123__bad", "node"), "bad");
+
+        let frame = NodeRpcFrame::request(
+            serde_json::json!("srv-1"),
+            METHOD_RUN_DISPATCH,
+            serde_json::json!({"run_id": "r1", "engine": "pi", "args": [], "cwd": "/tmp"}),
+        );
+        let wire = serde_json::to_string(&frame).unwrap();
+        let parsed = NodeRpcFrame::parse_bounded(&wire).unwrap();
+        assert_eq!(parsed, frame);
+
+        // Non-loopback plaintext ws:// is blocked
+        assert!(build_compute_node_ws_url("http://example.com", "my-node", false).is_err());
+        assert_eq!(
+            build_compute_node_ws_url("https://fdbase.example.com", "my-node", false).unwrap(),
+            "wss://fdbase.example.com/api/v1/compute-nodes/my-node/ws"
+        );
+        assert_eq!(
+            build_compute_node_ws_url("http://127.0.0.1:8080", "my-node", false).unwrap(),
+            "ws://127.0.0.1:8080/api/v1/compute-nodes/my-node/ws"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_validation_and_offboarding_kill_switch() {
+        let dir = tempdir().unwrap();
+        let cfg = ComputeNodeConfig::default_for_server("http://127.0.0.1:8080", "electron_local");
+        let client = ComputeNodeClient::new(cfg, "fdbnode_test_token".to_string()).unwrap();
+
+        // Fail-closed when localCliAgents is false
+        let dispatch_frame = serde_json::to_string(&NodeRpcFrame::request(
+            serde_json::json!("req-1"),
+            METHOD_RUN_DISPATCH,
+            serde_json::json!({
+                "run_id": "run-1",
+                "engine": "pi",
+                "args": [],
+                "cwd": dir.path().to_string_lossy()
+            }),
+        ))
+        .unwrap();
+        let resp = client.handle_raw_frame(&dispatch_frame).await.unwrap();
+        assert_eq!(resp.error.as_ref().unwrap().code, -32010);
+
+        // Enable capability + allowed root -> dispatches cleanly
+        client
+            .set_local_capabilities(LocalCapabilities {
+                local_cli_agents: true,
+                local_model_bridge: true,
+                local_files: true,
+                browser_automation: false,
+            })
+            .await;
+        client.set_allowed_roots(vec![dir.path().to_path_buf()]).await;
+
+        let ok_resp = client.handle_raw_frame(&dispatch_frame).await.unwrap();
+        assert!(ok_resp.error.is_none());
+        assert_eq!(ok_resp.result.unwrap()["status"], "dispatched");
+
+        // Trigger 3s Offboarding Kill Switch -> cancels active runs & wipes token & calls hook
+        let wiped = Arc::new(AtomicBool::new(false));
+        let wiped_clone = wiped.clone();
+        client
+            .set_offboard_handler(Arc::new(move |code, _| {
+                if code == WS_CLOSE_CODE_AUTH_REVOKED {
+                    wiped_clone.store(true, Ordering::SeqCst);
+                }
+            }))
+            .await;
+
+        let cancelled = client
+            .trigger_offboarding_kill_switch(WS_CLOSE_CODE_AUTH_REVOKED, "token_revoked")
+            .await;
+        assert_eq!(cancelled, 1);
+        assert!(wiped.load(Ordering::SeqCst));
+        assert!(client.node_token.read().await.is_empty());
+    }
+}
