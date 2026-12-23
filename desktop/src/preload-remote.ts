@@ -11,9 +11,13 @@ import type { ComputeNodeSnapshot } from "./compute-node.js";
 import type {
   AllowedRootsSnapshot,
   BindNodeCredentialsInput,
+  CacheAndOpenFileInput,
+  CacheAndOpenFileResult,
+  ClearFileCacheResultIPC,
   CompanionStatusIPC,
   CompanionSyncResultIPC,
   ContextBridgeLike,
+  FileCacheStatsIPC,
   IpcRendererLike,
   LocalIntelligenceDiscoveryResult,
   LocalRunEventIPC,
@@ -108,6 +112,9 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   SYNC_COMPANION: "fdbase:companion:sync",
   UNSYNC_COMPANION: "fdbase:companion:unsync",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
+  CACHE_AND_OPEN_FILE: "fdbase:files:cache-and-open",
+  GET_FILE_CACHE_STATS: "fdbase:files:cache-stats",
+  CLEAR_FILE_CACHE: "fdbase:files:cache-clear",
   EVENT_DEEP_LINK: "fdbase:event:deep-link",
   EVENT_COMPUTE_STATE: "fdbase:event:compute-state",
   EVENT_TASK_EXECUTOR_STATE: "fdbase:event:executor-state",
@@ -148,6 +155,9 @@ export interface FDBaseRemoteDesktopBridge {
   readonly syncCompanion: (input?: SyncCompanionInput) => Promise<CompanionSyncResultIPC>;
   readonly unsyncCompanion: (targets?: readonly string[]) => Promise<CompanionSyncResultIPC>;
   readonly openExternal: (url: string) => Promise<boolean>;
+  readonly cacheAndOpenFile: (input: CacheAndOpenFileInput) => Promise<CacheAndOpenFileResult>;
+  readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
+  readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;
@@ -371,6 +381,29 @@ export function createRemotePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseR
       }
       return ipcRenderer.invoke(REMOTE_IPC_CHANNELS.OPEN_EXTERNAL, url.trim()) as Promise<boolean>;
     },
+    cacheAndOpenFile: (input: CacheAndOpenFileInput) => {
+      if (!input || typeof input !== "object") {
+        return Promise.reject(new Error("cacheAndOpenFile requires an input object"));
+      }
+      try {
+        const cleanUrl = validateNonEmptyString(input.url, "url");
+        const cleanFilename = validateNonEmptyString(input.filename, "filename");
+        return ipcRenderer.invoke(REMOTE_IPC_CHANNELS.CACHE_AND_OPEN_FILE, {
+          url: cleanUrl,
+          filename: cleanFilename,
+          ...(typeof input.sha256 === "string" && input.sha256.trim()
+            ? { sha256: input.sha256.trim() }
+            : {}),
+          ...(input.revealOnly ? { revealOnly: true } : {}),
+        }) as Promise<CacheAndOpenFileResult>;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    getFileCacheStats: () =>
+      ipcRenderer.invoke(REMOTE_IPC_CHANNELS.GET_FILE_CACHE_STATS) as Promise<FileCacheStatsIPC>,
+    clearFileCache: () =>
+      ipcRenderer.invoke(REMOTE_IPC_CHANNELS.CLEAR_FILE_CACHE) as Promise<ClearFileCacheResultIPC>,
     onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => {
       const wrapped = (_event: unknown, payload: unknown) => {
         if (payload && typeof payload === "object" && "routePath" in payload) {

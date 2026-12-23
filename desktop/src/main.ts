@@ -107,6 +107,7 @@ import {
   type ServerSummary,
   type UpdateServerInput,
 } from "./servers.js";
+import { LocalFileCache } from "./file-cache.js";
 import { LocalTaskExecutor } from "./task-executor.js";
 import {
   DesktopTrayController,
@@ -621,6 +622,7 @@ export class FDBaseDesktopApp {
   private readonly oidcManager: DesktopOidcLoopbackManager;
   private readonly companionSync: CompanionSyncManager;
   private readonly sharedCredentials: SharedCredentialStore;
+  private readonly fileCache: LocalFileCache;
   private readonly trayController: DesktopTrayController;
 
   private mainWindow: BrowserWindow | null = null;
@@ -774,6 +776,10 @@ export class FDBaseDesktopApp {
           process.platform === "darwin" && !options.userDataDir && !options.preferAesGcmFallback,
         ...(options.preferAesGcmFallback ? { preferFileFallback: true } : {}),
       });
+
+    this.fileCache = new LocalFileCache({
+      baseDir: path.join(this.userDataDir, "file-cache"),
+    });
 
     if (this.electron.nativeTheme) {
       try {
@@ -3603,6 +3609,87 @@ export class FDBaseDesktopApp {
       }
       await this.electron.shell.openExternal(rawUrl);
       return true;
+    });
+
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.CACHE_AND_OPEN_FILE,
+      async (event, rawInput) => {
+        const srv = assertServerSender(event);
+        if (!rawInput || typeof rawInput !== "object") {
+          return { ok: false, error: "Invalid cacheAndOpenFile payload" };
+        }
+        const obj = rawInput as {
+          url?: unknown;
+          filename?: unknown;
+          sha256?: unknown;
+          revealOnly?: unknown;
+        };
+        const url = typeof obj.url === "string" ? obj.url.trim() : "";
+        const filename = typeof obj.filename === "string" ? obj.filename.trim() : "";
+        if (!url || !filename) {
+          return { ok: false, error: "Missing url or filename" };
+        }
+        try {
+          const partSession = this.electron.session?.fromPartition(serverPartitionForId(srv.id));
+          const cached = await this.fileCache.ensureCached(
+            srv.id,
+            srv.url,
+            {
+              url,
+              filename,
+              ...(typeof obj.sha256 === "string" && obj.sha256.trim()
+                ? { sha256: obj.sha256.trim() }
+                : {}),
+              ...(obj.revealOnly ? { revealOnly: true } : {}),
+            },
+            async (safeUrl) => {
+              const res = partSession?.fetch
+                ? await partSession.fetch(safeUrl, { method: "GET", credentials: "include" })
+                : await (this.fetchImpl as unknown as (u: string, i?: RequestInit) => Promise<Response>)(
+                    safeUrl,
+                    { method: "GET", credentials: "include" },
+                  );
+              const arrBuf = await res.arrayBuffer();
+              return {
+                ok: res.ok,
+                status: res.status,
+                buffer: Buffer.from(arrBuf),
+              };
+            },
+          );
+          if (obj.revealOnly && this.electron.shell.showItemInFolder) {
+            this.electron.shell.showItemInFolder(cached.localPath);
+          } else if (this.electron.shell.openPath) {
+            const openErr = await this.electron.shell.openPath(cached.localPath);
+            if (openErr) {
+              return { ok: false, localPath: cached.localPath, error: openErr };
+            }
+          }
+          return {
+            ok: true,
+            localPath: cached.localPath,
+            fromCache: cached.fromCache,
+            sizeBytes: cached.sizeBytes,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : "Failed to cache and open file",
+          };
+        }
+      },
+    );
+
+    this.electron.ipcMain.handle(IPC_CHANNELS.GET_FILE_CACHE_STATS, (event) => {
+      const srv = assertShellOrServerSender(event);
+      const senderUrl = event.senderFrame?.url ?? "";
+      return this.fileCache.getStats(isShellAppOrigin(senderUrl) ? undefined : srv?.id);
+    });
+
+    this.electron.ipcMain.handle(IPC_CHANNELS.CLEAR_FILE_CACHE, (event) => {
+      const srv = assertShellOrServerSender(event);
+      const senderUrl = event.senderFrame?.url ?? "";
+      return this.fileCache.clear(isShellAppOrigin(senderUrl) ? undefined : srv?.id);
     });
 
     // --- Shell-only server CRUD, pairing, offline recovery & Domain A Preferences ---

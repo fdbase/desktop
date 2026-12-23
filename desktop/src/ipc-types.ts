@@ -443,3 +443,33 @@ export interface OfflineShellState {
   readonly errorDescription?: string;
   readonly failedAt: string;
 }
+
+// --- Native Local File Cache & OS Open ---
+
+export interface CacheAndOpenFileInput {
+  readonly url: string;
+  readonly filename: string;
+  readonly sha256?: string;
+  readonly revealOnly?: boolean;
+}
+
+export interface CacheAndOpenFileResult {
+  readonly ok: boolean;
+  readonly localPath?: string;
+  readonly fromCache?: boolean;
+  readonly sizeBytes?: number;
+  readonly error?: string;
+}
+
+export interface FileCacheStatsIPC {
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly cacheDir: string;
+}
+
+export interface ClearFileCacheResultIPC {
+  readonly ok: boolean;
+  readonly clearedFiles: number;
+  readonly freedBytes: number;
+}

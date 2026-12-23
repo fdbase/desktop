@@ -8,6 +8,7 @@ import type {
   AllowedRootsSnapshot,
   ChromeActionInput,
   ChromeStateIPC,
+  ClearFileCacheResultIPC,
   CompanionStatusIPC,
   CompanionSyncMode,
   CompanionSyncResultIPC,
@@ -16,6 +17,7 @@ import type {
   DesktopAppPreferencesPatch,
   DesktopDiagnosticsSnapshot,
   ExportDiagnosticsResult,
+  FileCacheStatsIPC,
   FindFocusEventIPC,
   FindInPageOptions,
   FindInPageResultIPC,
@@ -76,6 +78,8 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   EXPORT_DIAGNOSTICS: "fdbase:shell:diagnostics:export",
   OPEN_DATA_DIR: "fdbase:shell:open-data-dir",
   REVEAL_PATH: "fdbase:shell:reveal-path",
+  GET_FILE_CACHE_STATS: "fdbase:files:cache-stats",
+  CLEAR_FILE_CACHE: "fdbase:files:cache-clear",
   FIND_IN_PAGE: "fdbase:shell:find:query",
   STOP_FIND_IN_PAGE: "fdbase:shell:find:stop",
   CHROME_ACTION: "fdbase:shell:chrome:action",
@@ -147,6 +151,8 @@ export interface FDBaseShellBridge {
   readonly exportDiagnostics: () => Promise<ExportDiagnosticsResult>;
   readonly openDataDir: () => Promise<boolean>;
   readonly revealPath: (targetPath: string) => Promise<boolean>;
+  readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
+  readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
   readonly findInPage: (text: string, options?: FindInPageOptions) => Promise<boolean>;
   readonly stopFindInPage: () => Promise<boolean>;
   readonly onFindResult: (listener: (result: FindInPageResultIPC) => void) => () => void;
@@ -451,6 +457,10 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
       }
       return ipcRenderer.invoke(SHELL_IPC_CHANNELS.OPEN_EXTERNAL, url.trim()) as Promise<boolean>;
     },
+    getFileCacheStats: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.GET_FILE_CACHE_STATS) as Promise<FileCacheStatsIPC>,
+    clearFileCache: () =>
+      ipcRenderer.invoke(SHELL_IPC_CHANNELS.CLEAR_FILE_CACHE) as Promise<ClearFileCacheResultIPC>,
   });
 }
 

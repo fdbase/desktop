@@ -2,9 +2,13 @@ import type { ComputeNodeSnapshot } from "./compute-node.js";
 import type {
   AllowedRootsSnapshot,
   BindNodeCredentialsInput,
+  CacheAndOpenFileInput,
+  CacheAndOpenFileResult,
+  ClearFileCacheResultIPC,
   CompanionStatusIPC,
   CompanionSyncResultIPC,
   ContextBridgeLike,
+  FileCacheStatsIPC,
   IpcRendererLike,
   LocalIntelligenceDiscoveryResult,
   LocalRunEventIPC,
@@ -63,6 +67,9 @@ export const IPC_CHANNELS = Object.freeze({
   SYNC_COMPANION: REMOTE_IPC_CHANNELS.SYNC_COMPANION,
   UNSYNC_COMPANION: REMOTE_IPC_CHANNELS.UNSYNC_COMPANION,
   OPEN_EXTERNAL: REMOTE_IPC_CHANNELS.OPEN_EXTERNAL,
+  CACHE_AND_OPEN_FILE: REMOTE_IPC_CHANNELS.CACHE_AND_OPEN_FILE,
+  GET_FILE_CACHE_STATS: REMOTE_IPC_CHANNELS.GET_FILE_CACHE_STATS,
+  CLEAR_FILE_CACHE: REMOTE_IPC_CHANNELS.CLEAR_FILE_CACHE,
   EVENT_DEEP_LINK: REMOTE_IPC_CHANNELS.EVENT_DEEP_LINK,
   EVENT_COMPUTE_STATE: REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE,
   EVENT_TASK_EXECUTOR_STATE: REMOTE_IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE,
@@ -121,6 +128,9 @@ export interface FDBaseDesktopBridge {
   readonly syncCompanion: (input?: SyncCompanionInput) => Promise<CompanionSyncResultIPC>;
   readonly unsyncCompanion: (targets?: readonly string[]) => Promise<CompanionSyncResultIPC>;
   readonly openExternal: (url: string) => Promise<boolean>;
+  readonly cacheAndOpenFile: (input: CacheAndOpenFileInput) => Promise<CacheAndOpenFileResult>;
+  readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
+  readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;

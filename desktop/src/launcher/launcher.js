@@ -3459,6 +3459,63 @@
       if (appInfo.deviceId) addInfoRow(t.deviceId, appInfo.deviceId, true);
     }
 
+    if (typeof shellApi.getFileCacheStats === "function") {
+      const cacheStats = await shellApi.getFileCacheStats().catch(() => null);
+      if (cacheStats) {
+        const cacheRow = document.createElement("div");
+        cacheRow.className = "settings-row";
+        const cacheCopy = document.createElement("div");
+        cacheCopy.className = "row-copy";
+        const cacheLbl = document.createElement("div");
+        cacheLbl.className = "row-label";
+        cacheLbl.textContent = currentLocale === "zh" ? "本机文件缓存" : "Local File Cache";
+        const cacheSub = document.createElement("div");
+        cacheSub.className = "row-sub";
+        const formatBytes = (b) => {
+          if (!b) return "0 B";
+          if (b < 1024) return `${b} B`;
+          if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+          return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+        };
+        const renderStatsText = (st) =>
+          currentLocale === "zh"
+            ? `已缓存 ${st.fileCount} 个文件 · ${formatBytes(st.totalBytes)} / ${formatBytes(st.maxBytes)}（二次打开秒开本机应用）`
+            : `${st.fileCount} cached files · ${formatBytes(st.totalBytes)} / ${formatBytes(st.maxBytes)} (instant native reopen)`;
+        cacheSub.textContent = renderStatsText(cacheStats);
+        cacheCopy.appendChild(cacheLbl);
+        cacheCopy.appendChild(cacheSub);
+        cacheRow.appendChild(cacheCopy);
+
+        if (typeof shellApi.clearFileCache === "function") {
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "compact";
+          clearBtn.textContent = currentLocale === "zh" ? "清空缓存" : "Clear Cache";
+          clearBtn.disabled = cacheStats.fileCount === 0;
+          clearBtn.addEventListener("click", async () => {
+            clearBtn.disabled = true;
+            try {
+              await shellApi.clearFileCache();
+              const nextStats = await shellApi.getFileCacheStats().catch(() => ({
+                fileCount: 0,
+                totalBytes: 0,
+                maxBytes: cacheStats.maxBytes,
+              }));
+              cacheSub.textContent = renderStatsText(nextStats);
+              showToast(currentLocale === "zh" ? "本机文件缓存已清空" : "Local file cache cleared", {
+                kind: "ok",
+              });
+            } catch (err) {
+              clearBtn.disabled = false;
+              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            }
+          });
+          cacheRow.appendChild(clearBtn);
+        }
+        aboutGrp.appendChild(cacheRow);
+      }
+    }
+
     const diagRow = document.createElement("div");
     diagRow.className = "settings-row";
     const diagBtns = document.createElement("div");
