@@ -123,15 +123,37 @@ fn load_profile(data_dir: &Path) -> Option<PersistedNodeProfile> {
 
 fn save_profile(data_dir: &Path, profile: &PersistedNodeProfile) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join(NODE_CONFIG_FILENAME);
-    let mut text = serde_json::to_string_pretty(profile)?;
-    text.push('\n');
-    std::fs::write(&path, text)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
     }
+    let path = data_dir.join(NODE_CONFIG_FILENAME);
+    let mut text = serde_json::to_string_pretty(profile)?;
+    text.push('\n');
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, text.as_bytes())?;
+    }
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -396,5 +418,169 @@ async fn main() -> Result<()> {
                 .await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn cli_parses_all_subcommands_and_global_flags() {
+        let ver = Cli::try_parse_from(["fdbase-node", "version"]).unwrap();
+        assert!(matches!(ver.command, Commands::Version));
+
+        let st = Cli::try_parse_from([
+            "fdbase-node",
+            "--data-dir",
+            "/tmp/node-data",
+            "--file-keystore",
+            "status",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(st.data_dir, Some(PathBuf::from("/tmp/node-data")));
+        assert!(st.file_keystore);
+        assert!(matches!(st.command, Commands::Status { json: true }));
+
+        let pair = Cli::try_parse_from([
+            "fdbase-node",
+            "pair",
+            "--server",
+            "https://fdbase.example.com",
+            "--slug",
+            "gpu-rig-1",
+            "--pin-tls",
+        ])
+        .unwrap();
+        match pair.command {
+            Commands::Pair {
+                server,
+                slug,
+                pin_tls,
+            } => {
+                assert_eq!(server, "https://fdbase.example.com");
+                assert_eq!(slug.as_deref(), Some("gpu-rig-1"));
+                assert!(pin_tls);
+            }
+            other => panic!("expected Pair, got {other:?}"),
+        }
+
+        let doc = Cli::try_parse_from([
+            "fdbase-node",
+            "doctor",
+            "--server",
+            "https://fdbase.example.com",
+            "--discover-lan",
+        ])
+        .unwrap();
+        assert!(matches!(
+            doc.command,
+            Commands::Doctor {
+                server: Some(_),
+                discover_lan: true
+            }
+        ));
+
+        let run = Cli::try_parse_from([
+            "fdbase-node",
+            "run",
+            "--server",
+            "https://fdbase.example.com",
+            "--slug",
+            "worker-1",
+            "--name",
+            "Worker One",
+            "--allowed-root",
+            "/tmp/a",
+            "--allowed-root",
+            "/tmp/b",
+            "--enable-cli-agents",
+            "--enable-local-models",
+            "--enable-local-files",
+            "--allow-insecure-remote-ws",
+        ])
+        .unwrap();
+        match run.command {
+            Commands::Run {
+                allowed_roots,
+                enable_cli_agents,
+                enable_local_models,
+                enable_local_files,
+                allow_insecure_remote_ws,
+                ..
+            } => {
+                assert_eq!(allowed_roots, vec!["/tmp/a", "/tmp/b"]);
+                assert!(enable_cli_agents);
+                assert!(enable_local_models);
+                assert!(enable_local_files);
+                assert!(allow_insecure_remote_ws);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // Pair requires --server; run rejects plaintext --token CLI arg (never allowed in argv!)
+        assert!(Cli::try_parse_from(["fdbase-node", "pair"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "fdbase-node",
+                "pair",
+                "--server",
+                "https://example.com",
+                "--token",
+                "leak"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_atomic_save_load_0600_permissions_and_corrupt_fallback() {
+        let dir = tempdir().unwrap();
+        assert!(load_profile(dir.path()).is_none());
+
+        let profile = PersistedNodeProfile {
+            server_url: "https://fdbase.example.com".into(),
+            slug: "gpu-box-1".into(),
+            name: "GPU Box".into(),
+            pinned_cert_spki_sha256: Some("aa".repeat(32)),
+            allowed_roots: vec!["/workspace".into()],
+            local_capabilities: LocalCapabilities {
+                local_files: true,
+                browser_automation: false,
+                local_cli_agents: true,
+                local_model_bridge: true,
+            },
+        };
+        save_profile(dir.path(), &profile).unwrap();
+
+        // Verify no leftover .tmp files
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![NODE_CONFIG_FILENAME]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmode = std::fs::metadata(dir.path().join(NODE_CONFIG_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(fmode, 0o600);
+        }
+
+        let loaded = load_profile(dir.path()).unwrap();
+        assert_eq!(loaded.slug, "gpu-box-1");
+        assert_eq!(loaded.server_url, "https://fdbase.example.com");
+        assert_eq!(loaded.local_capabilities, profile.local_capabilities);
+        assert_eq!(token_store_key(&loaded.slug), "node:gpu-box-1:token");
+
+        // Corrupt JSON gracefully returns None
+        std::fs::write(dir.path().join(NODE_CONFIG_FILENAME), "{corrupt").unwrap();
+        assert!(load_profile(dir.path()).is_none());
     }
 }

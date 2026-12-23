@@ -597,29 +597,66 @@ pub fn spawn_stdin_json_writer(mut stdin: ChildStdin) -> mpsc::Sender<serde_json
     tx
 }
 
-/// Reads NDJSON lines from `ChildStdout` with an 8 MiB single-line OOM guard.
-pub async fn read_ndjson_lines<F>(stdout: ChildStdout, mut on_line: F)
+/// Reads NDJSON lines from any `AsyncRead` stream with a strict 8 MiB single-line OOM guard.
+/// Unlike `read_until(b'\n', ...)`, oversized lines are discarded incrementally without ever
+/// buffering more than `MAX_NDJSON_LINE_BYTES` bytes in memory.
+pub async fn read_ndjson_lines<R, F>(stdout: R, mut on_line: F)
 where
+    R: tokio::io::AsyncRead + Unpin,
     F: FnMut(String),
 {
     let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+    let mut discarding = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                if buf.len() > MAX_NDJSON_LINE_BYTES {
-                    continue;
+        let avail = match reader.fill_buf().await {
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+            Err(_) => break,
+        };
+        let mut consumed = 0usize;
+        while consumed < avail.len() {
+            let rem = &avail[consumed..];
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                if !discarding {
+                    let seg = &rem[..nl];
+                    if buf.len() + seg.len() <= MAX_NDJSON_LINE_BYTES {
+                        buf.extend_from_slice(seg);
+                        emit_trimmed_utf8_line(&buf, &mut on_line);
+                    }
+                    buf.clear();
+                } else {
+                    discarding = false;
                 }
-                if let Ok(text) = String::from_utf8(buf.clone()) {
-                    let trimmed = text.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        on_line(trimmed.to_string());
+                consumed += nl + 1;
+            } else {
+                if !discarding {
+                    if buf.len() + rem.len() > MAX_NDJSON_LINE_BYTES {
+                        buf.clear();
+                        discarding = true;
+                    } else {
+                        buf.extend_from_slice(rem);
                     }
                 }
+                consumed = avail.len();
             }
-            Err(_) => break,
+        }
+        reader.consume(consumed);
+    }
+    if !discarding && !buf.is_empty() {
+        emit_trimmed_utf8_line(&buf, &mut on_line);
+    }
+}
+
+#[inline]
+fn emit_trimmed_utf8_line<F>(buf: &[u8], on_line: &mut F)
+where
+    F: FnMut(String),
+{
+    if let Ok(text) = std::str::from_utf8(buf) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            on_line(trimmed.to_owned());
         }
     }
 }

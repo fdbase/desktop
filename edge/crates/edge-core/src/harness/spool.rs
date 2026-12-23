@@ -257,12 +257,15 @@ impl TransientRunSpool {
         if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
         }
-        let mut payload = String::new();
+        let mut payload = Vec::with_capacity(events.len().saturating_mul(160));
         for ev in events {
-            payload.push_str(&serde_json::to_string(ev)?);
-            payload.push('\n');
+            serde_json::to_writer(&mut payload, ev)?;
+            payload.push(b'\n');
         }
-        let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let current_size = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         let next_size = current_size + payload.len() as u64;
         if next_size > self.max_bytes {
             return Err(EdgeError::Harness {
@@ -273,7 +276,7 @@ impl TransientRunSpool {
                 ),
             });
         }
-        append_private_bytes(&path, payload.as_bytes()).await?;
+        append_private_bytes(&path, &payload).await?;
         Ok(next_size)
     }
 
@@ -294,7 +297,8 @@ impl TransientRunSpool {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(hdr) = serde_json::from_str::<SpoolMetaHeader>(trimmed)
+            if trimmed.contains("\"__fdbase_spool_meta\"")
+                && let Ok(hdr) = serde_json::from_str::<SpoolMetaHeader>(trimmed)
                 && hdr.__fdbase_spool_meta
             {
                 meta = hdr.meta;

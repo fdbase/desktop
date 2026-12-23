@@ -1,7 +1,7 @@
 //! Crash-recoverable WAV writer (`hound`) + pure-Rust lossless FLAC encoder (`flacenc`).
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flacenc::bitsink::ByteSink;
@@ -125,6 +125,18 @@ pub fn recover_unfinalized_wav(path: impl AsRef<Path>) -> AudioResult<u64> {
             "WAV file too short (< 44 bytes) to recover".to_string(),
         ));
     }
+    if total_len - 8 > u32::MAX as u64 {
+        return Err(AudioError::Encode(
+            "WAV file exceeds 4 GiB RIFF size limit".to_string(),
+        ));
+    }
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic)?;
+    if &magic[0..4] != b"RIFF" || &magic[8..12] != b"WAVE" {
+        return Err(AudioError::Encode(
+            "file is not a valid RIFF/WAVE header".to_string(),
+        ));
+    }
     let riff_size = (total_len - 8) as u32;
     let data_size = (total_len - 44) as u32;
     file.seek(SeekFrom::Start(4))?;
@@ -150,7 +162,16 @@ where
     I: Iterator<Item = AudioResult<i16>>,
     W: Write + Seek,
 {
-    let channels = channels.max(1);
+    if sample_rate == 0 {
+        return Err(AudioError::Encode(
+            "FLAC sample_rate must be non-zero".to_string(),
+        ));
+    }
+    if channels == 0 || channels > 8 {
+        return Err(AudioError::Encode(format!(
+            "FLAC channels must be in 1..=8, got {channels}"
+        )));
+    }
     let config = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|(_, e)| AudioError::Encode(format!("flacenc config verify failed: {e:?}")))?;

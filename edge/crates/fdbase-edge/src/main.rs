@@ -306,3 +306,230 @@ async fn main() -> Result<()> {
     info!(reason = ?shutdown.reason(), "fdbase-edge exited cleanly");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edge_audio::capture::CaptureMode;
+    use edge_audio::spool::SaveSpooledAudioParams;
+    use edge_core::credentials::EncryptedFileCredentialStore;
+    use edge_core::watch_folder::{BoxFuture, UploadPayload, WatchUploader};
+    use http_body_util::BodyExt;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    struct NoopUploader;
+    impl WatchUploader for NoopUploader {
+        fn upload<'a>(&'a self, _payload: UploadPayload) -> BoxFuture<'a, edge_core::EdgeResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn build_test_app(dir: &std::path::Path, token: &str) -> (Router, Arc<AudioEngine>) {
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir).unwrap());
+        let exec = LocalTaskExecutor::new(&[], 2, None).unwrap();
+        let watch = WatchFolderManager::open(dir, Arc::new(NoopUploader)).unwrap();
+        let audio = AudioEngine::new(dir.join("recordings")).unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.to_path_buf()),
+            ipc_token: Zeroizing::new(token.to_string()),
+            app_version: "0.3.0".to_string(),
+            shutdown: ShutdownController::default(),
+            credentials: creds,
+            task_executor: exec,
+            watch_manager: watch,
+            compute_node: RwLock::new(None),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
+            events_tx,
+        });
+        let audio_router = build_audio_router(audio.clone());
+        (build_ipc_router(state, Some(audio_router)), audio)
+    }
+
+    #[test]
+    fn cli_parses_defaults_and_all_flags() {
+        let def = Cli::try_parse_from(["fdbase-edge"]).unwrap();
+        assert!(def.data_dir.is_none());
+        assert!(def.ipc_path.is_none());
+        assert!(!def.no_stdin_handshake);
+        assert!(!def.file_keystore);
+
+        let full = Cli::try_parse_from([
+            "fdbase-edge",
+            "--data-dir",
+            "/tmp/edge-test",
+            "--ipc-path",
+            "/tmp/edge.sock",
+            "--no-stdin-handshake",
+            "--file-keystore",
+        ])
+        .unwrap();
+        assert_eq!(full.data_dir, Some(PathBuf::from("/tmp/edge-test")));
+        assert_eq!(full.ipc_path.as_deref(), Some("/tmp/edge.sock"));
+        assert!(full.no_stdin_handshake);
+        assert!(full.file_keystore);
+
+        assert!(Cli::try_parse_from(["fdbase-edge", "--unknown-flag"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn audio_router_requires_ipc_auth_and_serves_status_devices_stop_and_spool() {
+        let dir = tempdir().unwrap();
+        let token = "e".repeat(64);
+        let (app, audio) = build_test_app(dir.path(), &token);
+
+        // Unauthenticated request to /v1/audio/status -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/status")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated GET /v1/audio/status -> 200 active=false
+        let st_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/status")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_body: serde_json::Value =
+            serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(st_body["active"], false);
+
+        // Authenticated GET /v1/audio/devices -> 200 with devices array
+        let dev_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/devices")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_resp.status(), StatusCode::OK);
+        let dev_body: serde_json::Value =
+            serde_json::from_slice(&dev_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(dev_body["devices"].is_array());
+
+        // POST /v1/audio/stop when idle -> 400
+        let stop_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/stop")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Spool save -> GET /v1/audio/spool/{srv} -> DELETE /v1/audio/spool/{srv}/{id}
+        let saved = audio
+            .spool()
+            .save_bytes(SaveSpooledAudioParams {
+                server_id: "srv-edge",
+                title: "Clip 1",
+                space_slug: Some("notes".into()),
+                mime_type: "audio/wav",
+                bytes: b"RIFF0000WAVE",
+                duration_ms: Some(500),
+                capture_mode: CaptureMode::Mic,
+            })
+            .unwrap();
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/spool/srv-edge")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(list_json["entries"][0]["id"], saved.id);
+
+        // Path traversal on spool delete -> 400
+        let bad_del = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/audio/spool/srv-edge/..evil")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_del.status(), StatusCode::BAD_REQUEST);
+
+        // Valid delete -> 200 deleted=true
+        let ok_del = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/audio/spool/srv-edge/{}", saved.id))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_del.status(), StatusCode::OK);
+        let del_json: serde_json::Value =
+            serde_json::from_slice(&ok_del.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(del_json["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn audio_router_rejects_invalid_spool_server_id() {
+        let dir = tempdir().unwrap();
+        let token = "d".repeat(64);
+        let (app, _) = build_test_app(dir.path(), &token);
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/spool/.hidden")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}

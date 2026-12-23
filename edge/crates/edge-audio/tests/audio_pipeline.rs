@@ -1,0 +1,290 @@
+//! Comprehensive audio pipeline tests for `edge-audio`:
+//! spool security & path traversal defense, DSP framing/resampling/VAD/silence edge cases,
+//! WAV crash recovery magic/bounds checks, FLAC stereo & error paths, SPSC ring buffer concurrency,
+//! and `AudioEngine` lifecycle.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use edge_audio::AudioEngine;
+use edge_audio::capture::{CaptureMode, PcmRingBuffer};
+use edge_audio::dsp::{
+    MonoResampler, SilenceDetector, TARGET_ASR_SAMPLE_RATE, VadProcessor,
+    compute_rms_dbfs_and_peak, downmix_interleaved_to_mono, f32_to_i16,
+};
+use edge_audio::recorder::{
+    CrashSafeWavWriter, encode_pcm_i16_to_flac, recover_unfinalized_wav,
+    transcode_wav_to_flac_file,
+};
+use edge_audio::spool::{MeetingAudioSpool, SaveSpooledAudioParams};
+use tempfile::tempdir;
+
+#[test]
+fn spool_save_list_delete_mime_limits_and_path_traversal_defense() {
+    let dir = tempdir().unwrap();
+    let spool = MeetingAudioSpool::open(dir.path().join("spool"), Some(4096)).unwrap();
+
+    // Empty payload & oversized payload rejected
+    assert!(spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-1",
+        title: "Empty",
+        space_slug: None,
+        mime_type: "audio/wav",
+        bytes: &[],
+        duration_ms: None,
+        capture_mode: CaptureMode::Mic,
+    }).is_err());
+    assert!(spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-1",
+        title: "Too Big",
+        space_slug: None,
+        mime_type: "audio/wav",
+        bytes: &vec![1u8; 5000],
+        duration_ms: None,
+        capture_mode: CaptureMode::Mic,
+    }).is_err());
+
+    // Invalid server IDs rejected
+    for bad_srv in ["", "  ", ".hidden", "../escape", "a/b", "a\\b", "bad\0id"] {
+        assert!(MeetingAudioSpool::sanitize_server_id(bad_srv).is_err(), "{bad_srv} must fail");
+    }
+
+    // Save multiple MIME types & verify extension mapping
+    let e_wav = spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-1",
+        title: "Standup",
+        space_slug: Some("eng".into()),
+        mime_type: "audio/wav; codecs=pcm",
+        bytes: b"RIFFfakewav",
+        duration_ms: Some(1200),
+        capture_mode: CaptureMode::Mic,
+    }).unwrap();
+    assert!(e_wav.filename.ends_with(".wav"));
+
+    let e_flac = spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-1",
+        title: "Design Review",
+        space_slug: None,
+        mime_type: "audio/flac",
+        bytes: b"fLaCfake",
+        duration_ms: Some(3400),
+        capture_mode: CaptureMode::SystemAndMic,
+    }).unwrap();
+    assert!(e_flac.filename.ends_with(".flac"));
+
+    let e_m4a = spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-1",
+        title: "Voice Memo",
+        space_slug: None,
+        mime_type: "audio/mp4",
+        bytes: b"ftypm4a",
+        duration_ms: None,
+        capture_mode: CaptureMode::Mic,
+    }).unwrap();
+    assert!(e_m4a.filename.ends_with(".m4a"));
+
+    let listed = spool.list("srv-1").unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(spool.list("srv-empty").unwrap().is_empty());
+
+    // CRITICAL SECURITY TEST: path traversal on `delete(server_id, id)` MUST be rejected!
+    let victim = dir.path().join("victim.json");
+    fs::write(&victim, r#"{"important":true}"#).unwrap();
+    for bad_id in ["../../victim", "../victim", "a/b", "a\\b", ".", "..", "", "bad\0id"] {
+        assert!(
+            spool.delete("srv-1", bad_id).is_err(),
+            "delete must reject malicious id '{bad_id}'"
+        );
+    }
+    assert!(victim.exists(), "victim file outside spool must NEVER be deleted");
+
+    // Malicious metadata JSON referencing `../victim.json` as filename must be ignored & not deleted
+    let malicious_meta = dir.path().join("spool/srv-1/rec-evil.json");
+    fs::write(
+        &malicious_meta,
+        r#"{"id":"rec-evil","serverId":"srv-1","title":"evil","mimeType":"audio/wav","filename":"../../victim.json","sizeBytes":10,"captureMode":"mic","createdAt":"2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let listed2 = spool.list("srv-1").unwrap();
+    assert!(!listed2.iter().any(|e| e.id == "rec-evil"));
+    assert!(spool.delete("srv-1", "rec-evil").unwrap());
+    assert!(victim.exists(), "malicious entry.filename must NEVER delete outside spool");
+
+    // Legitimate delete works and second delete returns false
+    assert!(spool.delete("srv-1", &e_wav.id).unwrap());
+    assert!(!spool.delete("srv-1", &e_wav.id).unwrap());
+    assert_eq!(spool.list("srv-1").unwrap().len(), 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(dir.path().join("spool/srv-1")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = fs::metadata(dir.path().join("spool/srv-1").join(&e_flac.filename))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+}
+
+#[test]
+fn dsp_rms_downmix_i16_resampler_vad_and_silence_edge_cases() {
+    // RMS/dBFS/peak edge cases
+    assert_eq!(compute_rms_dbfs_and_peak(&[]), (0.0, -96.0, 0.0));
+    let (rms_z, dbfs_z, peak_z) = compute_rms_dbfs_and_peak(&[0.0; 100]);
+    assert_eq!(rms_z, 0.0);
+    assert_eq!(dbfs_z, -96.0);
+    assert_eq!(peak_z, 0.0);
+    let (rms_full, dbfs_full, peak_full) = compute_rms_dbfs_and_peak(&[1.0, -1.0, 1.0, -1.0]);
+    assert!((rms_full - 1.0).abs() < 1e-5);
+    assert!((dbfs_full - 0.0).abs() < 1e-4);
+    assert!((peak_full - 1.0).abs() < 1e-5);
+
+    // Downmix 1ch, 2ch, 4ch + partial trailing samples dropped cleanly
+    assert_eq!(downmix_interleaved_to_mono(&[0.2, 0.4], 1), vec![0.2, 0.4]);
+    assert_eq!(downmix_interleaved_to_mono(&[1.0, 0.0, -0.5, 0.5, 0.9], 2), vec![0.5, 0.0]);
+    assert_eq!(downmix_interleaved_to_mono(&[1.0, 1.0, 0.0, 0.0], 4), vec![0.5]);
+
+    // f32_to_i16 clamping
+    assert_eq!(f32_to_i16(&[-2.5, -1.0, 0.0, 1.0, 2.5]), vec![-32767, -32767, 0, 32767, 32767]);
+
+    // Resampler error paths, same-rate passthrough, and 44.1k->16k streaming with perf check
+    assert!(MonoResampler::new(0, 16_000).is_err());
+    assert!(MonoResampler::new(48_000, 0).is_err());
+
+    let mut passthrough = MonoResampler::new(16_000, 16_000).unwrap();
+    assert_eq!(passthrough.source_rate(), 16_000);
+    assert_eq!(passthrough.target_rate(), 16_000);
+    assert_eq!(passthrough.process(&[0.1, 0.2, 0.3]).unwrap(), vec![0.1, 0.2, 0.3]);
+
+    let mut resampler = MonoResampler::new(44_100, TARGET_ASR_SAMPLE_RATE).unwrap();
+    // Feed 1 second of 44.1 kHz audio in odd 333-sample chunks (exercises reusable buffer & cursor)
+    let mut total_out = 0usize;
+    let started = Instant::now();
+    let chunk = vec![0.25_f32; 333];
+    for _ in 0..133 {
+        let out = resampler.process(&chunk).unwrap();
+        total_out += out.len();
+    }
+    assert!(total_out > 14_000 && total_out < 17_000, "unexpected resampled len: {total_out}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // VadProcessor partial frame buffering & reset
+    let mut vad = VadProcessor::new();
+    assert!(!vad.process_16k_i16(&[0i16; 100])); // < 320 samples
+    assert!(!vad.process_16k_i16(&[0i16; 600])); // silence frames
+    vad.reset();
+
+    // SilenceDetector edge cases
+    let mut det = SilenceDetector::new(50); // clamped to 200ms min
+    assert_eq!(det.observe(&[], 16_000), (0, false));
+    assert_eq!(det.observe(&[0.0; 160], 0), (0, false));
+    let (ms, sus) = det.observe(&[0.0; 3_200], 16_000); // 200ms
+    assert_eq!(ms, 200);
+    assert!(sus);
+    det.reset();
+    assert!(!det.is_tcc_suspected());
+}
+
+#[test]
+fn recorder_wav_magic_validation_bounds_and_stereo_flac() {
+    let dir = tempdir().unwrap();
+
+    // recover_unfinalized_wav rejects too-short files AND non-RIFF/WAVE files without corrupting them
+    let short_path = dir.path().join("short.wav");
+    fs::write(&short_path, b"RIFF123").unwrap();
+    assert!(recover_unfinalized_wav(&short_path).is_err());
+
+    let non_wav = dir.path().join("not-a-wav.bin");
+    let orig_bytes = vec![0xABu8; 128];
+    fs::write(&non_wav, &orig_bytes).unwrap();
+    assert!(recover_unfinalized_wav(&non_wav).is_err());
+    assert_eq!(
+        fs::read(&non_wav).unwrap(),
+        orig_bytes,
+        "recover_unfinalized_wav must never overwrite non-WAV files"
+    );
+
+    // FLAC bounds checks: empty, sample_rate=0, channels=0, channels=9
+    assert!(encode_pcm_i16_to_flac(&[], 16_000, 1).is_err());
+    assert!(encode_pcm_i16_to_flac(&[100, 200], 0, 1).is_err());
+    assert!(encode_pcm_i16_to_flac(&[100, 200], 16_000, 0).is_err());
+    assert!(encode_pcm_i16_to_flac(&[100, 200], 16_000, 9).is_err());
+
+    // Stereo 2-channel WAV -> FLAC file transcode
+    let wav_path = dir.path().join("stereo.wav");
+    let flac_path = dir.path().join("stereo.flac");
+    let mut writer = CrashSafeWavWriter::create(&wav_path, 16_000, 2).unwrap();
+    assert_eq!(writer.spec().channels, 2);
+    let mut stereo_pcm = Vec::with_capacity(16_000 * 2);
+    for i in 0..16_000 {
+        let s = (((i as f32) * 0.05).sin() * 8000.0) as i16;
+        stereo_pcm.push(s);
+        stereo_pcm.push(-s);
+    }
+    writer.write_i16_samples(&stereo_pcm).unwrap();
+    assert_eq!(writer.samples_written(), 32_000);
+    let (_, dur_ms, _) = writer.finalize().unwrap();
+    assert_eq!(dur_ms, 1000);
+
+    let flac_len = transcode_wav_to_flac_file(&wav_path, &flac_path).unwrap();
+    assert!(flac_len > 42);
+    let raw_flac = fs::read(&flac_path).unwrap();
+    assert_eq!(&raw_flac[0..4], b"fLaC");
+
+    // Missing WAV returns error
+    assert!(transcode_wav_to_flac_file(dir.path().join("missing.wav"), &flac_path).is_err());
+}
+
+#[tokio::test]
+async fn pcm_ring_buffer_concurrent_stress_and_audio_engine_idle_lifecycle() {
+    // Power-of-two capacity rounding & empty push no-ops
+    let (prod, cons) = PcmRingBuffer::split(1500);
+    assert_eq!(prod.capacity(), 2048);
+    assert_eq!(prod.push_f32(&[]), 0);
+    assert_eq!(prod.push_i16(&[]), 0);
+    assert_eq!(prod.push_u16(&[]), 0);
+
+    // Concurrent producer thread + async consumer streaming 50,000 ordered samples
+    let total = 50_000usize;
+    let prod_thread = std::thread::spawn(move || {
+        let mut batch = Vec::with_capacity(256);
+        let mut sent = 0usize;
+        while sent < total {
+            batch.clear();
+            let n = (total - sent).min(256);
+            for i in 0..n {
+                batch.push((sent + i) as f32);
+            }
+            let pushed = prod.push_f32(&batch);
+            sent += pushed;
+            if pushed < n {
+                std::thread::yield_now();
+            }
+        }
+        prod.close();
+    });
+
+    let mut received = 0usize;
+    let mut dst = Vec::with_capacity(512);
+    while cons.wait_and_pop(&mut dst, 512).await {
+        for &val in &dst {
+            assert_eq!(val, received as f32, "SPSC sample order mismatch at {received}");
+            received += 1;
+        }
+    }
+    prod_thread.join().unwrap();
+    assert_eq!(received, total);
+
+    // AudioEngine idle lifecycle & error path
+    let dir = tempdir().unwrap();
+    let engine = AudioEngine::new(dir.path()).unwrap();
+    let st = engine.status().await;
+    assert!(!st.active);
+    assert!(st.session_id.is_none());
+    assert!(engine.stop_capture().await.is_err());
+    let _rx = engine.subscribe_levels();
+    assert!(engine.spool().list("srv1").unwrap().is_empty());
+}

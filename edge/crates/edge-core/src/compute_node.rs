@@ -34,7 +34,9 @@ use crate::discovery::{
 };
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::start_harness_session;
-use crate::harness::types::{LocalHarnessEventPayload, LocalHarnessRunRequest};
+use crate::harness::types::{
+    LocalHarnessEventPayload, LocalHarnessRunRequest, PermissionDecision,
+};
 use crate::task_executor::{
     HostHardwareInfo, assert_loopback_url, collect_host_hardware_info,
     validate_path_in_allowed_roots,
@@ -827,7 +829,7 @@ impl ComputeNodeClient {
                 };
                 let (h_tx, mut h_rx) = mpsc::channel(128);
                 let session = match start_harness_session(req, &roots, h_tx).await {
-                    Ok(s) => s,
+                    Ok(s) => Arc::new(s),
                     Err(err) => {
                         let _ = ev_tx
                             .send(WsRunEventParams {
@@ -907,11 +909,81 @@ impl ComputeNodeClient {
                                     serde_json::json!({ "name": name, "mime_type": mime_type, "path": path, "content": content }),
                                     false,
                                 ),
-                                LocalHarnessEventPayload::PermissionRequest { request_id, tool_name, title, description, .. } => (
-                                    "permission_request",
-                                    serde_json::json!({ "request_id": request_id, "tool_name": tool_name, "title": title, "description": description }),
-                                    false,
-                                ),
+                                LocalHarnessEventPayload::PermissionRequest {
+                                    request_id,
+                                    tool_name,
+                                    title,
+                                    description,
+                                    input,
+                                    ..
+                                } => {
+                                    // Bridge HITL permission request back to control plane over Reverse WS
+                                    // so the suspended local harness receives allow/deny without deadlocking.
+                                    let perm_client = Arc::clone(&client);
+                                    let perm_session = Arc::clone(&session);
+                                    let perm_run_id = run_id.clone();
+                                    let perm_conv_id = ev.conversation_id.clone();
+                                    let perm_req_id = request_id.clone();
+                                    let perm_tool = tool_name.clone();
+                                    let perm_summary = description
+                                        .clone()
+                                        .or_else(|| title.clone())
+                                        .unwrap_or_else(|| format!("Approve tool '{tool_name}'"));
+                                    let perm_payload = input.clone();
+                                    tokio::spawn(async move {
+                                        let decision = match perm_client
+                                            .send_permission_request(
+                                                WsPermissionRequestParams {
+                                                    run_id: perm_run_id,
+                                                    request_id: perm_req_id.clone(),
+                                                    conversation_id: perm_conv_id,
+                                                    space_id: None,
+                                                    tool_name: Some(perm_tool),
+                                                    summary: perm_summary,
+                                                    payload: perm_payload,
+                                                },
+                                                Duration::from_secs(300),
+                                            )
+                                            .await
+                                        {
+                                            Ok(resp) if resp.approved => PermissionDecision {
+                                                request_id: perm_req_id,
+                                                behavior: "allow".to_string(),
+                                                option_id: None,
+                                                scope: Some("once".to_string()),
+                                                reason: resp.note,
+                                                updated_input: None,
+                                            },
+                                            Ok(resp) => PermissionDecision {
+                                                request_id: perm_req_id,
+                                                behavior: "deny".to_string(),
+                                                option_id: None,
+                                                scope: None,
+                                                reason: resp.note.or_else(|| Some("denied by control plane".to_string())),
+                                                updated_input: None,
+                                            },
+                                            Err(err) => PermissionDecision {
+                                                request_id: perm_req_id,
+                                                behavior: "deny".to_string(),
+                                                option_id: None,
+                                                scope: None,
+                                                reason: Some(err.to_string()),
+                                                updated_input: None,
+                                            },
+                                        };
+                                        perm_session.respond_permission(decision).await;
+                                    });
+                                    (
+                                        "permission_request",
+                                        serde_json::json!({
+                                            "request_id": request_id,
+                                            "tool_name": tool_name,
+                                            "title": title,
+                                            "description": description,
+                                        }),
+                                        false,
+                                    )
+                                }
                             };
                             let _ = ev_tx
                                 .send(WsRunEventParams {
@@ -996,21 +1068,7 @@ impl ComputeNodeClient {
         labels.insert("client".into(), "fdbase-edge-rust".into());
         labels.insert("allowed_roots_count".into(), (allowed_roots_count as u64).into());
 
-        let mut cap_map = serde_json::Map::new();
-        let mut tags = Vec::new();
-        if caps.local_files {
-            cap_map.insert("local_files".into(), true.into());
-            tags.push(serde_json::Value::String("local_files".into()));
-        }
-        if caps.local_model_bridge {
-            cap_map.insert("local_llm".into(), true.into());
-            tags.push(serde_json::Value::String("local_llm".into()));
-        }
-        if caps.local_cli_agents {
-            cap_map.insert("local_cli_agents".into(), true.into());
-            tags.push(serde_json::Value::String("local_cli_agents".into()));
-        }
-        cap_map.insert("tags".into(), serde_json::Value::Array(tags));
+        let cap_map = build_capabilities_map(caps);
 
         let installed_agents = if caps.local_cli_agents {
             discovery
@@ -1085,7 +1143,7 @@ impl ComputeNodeClient {
             max_slots: self.config.max_slots,
             active_slots,
             local_capabilities: caps,
-            capabilities: serde_json::Map::new(),
+            capabilities: build_capabilities_map(caps),
             installed_agents,
             local_models,
             allowed_roots_count,
@@ -1185,12 +1243,21 @@ impl ComputeNodeClient {
             return Err(err);
         }
 
-        let resp = tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| {
-                EdgeError::Timeout("run.permission_request timed out waiting for control plane".into())
-            })?
-            .map_err(|_| EdgeError::Ipc("Reverse WS closed before permission response".into()))?;
+        let resp = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(_)) => {
+                self.pending_outbound.lock().await.remove(&id_str);
+                return Err(EdgeError::Ipc(
+                    "Reverse WS closed before permission response".into(),
+                ));
+            }
+            Err(_) => {
+                self.pending_outbound.lock().await.remove(&id_str);
+                return Err(EdgeError::Timeout(
+                    "run.permission_request timed out waiting for control plane".into(),
+                ));
+            }
+        };
 
         if let Some(err) = resp.error {
             return Err(EdgeError::ComputeNodeRpc {
@@ -1565,6 +1632,7 @@ impl ComputeNodeClient {
                     }
 
                     *self.ws_outbound_tx.write().await = None;
+                    self.pending_outbound.lock().await.clear();
                     writer.abort();
 
                     if let Some((code, reason)) = terminal_offboard {
@@ -1573,6 +1641,12 @@ impl ComputeNodeClient {
                     }
                 }
                 Err(err) => {
+                    let http_status = match &err {
+                        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                            Some(resp.status().as_u16())
+                        }
+                        _ => None,
+                    };
                     let msg = err.to_string();
                     let dbg = format!("{err:?}");
                     *self.last_error.write().await = Some(msg.clone());
@@ -1587,8 +1661,8 @@ impl ComputeNodeClient {
                         .await;
                         break;
                     }
-                    if msg.contains("401") || msg.contains("403") {
-                        let code = if msg.contains("403") {
+                    if matches!(http_status, Some(401 | 403)) {
+                        let code = if http_status == Some(403) {
                             WS_CLOSE_CODE_USER_DISABLED
                         } else {
                             WS_CLOSE_CODE_AUTH_REVOKED
@@ -1619,6 +1693,25 @@ impl ComputeNodeClient {
         *self.ws_state.write().await = "disconnected".to_string();
         Ok(())
     }
+}
+
+pub fn build_capabilities_map(caps: LocalCapabilities) -> serde_json::Map<String, serde_json::Value> {
+    let mut cap_map = serde_json::Map::with_capacity(4);
+    let mut tags = Vec::with_capacity(3);
+    if caps.local_files {
+        cap_map.insert("local_files".into(), true.into());
+        tags.push(serde_json::Value::String("local_files".into()));
+    }
+    if caps.local_model_bridge {
+        cap_map.insert("local_llm".into(), true.into());
+        tags.push(serde_json::Value::String("local_llm".into()));
+    }
+    if caps.local_cli_agents {
+        cap_map.insert("local_cli_agents".into(), true.into());
+        tags.push(serde_json::Value::String("local_cli_agents".into()));
+    }
+    cap_map.insert("tags".into(), serde_json::Value::Array(tags));
+    cap_map
 }
 
 pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {

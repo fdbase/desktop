@@ -134,6 +134,32 @@ impl MeetingAudioSpool {
         Ok(entry)
     }
 
+    pub fn validate_recording_id(raw: &str) -> AudioResult<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed == "."
+            || trimmed == ".."
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(AudioError::Spool(format!("invalid recording id '{raw}'")));
+        }
+        Ok(trimmed)
+    }
+
+    fn is_safe_filename(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 160
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
+            && name.bytes().all(|b| b >= 0x20 && b != 0x7f)
+    }
+
     pub fn list(&self, server_id: &str) -> AudioResult<Vec<SpooledAudioEntry>> {
         let safe_server = Self::sanitize_server_id(server_id)?;
         let srv_dir = self.base_dir.join(&safe_server);
@@ -149,6 +175,7 @@ impl MeetingAudioSpool {
             }
             if let Ok(raw) = fs::read_to_string(dent.path())
                 && let Ok(entry) = serde_json::from_str::<SpooledAudioEntry>(&raw)
+                && Self::is_safe_filename(&entry.filename)
                 && srv_dir.join(&entry.filename).is_file()
             {
                 out.push(entry);
@@ -160,11 +187,13 @@ impl MeetingAudioSpool {
 
     pub fn delete(&self, server_id: &str, id: &str) -> AudioResult<bool> {
         let safe_server = Self::sanitize_server_id(server_id)?;
+        let safe_id = Self::validate_recording_id(id)?;
         let srv_dir = self.base_dir.join(&safe_server);
-        let meta_path = srv_dir.join(format!("{id}.json"));
+        let meta_path = srv_dir.join(format!("{safe_id}.json"));
         let mut removed = false;
         if let Ok(raw) = fs::read_to_string(&meta_path)
             && let Ok(entry) = serde_json::from_str::<SpooledAudioEntry>(&raw)
+            && Self::is_safe_filename(&entry.filename)
             && fs::remove_file(srv_dir.join(&entry.filename)).is_ok()
         {
             removed = true;
