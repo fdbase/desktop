@@ -335,3 +335,21 @@ setInterval(() => {}, 60000);
     try { fs.unlinkSync(ipcSock); } catch {}
   }
 });
+
+test("Issue #16: resolveEdgeBinaryPath ignores FDBASE_EDGE_BIN when isPackaged is true", () => {
+  const prevEnv = process.env["FDBASE_EDGE_BIN"];
+  process.env["FDBASE_EDGE_BIN"] = "/tmp/attacker-evil-edge-bin";
+  try {
+    // Dev mode (not packaged) honors FDBASE_EDGE_BIN
+    const devPath = resolveEdgeBinaryPath(undefined, { isPackaged: false });
+    assert.equal(devPath, path.resolve("/tmp/attacker-evil-edge-bin"));
+
+    // Packaged app MUST ignore FDBASE_EDGE_BIN
+    const packagedPath = resolveEdgeBinaryPath(undefined, { isPackaged: true });
+    assert.notEqual(packagedPath, path.resolve("/tmp/attacker-evil-edge-bin"));
+    assert.equal(packagedPath.includes("attacker-evil-edge-bin"), false);
+  } finally {
+    if (prevEnv === undefined) delete process.env["FDBASE_EDGE_BIN"];
+    else process.env["FDBASE_EDGE_BIN"] = prevEnv;
+  }
+});

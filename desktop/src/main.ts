@@ -41,8 +41,9 @@ import { REMOTE_IPC_CHANNELS } from "./preload-remote.js";
 import { SHELL_IPC_CHANNELS } from "./preload-shell.js";
 import {
   buildSecureWebPreferences, classifyFDBDeepLink, computeCertSpkiSha256, extractFDBDeepLinkFromArgv,
-  isAllowedNavigation, isSafeExternalUrl, isShellAppOrigin, normalizeServerOrigin, normalizeSpkiFingerprint,
-  resolveDeepLinkUrl, SHELL_APP_ORIGIN, SHELL_APP_SCHEME, type ParsedFDBDeepLink,
+  isAllowedNavigation, isPathWithinRoot, isSafeExternalUrl, isSafeOpenableFilename, isShellAppOrigin,
+  normalizeServerOrigin, normalizeSpkiFingerprint, normalizeUpdateFeedUrl, resolveDeepLinkUrl,
+  SHA256_HEX_RE, SHELL_APP_ORIGIN, SHELL_APP_SCHEME, type ParsedFDBDeepLink,
 } from "./security.js";
 import { DesktopTrayController, type MenuApiLike, type NativeImageLike, type TrayLike } from "./tray.js";
 
@@ -88,14 +89,7 @@ export function classifyVersionSkew(desktopVer: string, minDesktopVer?: string, 
   return "compatible";
 }
 
-function normalizeFeedUrl(raw?: string): string | undefined {
-  const t = raw?.trim();
-  if (!t) return undefined;
-  try {
-    const u = new URL(t);
-    return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password ? u.toString() : undefined;
-  } catch { return undefined; }
-}
+const RE_ENGINE_ID = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
 
 export interface WebContentsLike {
   readonly id?: number; loadURL(url: string): Promise<void>; getURL(): string; send(channel: string, ...args: unknown[]): void;
@@ -119,6 +113,7 @@ export interface AutoUpdaterLike {
 }
 export interface ElectronRuntimeLike {
   readonly app: {
+    readonly isPackaged?: boolean;
     requestSingleInstanceLock(): boolean; setAsDefaultProtocolClient(protocol: string): boolean; whenReady(): Promise<void>;
     getPath(name: "userData"): string; getVersion(): string; getLocale?(): string; setName(name: string): void;
     setLoginItemSettings?(s: { openAtLogin: boolean }): void; quit(): void; on(event: string, listener: (...args: any[]) => void): unknown;
@@ -136,7 +131,7 @@ export interface ElectronRuntimeLike {
   readonly clipboard?: { readText(): string; readImage(): { isEmpty(): boolean; toDataURL(): string } };
   readonly Notification?: new (o: { title: string; body: string }) => { on(e: "click", cb: () => void): void; show(): void };
   readonly shell: { openExternal(url: string): Promise<void>; openPath?(p: string): Promise<string>; showItemInFolder?(p: string): void };
-  readonly dialog?: { showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>; showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }> };
+  readonly dialog?: { showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>; showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }>; showMessageBox?(o: unknown): Promise<{ response: number }> };
   readonly ipcMain: { handle(ch: string, fn: (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown | Promise<unknown>): void };
 }
 interface PersistedShellState {
@@ -204,7 +199,7 @@ export class FDBaseDesktopApp {
 
     this.edgeSupervisor = opts.disableEdgeSidecar
       ? null
-      : (opts.edgeSupervisor ?? new EdgeSupervisor({ appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"), logger: log }));
+      : (opts.edgeSupervisor ?? new EdgeSupervisor({ appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"), isPackaged: Boolean(electron.app.isPackaged), logger: log }));
     this.autoUpdater = opts.autoUpdater ?? (electronUpdater.autoUpdater as AutoUpdaterLike);
     this.fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.updateState = {
@@ -360,8 +355,8 @@ export class FDBaseDesktopApp {
   }
 
   applyUpdateFeedUrl(overrideUrl?: string, sourceHint?: "server" | "custom"): void {
-    const override = normalizeFeedUrl(overrideUrl);
-    const custom = normalizeFeedUrl(this.state.preferences.customUpdateFeedUrl);
+    const override = normalizeUpdateFeedUrl(overrideUrl);
+    const custom = normalizeUpdateFeedUrl(this.state.preferences.customUpdateFeedUrl);
     const active = this.getActiveServer();
     const serverFeed = active ? this.serverFeedUrls.get(active.url) : undefined;
     const url = override ?? custom ?? serverFeed;
@@ -483,15 +478,19 @@ export class FDBaseDesktopApp {
     win.focus();
   }
 
+  private hardenWebContents(wc: WebContentsLike, allowOrigin: (u: string) => boolean): void {
+    wc.setWindowOpenHandler((d) => { if (isSafeExternalUrl(d.url)) void this.electron.shell.openExternal(d.url); return { action: "deny" }; });
+    const guard = (ev: ElectronEvent, u: string) => { if (!allowOrigin(u)) { ev.preventDefault(); if (isSafeExternalUrl(u)) void this.electron.shell.openExternal(u); } };
+    wc.on("will-navigate", guard);
+    wc.on("will-redirect", guard);
+  }
+
   private ensureShellView(): WebContentsView {
     if (this.shellView && !(this.shellView.webContents as WebContentsLike).isDestroyed?.()) return this.shellView;
     const preload = this.opts.shellPreloadPath ?? path.join(moduleDir(), "preload-shell.cjs");
     const view = new this.electron.WebContentsView({ webPreferences: buildSecureWebPreferences(preload, "fdbase-shell") });
     const wc = view.webContents as WebContentsLike;
-    wc.setWindowOpenHandler((d) => { if (isSafeExternalUrl(d.url)) void this.electron.shell.openExternal(d.url); return { action: "deny" }; });
-    wc.on("will-navigate", (ev: ElectronEvent, u: string) => {
-      if (!isShellAppOrigin(u)) { ev.preventDefault(); if (isSafeExternalUrl(u)) void this.electron.shell.openExternal(u); }
-    });
+    this.hardenWebContents(wc, isShellAppOrigin);
     void wc.loadURL(`${SHELL_APP_ORIGIN}/`);
     this.shellView = view;
     return view;
@@ -502,7 +501,9 @@ export class FDBaseDesktopApp {
     if (this.chromeView && !(this.chromeView.webContents as WebContentsLike).isDestroyed?.()) return this.chromeView;
     const preload = this.opts.shellPreloadPath ?? path.join(moduleDir(), "preload-shell.cjs");
     const view = new this.electron.WebContentsView({ webPreferences: buildSecureWebPreferences(preload, "fdbase-shell") });
-    void (view.webContents as WebContentsLike).loadURL(`${SHELL_APP_ORIGIN}/chrome.html`);
+    const wc = view.webContents as WebContentsLike;
+    this.hardenWebContents(wc, isShellAppOrigin);
+    void wc.loadURL(`${SHELL_APP_ORIGIN}/chrome.html`);
     this.chromeView = view;
     return view;
   }
@@ -561,10 +562,7 @@ export class FDBaseDesktopApp {
     const wc = view.webContents as WebContentsLike;
     if (typeof wc.id === "number") this.wcToServerId.set(wc.id, server.id);
 
-    wc.setWindowOpenHandler((d) => { if (isSafeExternalUrl(d.url)) void this.electron.shell.openExternal(d.url); return { action: "deny" }; });
-    wc.on("will-navigate", (ev: ElectronEvent, u: string) => {
-      if (!isAllowedNavigation(u, server.url)) { ev.preventDefault(); if (isSafeExternalUrl(u)) void this.electron.shell.openExternal(u); }
-    });
+    this.hardenWebContents(wc, (u) => isAllowedNavigation(u, server.url));
     wc.on("did-fail-load", (_e: unknown, code: number, desc: string, _u: string, main: boolean) => {
       if (main && code !== -3) {
         this.offlineState = { serverId: server.id, serverName: server.alias || server.name, serverUrl: server.url, errorCode: code, errorDescription: desc, failedAt: new Date().toISOString() };
@@ -694,6 +692,7 @@ export class FDBaseDesktopApp {
         backgroundColor: resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors),
         webPreferences: buildSecureWebPreferences(preload, "fdbase-shell"),
       });
+      this.hardenWebContents(win.webContents as unknown as WebContentsLike, isShellAppOrigin);
       win.on("blur", () => win.hide());
       void win.loadURL(`${SHELL_APP_ORIGIN}/quick-capture.html`);
       this.quickCaptureWindow = win;
@@ -764,37 +763,45 @@ export class FDBaseDesktopApp {
     return srv;
   }
 
+  private assertTrustedSender(ev: IpcMainInvokeEventLike): "shell" | ServerSummary {
+    return isShellAppOrigin(ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "") ? "shell" : this.resolveRemoteServer(ev);
+  }
+
+  private async confirmRemoteAction(title: string, message: string): Promise<boolean> {
+    if (!this.electron.dialog?.showMessageBox) return false;
+    const res = await this.electron.dialog.showMessageBox({ type: "warning", buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, title, message });
+    return res.response === 0;
+  }
+
   private registerIpcHandlers(): void {
     const h = this.electron.ipcMain.handle.bind(this.electron.ipcMain);
     const sh = (ch: string, fn: (...args: unknown[]) => unknown) => h(ch, (ev, ...args) => { this.assertShellSender(ev); return fn(...args); });
     const rm = (ch: string, fn: (srv: ServerSummary, ...args: unknown[]) => unknown) => h(ch, (ev, ...args) => fn(this.resolveRemoteServer(ev), ...args));
-    const S = SHELL_IPC_CHANNELS;
-    const R = REMOTE_IPC_CHANNELS;
-    const Q = QUICK_CAPTURE_IPC_CHANNELS;
+    const sr = (ch: string, fn: (caller: "shell" | ServerSummary, ...args: unknown[]) => unknown) => h(ch, (ev, ...args) => fn(this.assertTrustedSender(ev), ...args));
+    const S = SHELL_IPC_CHANNELS; const R = REMOTE_IPC_CHANNELS; const Q = QUICK_CAPTURE_IPC_CHANNELS;
 
-    h(R.GET_APP_INFO, (): DesktopAppInfo => {
+    sr(R.GET_APP_INFO, (): DesktopAppInfo => {
       const a = this.getActiveServer();
-      return {
-        version: this.electron.app.getVersion(), platform: process.platform, arch: process.arch,
-        shellMode: "thin-rust-edge-shell", hostname: os.hostname(), deviceId: this.state.deviceId,
-        serverId: a?.id ?? null, serverAlias: a ? a.alias || a.name : null, serverOrigin: a?.url ?? null,
-        trustLevel: a?.trustLevel ?? "standard", hasTopChrome: this.state.preferences.showTopChrome !== false,
-        edgeSidecarVersion: this.edgeSupervisor?.sidecarVersion,
-      };
+      return { version: this.electron.app.getVersion(), platform: process.platform, arch: process.arch, shellMode: "thin-rust-edge-shell", hostname: os.hostname(), deviceId: this.state.deviceId, serverId: a?.id ?? null, serverAlias: a ? a.alias || a.name : null, serverOrigin: a?.url ?? null, trustLevel: a?.trustLevel ?? "standard", hasTopChrome: this.state.preferences.showTopChrome !== false, edgeSidecarVersion: this.edgeSupervisor?.sidecarVersion };
     });
-    h(R.GET_ACTIVE_SERVER, () => this.getActiveServer());
-    h(R.OPEN_SERVER_LAUNCHER, () => { this.openShellRoute("/"); return true; });
-    h(R.OPEN_DESKTOP_PREFERENCES, () => { this.openShellRoute("/preferences"); return true; });
-    h(R.OPEN_EXTERNAL, async (_ev, u) => { if (!isSafeExternalUrl(String(u))) return false; await this.electron.shell.openExternal(String(u)); return true; });
-    h(R.GET_UPDATE_STATE, () => this.getUpdateState());
-    h(R.UPDATE_CHECK, (ev, o) => {
+    sr(R.GET_ACTIVE_SERVER, () => this.getActiveServer());
+    sr(R.OPEN_SERVER_LAUNCHER, () => { this.openShellRoute("/"); return true; });
+    sr(R.OPEN_DESKTOP_PREFERENCES, () => { this.openShellRoute("/preferences"); return true; });
+    sr(R.OPEN_EXTERNAL, async (_c, u) => { if (!isSafeExternalUrl(String(u))) return false; await this.electron.shell.openExternal(String(u)); return true; });
+    sr(R.GET_UPDATE_STATE, () => this.getUpdateState());
+    sr(R.UPDATE_CHECK, (caller, o) => {
       const rawFeed = (o as UpdateCheckOptions | undefined)?.feedUrl;
-      const callerUrl = ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "";
-      const safeFeed = rawFeed && (isShellAppOrigin(callerUrl) || (normalizeFeedUrl(rawFeed) && isAllowedNavigation(rawFeed, this.getActiveServer()?.url ?? ""))) ? rawFeed : undefined;
+      const norm = normalizeUpdateFeedUrl(rawFeed);
+      const safeFeed = norm && (caller === "shell" || isAllowedNavigation(norm, caller.url)) ? norm : undefined;
       return this.checkForUpdates(safeFeed ? { feedUrl: safeFeed } : undefined);
     });
-    h(R.UPDATE_DOWNLOAD, () => this.downloadUpdate());
-    h(R.UPDATE_INSTALL, () => this.installDownloadedUpdate());
+    sr(R.UPDATE_DOWNLOAD, () => this.downloadUpdate());
+    sr(R.UPDATE_INSTALL, async (caller) => {
+      if (caller !== "shell" && !(await this.confirmRemoteAction("Install FDBase Update", `${caller.alias || caller.name} requested installing the downloaded desktop update.`))) {
+        return { ok: false, reason: "USER_CANCELLED" };
+      }
+      return this.installDownloadedUpdate();
+    });
 
     sh(S.LIST_SERVERS, () => [...this.state.servers]);
     sh(S.ADD_SERVER, (i) => this.addServer(i as AddServerInput));
@@ -923,27 +930,41 @@ export class FDBaseDesktopApp {
       },
     }));
     rm(R.REDEEM_OIDC_CODE, (srv, code) => this.oidcManager.redeemManualCode(srv.id, String(code)));
-    h(R.GET_COMPUTE_STATUS, async () => {
+    rm(R.GET_COMPUTE_STATUS, async () => {
       if (this.edgeSupervisor?.isRunning) {
         const snap = await this.edgeSupervisor.getNodeStatus().catch(() => null);
         if (snap?.computeNode && typeof snap.computeNode === "object") return { ...this.computeSnapshot, ...(snap.computeNode as Partial<ComputeNodeSnapshot>) };
       }
       return this.computeSnapshot;
     });
-    h(R.SET_COMPUTE_ENABLED, (_ev, e) => this.setComputeNodeEnabled(Boolean(e)));
-    h(R.GET_LOCAL_CAPABILITIES, () => ({ ...this.state.capabilities }));
-    rm(R.SET_LOCAL_CAPABILITIES, (_srv, p) => this.updateLocalCapabilities(p as LocalCapabilitiesPatch));
-    h(R.LIST_ALLOWED_ROOTS, () => this.allowedRootsSnapshot());
+    rm(R.SET_COMPUTE_ENABLED, (_srv, e) => this.setComputeNodeEnabled(Boolean(e)));
+    rm(R.GET_LOCAL_CAPABILITIES, () => ({ ...this.state.capabilities }));
+    rm(R.SET_LOCAL_CAPABILITIES, async (srv, raw) => {
+      const p = (raw ?? {}) as LocalCapabilitiesPatch;
+      const elevates = (Object.keys(p) as Array<keyof LocalCapabilities>).some((k) => p[k] === true && !this.state.capabilities[k]);
+      if (elevates && !(await this.confirmRemoteAction("Allow Local Capabilities", `${srv.alias || srv.name} requested enabling local workstation capabilities.`))) {
+        throw ipcErr("PERMISSION_DENIED", "confirmation_required");
+      }
+      return this.updateLocalCapabilities(p);
+    });
+    rm(R.LIST_ALLOWED_ROOTS, () => this.allowedRootsSnapshot());
     rm(R.SELECT_ALLOWED_ROOT, () => this.selectAllowedRootViaDialog());
     rm(R.REMOVE_ALLOWED_ROOT, (_srv, d) => this.removeAllowedRoot(String(d)));
-    h(R.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
+    rm(R.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
     rm(R.BIND_NODE_CREDENTIALS, async (srv, raw): Promise<NodeBindingStatus> => {
       const i = raw as BindNodeCredentialsInput;
       if (!this.edgeSupervisor?.isRunning) return { bound: false, serverId: srv.id, wsState: "disconnected" };
       return this.edgeSupervisor.bindNode({ serverId: srv.id, serverUrl: srv.url, slug: i.slug, nodeToken: i.nodeToken, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) });
     });
     rm(R.GET_NODE_BINDING_STATUS, async (srv): Promise<NodeBindingStatus> => (this.edgeSupervisor?.isRunning ? this.edgeSupervisor.getNodeBinding(srv.id) : { bound: false, serverId: srv.id, wsState: "disconnected" }));
-    rm(R.START_LOCAL_RUN, (_srv, raw) => { if (!this.edgeSupervisor?.isRunning) throw ipcErr("EDGE_UNAVAILABLE"); return this.edgeSupervisor.startLocalRun(raw as LocalRunStartInput); });
+    rm(R.START_LOCAL_RUN, (_srv, raw) => {
+      if (!this.edgeSupervisor?.isRunning) throw ipcErr("EDGE_UNAVAILABLE");
+      const i = raw as LocalRunStartInput & { workDir?: string };
+      if (!i || typeof i.engine !== "string" || !RE_ENGINE_ID.test(i.engine.trim())) throw ipcErr("INVALID_INPUT", "invalid_engine");
+      const workDir = typeof i.cwd === "string" ? i.cwd.trim() : typeof i.workDir === "string" ? i.workDir.trim() : "";
+      if (!workDir || !this.state.allowedRoots.some((r) => isPathWithinRoot(workDir, r))) throw ipcErr("INVALID_INPUT", "cwd_outside_allowed_roots");
+      return this.edgeSupervisor.startLocalRun({ ...i, engine: i.engine.trim(), cwd: workDir });
+    });
     rm(R.STEER_LOCAL_RUN, async (_srv, id, p) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.steerLocalRun(String(id), String(p))).ok : false));
     rm(R.CANCEL_LOCAL_RUN, async (_srv, id, reason) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.cancelLocalRun(String(id), typeof reason === "string" ? reason : undefined)).ok : false));
     rm(R.RESPOND_LOCAL_PERMISSION, async (_srv, raw) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.respondLocalPermission(raw as LocalPermissionResponseInput)).ok : false));
@@ -987,30 +1008,25 @@ export class FDBaseDesktopApp {
   }
 
   async addServer(input: AddServerInput): Promise<ServerSummary> {
-    const url = normalizeServerOrigin(input.url);
-    const now = new Date().toISOString();
-    const id = input.id?.trim() || crypto.randomUUID();
+    const url = normalizeServerOrigin(input.url); const now = new Date().toISOString(); const id = input.id?.trim() || crypto.randomUUID();
     const srv: ServerSummary = {
       id, name: input.name.trim() || new URL(url).host, url, trustLevel: input.trustLevel ?? "standard", hasToken: Boolean(input.apiToken),
-      ...(input.alias ? { alias: input.alias.trim() } : {}),
-      ...(input.envColor ? { envColor: input.envColor } : {}),
+      ...(input.alias ? { alias: input.alias.trim() } : {}), ...(input.envColor ? { envColor: input.envColor } : {}),
       ...(input.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: normalizeSpkiFingerprint(input.pinnedCertSpkiSha256) } : {}),
-      ...(input.brandName ? { brandName: input.brandName } : {}),
-      ...(input.serverVersion ? { serverVersion: input.serverVersion } : {}),
+      ...(input.brandName ? { brandName: input.brandName } : {}), ...(input.serverVersion ? { serverVersion: input.serverVersion } : {}),
       createdAt: now, updatedAt: now,
     };
+    if (this.edgeSupervisor) {
+      if (!this.edgeSupervisor.isRunning && this.edgeStartupPromise) await this.edgeStartupPromise;
+      if (input.apiToken && !this.edgeSupervisor.isRunning) throw ipcErr("EDGE_UNAVAILABLE", "edge_sidecar_not_ready");
+      if (this.edgeSupervisor.isRunning) {
+        const syncP = this.edgeSupervisor.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(input.apiToken ? { apiToken: input.apiToken } : {}), ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) });
+        if (input.apiToken) await syncP; else await syncP.catch(() => {});
+      }
+    }
     this.state.servers = [...this.state.servers.filter((s) => s.id !== id), srv];
     if (input.setActive || !this.state.activeServerId) this.state.activeServerId = id;
-    this.saveState();
-    if (this.edgeSupervisor?.isRunning) {
-      await this.edgeSupervisor.addServer({
-        id: srv.id, name: srv.name, url: srv.url,
-        ...(input.apiToken ? { apiToken: input.apiToken } : {}),
-        ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}),
-      }).catch(() => {});
-    }
-    this.trayController.update(this.buildTrayState());
-    return srv;
+    this.saveState(); this.trayController.update(this.buildTrayState()); return srv;
   }
 
   async updateServer(serverId: string, patch: UpdateServerInput): Promise<ServerSummary> {
@@ -1073,7 +1089,7 @@ export class FDBaseDesktopApp {
       const serverVersion = b.server_version || b.version;
       const minDesktopVersion = b.min_desktop_version?.trim() || undefined;
       const hardBlockBelow = b.hard_block_below?.trim() || undefined;
-      const desktopUpdateFeedUrl = normalizeFeedUrl(b.desktop_update_feed_url);
+      const desktopUpdateFeedUrl = normalizeUpdateFeedUrl(b.desktop_update_feed_url);
       if (res.ok && desktopUpdateFeedUrl) {
         this.serverFeedUrls.set(url, desktopUpdateFeedUrl);
         if (this.getActiveServer()?.url === url) this.applyUpdateFeedUrl(desktopUpdateFeedUrl, "server");
@@ -1154,19 +1170,26 @@ export class FDBaseDesktopApp {
 
   private async cacheAndOpenFile(srv: ServerSummary, input: CacheOpenFileInput): Promise<CacheOpenFileResult> {
     if (!isAllowedNavigation(input.url, srv.url)) return { ok: false, errorCode: "ORIGIN_MISMATCH" };
-    const cacheDir = this.fileCacheDir();
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const safeName = path.basename(input.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "download";
-    const key = input.sha256 ? `${input.sha256.slice(0, 16)}-${safeName}` : `${crypto.createHash("sha256").update(input.url).digest("hex").slice(0, 16)}-${safeName}`;
-    const localPath = path.join(cacheDir, key);
+    if (input.sha256 !== undefined && !SHA256_HEX_RE.test(input.sha256)) return { ok: false, errorCode: "INVALID_INPUT", rawDetail: "invalid_sha256" };
+    const expectedSha = input.sha256?.toLowerCase();
+    const rawCacheDir = path.resolve(this.fileCacheDir());
+    fs.mkdirSync(rawCacheDir, { recursive: true, mode: 0o700 });
+    const cacheDir = fs.realpathSync(rawCacheDir);
+    const safeName = path.basename(input.filename).replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "") || "download";
+    const key = `${(expectedSha ?? crypto.createHash("sha256").update(input.url).digest("hex")).slice(0, 16)}-${safeName}`;
+    const localPath = path.resolve(cacheDir, key);
+    if (!isPathWithinRoot(localPath, cacheDir) || path.dirname(localPath) !== cacheDir) return { ok: false, errorCode: "INVALID_INPUT", rawDetail: "path_traversal" };
     let fromCache = fs.existsSync(localPath);
+    if (fromCache && expectedSha && crypto.createHash("sha256").update(fs.readFileSync(localPath)).digest("hex") !== expectedSha) { fs.unlinkSync(localPath); fromCache = false; }
     if (!fromCache) {
       const part = this.electron.session?.fromPartition(serverPartitionForId(srv.id));
       const res = await (part?.fetch?.bind(part) ?? globalThis.fetch)(input.url);
       if (!res.ok) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: `HTTP_${res.status}` };
-      fs.writeFileSync(localPath, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (expectedSha && crypto.createHash("sha256").update(buf).digest("hex") !== expectedSha) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "sha256_mismatch" };
+      fs.writeFileSync(localPath, buf, { mode: 0o600 });
     }
-    if (input.revealOnly) this.electron.shell.showItemInFolder?.(localPath);
+    if (input.revealOnly || !isSafeOpenableFilename(safeName)) this.electron.shell.showItemInFolder?.(localPath);
     else await this.electron.shell.openPath?.(localPath);
     return { ok: true, localPath, fromCache, sizeBytes: fs.statSync(localPath).size };
   }

@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { WebPreferences } from "electron";
 
 export const SHELL_APP_SCHEME = "fdb-app";
@@ -241,4 +243,27 @@ export function resolveDeepLinkUrl(serverOrigin: string, rawFdbUrl: string): { p
 
 export function extractFDBDeepLinkFromArgv(argv: readonly string[]): string | null {
   return argv.find((a) => typeof a === "string" && a.startsWith(FDB_URI_SCHEME)) ?? null;
+}
+
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const SAFE_OPEN_EXTS = new Set([".pdf", ".txt", ".md", ".csv", ".tsv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".webm", ".docx", ".xlsx", ".pptx", ".rtf"]);
+export const isSafeOpenableFilename = (name: string): boolean => SAFE_OPEN_EXTS.has(path.extname(name).toLowerCase());
+
+export function normalizeUpdateFeedUrl(raw?: string): string | undefined {
+  const t = raw?.trim();
+  if (!t || CONTROL_CHAR_RE.test(t)) return undefined;
+  try {
+    const u = new URL(t);
+    if (u.username || u.password || !u.hostname) return undefined;
+    if (u.protocol === "https:") return u.toString();
+    if (u.protocol === "http:" && LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase())) return u.toString();
+    return undefined;
+  } catch { return undefined; }
+}
+
+export function isPathWithinRoot(targetPath: string, rootDir: string): boolean {
+  if (!targetPath || !rootDir || CONTROL_CHAR_RE.test(targetPath) || CONTROL_CHAR_RE.test(rootDir)) return false;
+  const canon = (p: string): string => { const a = path.resolve(p); try { return fs.realpathSync(a); } catch { const d = path.dirname(a); return d === a ? a : path.join(canon(d), path.basename(a)); } };
+  const root = canon(rootDir); const target = canon(targetPath);
+  return target === root || target.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
 }
