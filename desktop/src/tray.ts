@@ -21,22 +21,18 @@ export function buildTrayMenuTemplate(state: TrayMenuState, actions: TrayMenuAct
   const isZh = (state.locale || "").toLowerCase().startsWith("zh");
   const active = state.servers.find((s) => s.id === state.activeServerId) ?? null;
   const brand = active?.brandName || state.brandName || "FDBase";
-  const serverLabel = active ? `${brand} · ${active.alias || active.name}` : brand;
-
+  const labelOf = (s: ServerSummary) => s.alias || (/^(local fdbase|127\.0\.0\.1|localhost)/i.test(s.name) ? (isZh ? "本机工作台" : "Local Workspace") : s.name);
+  const serverLabel = active ? labelOf(active) : brand;
   const serverSubmenu: MenuItemConstructorOptions[] = state.servers.length > 0
-    ? state.servers.map((srv) => ({
-        id: `server:${srv.id}`, label: `${srv.alias || srv.name} (${srv.url})`,
-        type: "radio" as const, checked: srv.id === state.activeServerId, click: () => actions.onSwitchServer(srv.id),
-      }))
-    : [{ id: "server:empty", label: isZh ? "尚未配置服务器" : "No servers configured", enabled: false }];
-  if (actions.onOpenServerLauncher) {
-    serverSubmenu.push({ type: "separator" }, { id: "server:manage", label: isZh ? "连接服务器…" : "Connect Server…", click: () => actions.onOpenServerLauncher?.() });
-  }
+    ? state.servers.map((srv) => ({ id: `server:${srv.id}`, label: labelOf(srv), type: "radio" as const, checked: srv.id === state.activeServerId, click: () => actions.onSwitchServer(srv.id) }))
+    : [{ id: "server:empty", label: isZh ? "尚未连接工作台" : "No workspaces connected", enabled: false }];
+  if (actions.onOpenServerLauncher) serverSubmenu.push({ type: "separator" }, { id: "server:manage", label: isZh ? "连接新工作台…" : "Connect Workspace…", click: () => actions.onOpenServerLauncher?.() });
 
   const running = state.computeNode.enabled;
-  const computeText = running
-    ? (isZh ? `本机算力节点：${state.computeNode.state}（${state.computeNode.activeSlots}/${state.computeNode.maxSlots}）` : `Local Compute Node: ${state.computeNode.state} (${state.computeNode.activeSlots}/${state.computeNode.maxSlots})`)
-    : (isZh ? "本机算力节点：已暂停" : "Local Compute Node: paused");
+  const computeText = !running ? (isZh ? "本机协作：已暂停" : "Local Assistant: Paused")
+    : state.computeNode.activeSlots > 0 ? (isZh ? "本机协作：正在处理任务" : "Local Assistant: Working")
+      : /connect|backoff/i.test(state.computeNode.state) ? (isZh ? "本机协作：重连中" : "Local Assistant: Reconnecting")
+        : (isZh ? "本机协作：运行中" : "Local Assistant: Ready");
 
   const upd = state.updateState;
   const updVer = upd?.availableVersion ? `v${upd.availableVersion.replace(/^v/i, "")}` : "";
@@ -59,11 +55,11 @@ export function buildTrayMenuTemplate(state: TrayMenuState, actions: TrayMenuAct
     { id: "open-workbench", label: isZh ? "打开工作台" : "Open Workbench", click: () => actions.onOpenWorkbench() },
     ...(actions.onOpenQuickCapture ? [{ id: "quick-capture", label: isZh ? "快速速记 (⌥Space)" : "Quick Capture (⌥Space)", click: () => actions.onOpenQuickCapture?.() }] : []),
     ...(actions.onStartMeetingRecording ? [{ id: "start-meeting-recording", label: isZh ? "开始会议录音" : "Start Meeting Recording", click: () => actions.onStartMeetingRecording?.() }] : []),
-    { id: "switch-server", label: isZh ? "切换服务器" : "Switch Server", type: "submenu", submenu: serverSubmenu },
-    ...(actions.onOpenServerLauncher ? [{ id: "connect-server", label: isZh ? "连接新服务器…" : "Connect New Server…", click: () => actions.onOpenServerLauncher?.() }] : []),
+    { id: "switch-server", label: isZh ? "切换工作台" : "Switch Workspace", type: "submenu", submenu: serverSubmenu },
+    ...(actions.onOpenServerLauncher ? [{ id: "connect-server", label: isZh ? "连接新工作台…" : "Connect New Workspace…", click: () => actions.onOpenServerLauncher?.() }] : []),
     { type: "separator" },
     { id: "compute-status", label: computeText, enabled: false },
-    { id: "compute-toggle", label: running ? (isZh ? "暂停本机算力节点" : "Pause Local Compute Node") : (isZh ? "启动本机算力节点" : "Start Local Compute Node"), click: () => actions.onToggleComputeNode(!running) },
+    { id: "compute-toggle", label: running ? (isZh ? "暂停本机协作" : "Pause Local Assistant") : (isZh ? "开启本机协作" : "Enable Local Assistant"), click: () => actions.onToggleComputeNode(!running) },
     ...(actions.onOpenPreferences || updateItem ? [
       { type: "separator" as const },
       ...(actions.onOpenPreferences ? [{ id: "open-preferences", label: isZh ? "偏好设置…" : "Preferences…", click: () => actions.onOpenPreferences?.() }] : []),

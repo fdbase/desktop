@@ -98,7 +98,7 @@ body {
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-family: var(--tone-font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -307,7 +307,6 @@ body.prefs-mode .stage-pane {
   stroke: var(--tone-accent-solid);
   transform-box: fill-box;
   transform-origin: center;
-  animation: fabric-pulse-ring 2.6s var(--ease-out) infinite;
 }
 
 .brand-pulse-ring-2 {
@@ -315,7 +314,6 @@ body.prefs-mode .stage-pane {
   opacity: 0.36;
   transform-box: fill-box;
   transform-origin: center;
-  animation: fdb-illus-orbit-slow 28s linear infinite;
 }
 
 .brand-pulse-arc {
@@ -323,6 +321,20 @@ body.prefs-mode .stage-pane {
   opacity: 0.82;
   transform-box: fill-box;
   transform-origin: center;
+}
+
+.brand-panel[data-state="probing"] .brand-pulse-ring-1,
+.brand-panel[data-state="connecting"] .brand-pulse-ring-1 {
+  animation: fabric-pulse-ring 2.6s var(--ease-out) infinite;
+}
+
+.brand-panel[data-state="probing"] .brand-pulse-ring-2,
+.brand-panel[data-state="connecting"] .brand-pulse-ring-2 {
+  animation: fdb-illus-orbit-slow 28s linear infinite;
+}
+
+.brand-panel[data-state="probing"] .brand-pulse-arc,
+.brand-panel[data-state="connecting"] .brand-pulse-arc {
   animation: fdb-illus-orbit-slow 4.2s linear infinite;
 }
 
@@ -788,7 +800,7 @@ kbd {
   border: 1px solid var(--border);
   background: var(--kbd-bg);
   color: var(--ink-muted);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-family: var(--tone-font-sans);
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -932,35 +944,35 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 0;
+  border-radius: var(--tone-radius-pill);
+  border: none;
+  background: transparent;
   flex-shrink: 0;
 }
 
 .seg-btn {
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 11px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--tone-radius-pill);
   background: transparent;
-  color: var(--ink-muted);
+  color: var(--tone-ink-secondary);
   font-size: 12px;
   font-weight: 500;
 }
 
 .seg-btn:hover:not(:disabled) {
-  color: var(--ink);
-  background: transparent;
+  color: var(--tone-ink);
+  background: var(--tone-bg-hover);
   border-color: transparent;
 }
 
 .seg-btn[aria-pressed="true"] {
-  background: var(--surface-card);
-  color: var(--ink);
-  border-color: var(--border);
-  box-shadow: var(--shadow-sm);
+  background: var(--tone-bg-active);
+  color: var(--tone-ink);
+  border-color: var(--tone-border);
+  box-shadow: none;
 }
 
 /* --- Zero-Track Floating ToneSegmentedControl (EXACT match to tonenote.chendahuang.com & LoginView) --- */
@@ -2045,31 +2057,12 @@ kbd {
   margin-bottom: 16px;
 }
 
-.card-icon-badge {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--ink);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.card-icon-badge.err {
-  color: var(--err);
-  border-color: var(--err);
-}
-
 .card-head h1 {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
-    sans-serif;
+  font-family: var(--tone-font-display);
   font-size: 18px;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: var(--tone-tracking-heading);
   line-height: 1.3;
 }
 
@@ -2123,11 +2116,10 @@ kbd {
 
 .offline-reason-box {
   padding: 11px 13px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--err);
-  border-radius: 9px;
-  background: var(--surface);
-  color: var(--ink);
+  border: 1px solid var(--tone-danger-border);
+  border-radius: var(--tone-radius-md);
+  background: var(--tone-bg-subtle);
+  color: var(--tone-ink);
   font-size: 13px;
   line-height: 1.55;
   text-align: left;
@@ -2322,11 +2314,10 @@ kbd {
 
 .pane-title {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
-    sans-serif;
+  font-family: var(--tone-font-display);
   font-size: 20px;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: var(--tone-tracking-heading);
   line-height: 1.3;
 }
 
@@ -2467,21 +2458,20 @@ kbd {
   gap: 9px;
   padding: 10px 13px;
   margin-bottom: 14px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--warn);
-  border-radius: 9px;
-  background: var(--surface);
+  border: 1px solid var(--tone-warning-border);
+  border-radius: var(--tone-radius-md);
+  background: var(--tone-bg-subtle);
   font-size: 12px;
-  color: var(--ink-secondary);
+  color: var(--tone-ink-secondary);
   line-height: 1.45;
 }
 
 .notice-bar.err {
-  border-left-color: var(--err);
+  border-color: var(--tone-danger-border);
 }
 
 .notice-bar.ok {
-  border-left-color: var(--ok);
+  border-color: var(--tone-success-border);
 }
 
 .chips-wrap {
@@ -2506,7 +2496,7 @@ kbd {
 }
 
 .mono-path {
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-family: var(--tone-font-mono);
   font-size: 12px;
   color: var(--ink);
   word-break: break-all;
@@ -2549,6 +2539,44 @@ details.fold-section summary {
 
 details.fold-section summary::-webkit-details-marker {
   display: none;
+}
+
+details.l2-disclosure {
+  margin-top: 10px;
+  border: 1px solid var(--tone-border);
+  border-radius: var(--tone-radius-md);
+  background: var(--tone-bg-subtle);
+  overflow: hidden;
+}
+
+details.l2-disclosure summary {
+  cursor: pointer;
+  padding: 8px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--tone-ink-secondary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+details.l2-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+details.l2-disclosure summary .svg-icon {
+  transition: transform 160ms var(--ease-out);
+  color: var(--tone-ink-faint);
+}
+
+details.l2-disclosure[open] summary .svg-icon {
+  transform: rotate(180deg);
+}
+
+.l2-disclosure-body {
+  padding: 0 11px 10px;
+  border-top: 1px solid var(--tone-border);
 }
 
 .shortcut-grid {

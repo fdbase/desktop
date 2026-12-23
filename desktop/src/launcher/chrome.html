@@ -5,55 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none';"
     />
-    <title>FDBase Chrome</title>
+    <title>FDBase</title>
+    <link rel="stylesheet" href="/tone-tokens.css" />
+    <link rel="stylesheet" href="/tone-theme-override.css" />
+    <script src="/theme-init.js"></script>
     <style>
       :root {
-        --bg: #ffffff;
-        --surface: #fafafa;
-        --surface-hover: #f0f0f3;
-        --border: #e8e8eb;
-        --border-strong: #d4d4da;
-        --ink: #09090b;
-        --ink-secondary: #323236;
-        --ink-muted: #505056;
-        --primary: #09090b;
-        --ok: #15803d;
-        --warn: #b45309;
-        --err: #ce2d32;
-      }
-
-      @media (prefers-color-scheme: dark) {
-        :root:not([data-theme="light"]) {
-          --bg: #0a0a0b;
-          --surface: #121213;
-          --surface-hover: #1e1e22;
-          --border: #262629;
-          --border-strong: #34343a;
-          --ink: #fafafa;
-          --ink-secondary: #d4d4d8;
-          --ink-muted: #b4b4ba;
-          --primary: #fafafa;
-          --ok: #22c55e;
-          --warn: #f59e0b;
-          --err: #e5484d;
-        }
-      }
-
-      :root[data-theme="dark"] {
-        --bg: #0a0a0b;
-        --surface: #121213;
-        --surface-hover: #1e1e22;
-        --border: #262629;
-        --border-strong: #34343a;
-        --ink: #fafafa;
-        --ink-secondary: #d4d4d8;
-        --ink-muted: #b4b4ba;
-        --primary: #fafafa;
-        --ok: #22c55e;
-        --warn: #f59e0b;
-        --err: #e5484d;
+        --spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
+        --spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
       }
 
       * {
@@ -66,9 +27,9 @@
         padding: 0;
         width: 100%;
         height: 100%;
-        background: var(--bg);
-        color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        background: var(--tone-bg);
+        color: var(--tone-ink);
+        font-family: var(--tone-font-sans);
         font-size: 12px;
         -webkit-font-smoothing: antialiased;
         overflow: hidden;
@@ -83,8 +44,8 @@
         justify-content: space-between;
         gap: 8px;
         padding: 0 10px 0 80px;
-        background: var(--bg);
-        border-bottom: 1px solid var(--border);
+        background: var(--tone-bg);
+        border-bottom: 1px solid var(--tone-border);
         -webkit-app-region: drag;
       }
 
@@ -105,20 +66,24 @@
         height: 26px;
         padding: 0;
         border: 1px solid transparent;
-        border-radius: 6px;
+        border-radius: var(--tone-radius-sm);
         background: transparent;
-        color: var(--ink-muted);
+        color: var(--tone-ink-muted);
         display: inline-flex;
         align-items: center;
         justify-content: center;
         cursor: pointer;
         flex-shrink: 0;
-        transition: background-color 120ms ease, color 120ms ease;
+        transition:
+          background-color 140ms var(--tone-ease-out),
+          border-color 140ms var(--tone-ease-out),
+          color 140ms var(--tone-ease-out),
+          transform 230ms var(--spring-press);
       }
 
       .chrome-icon-btn:hover:not(:disabled) {
-        background: var(--surface-hover);
-        color: var(--ink);
+        background: var(--tone-bg-hover);
+        color: var(--tone-ink);
       }
 
       .chrome-icon-btn:disabled {
@@ -127,9 +92,10 @@
       }
 
       .chrome-icon-btn:focus-visible,
-      .chrome-pill:focus-visible {
+      .chrome-pill:focus-visible,
+      .chrome-status-pill:focus-visible {
         outline: none;
-        box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary);
+        box-shadow: 0 0 0 2px var(--tone-bg), 0 0 0 4px var(--tone-primary);
       }
 
       .chrome-icon-btn svg,
@@ -144,10 +110,10 @@
         height: 26px;
         max-width: 320px;
         padding: 0 9px;
-        border: 1px solid var(--border);
-        border-radius: 7px;
-        background: var(--surface);
-        color: var(--ink);
+        border: 1px solid var(--tone-border);
+        border-radius: var(--tone-radius-sm);
+        background: var(--tone-bg-subtle);
+        color: var(--tone-ink);
         font-family: inherit;
         font-size: 12px;
         font-weight: 500;
@@ -157,12 +123,16 @@
         cursor: pointer;
         white-space: nowrap;
         min-width: 0;
-        transition: background-color 120ms ease, border-color 120ms ease;
+        transition:
+          background-color 140ms var(--tone-ease-out),
+          border-color 140ms var(--tone-ease-out),
+          color 140ms var(--tone-ease-out),
+          transform 230ms var(--spring-press);
       }
 
       .chrome-pill:hover {
-        background: var(--surface-hover);
-        border-color: var(--border-strong);
+        background: var(--tone-bg-hover);
+        border-color: var(--tone-border-strong);
       }
 
       .chrome-pill-title {
@@ -174,10 +144,10 @@
       .chrome-status-pill {
         height: 24px;
         padding: 0 8px;
-        border: 1px solid var(--border);
-        border-radius: 999px;
-        background: var(--surface);
-        color: var(--ink-secondary);
+        border: 1px solid var(--tone-border);
+        border-radius: var(--tone-radius-pill);
+        background: var(--tone-bg-subtle);
+        color: var(--tone-ink-secondary);
         font-family: inherit;
         font-size: 12px;
         font-weight: 500;
@@ -187,12 +157,22 @@
         gap: 5px;
         cursor: pointer;
         white-space: nowrap;
-        transition: background-color 120ms ease, border-color 120ms ease;
+        transition:
+          background-color 140ms var(--tone-ease-out),
+          border-color 140ms var(--tone-ease-out),
+          color 140ms var(--tone-ease-out),
+          transform 230ms var(--spring-press);
       }
 
       .chrome-status-pill:hover {
-        background: var(--surface-hover);
-        border-color: var(--border-strong);
+        background: var(--tone-bg-hover);
+        border-color: var(--tone-border-strong);
+      }
+
+      .chrome-icon-btn:active:not(:disabled),
+      .chrome-pill:active:not(:disabled),
+      .chrome-status-pill:active:not(:disabled) {
+        transform: scale(0.975);
       }
 
       .dot {
@@ -200,25 +180,53 @@
         height: 7px;
         border-radius: 50%;
         flex-shrink: 0;
-        background: var(--ink-muted);
+        background: var(--tone-ink-muted);
+        transition: background-color 160ms var(--tone-ease-out), opacity 160ms var(--tone-ease-out);
       }
 
       .dot.ok,
       .dot.personal {
-        background: var(--ok);
+        background: var(--tone-success);
       }
 
       .dot.warn {
-        background: var(--warn);
+        background: var(--tone-warning);
       }
 
       .dot.err,
       .dot.prod {
-        background: var(--err);
+        background: var(--tone-danger);
       }
 
       .dot.dev {
-        background: var(--ink-muted);
+        background: var(--tone-ink-muted);
+      }
+
+      @keyframes chrome-pulse-calm {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.4;
+        }
+      }
+
+      .dot.is-pulsing {
+        animation: chrome-pulse-calm 2.2s ease-in-out infinite;
+      }
+
+      @keyframes chrome-reload-spin {
+        from {
+          transform: rotate(0deg);
+        }
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .chrome-icon-btn.is-reloading svg {
+        animation: chrome-reload-spin 360ms var(--spring-snappy);
       }
 
       .hidden {
@@ -228,15 +236,25 @@
       .sep {
         width: 1px;
         height: 14px;
-        background: var(--border);
+        background: var(--tone-border);
         margin: 0 2px;
       }
 
       @media (prefers-reduced-motion: reduce) {
         .chrome-icon-btn,
         .chrome-pill,
-        .chrome-status-pill {
+        .chrome-status-pill,
+        .dot {
           transition-duration: 0.01ms !important;
+          animation: none !important;
+        }
+        .chrome-icon-btn:active:not(:disabled),
+        .chrome-pill:active:not(:disabled),
+        .chrome-status-pill:active:not(:disabled) {
+          transform: none !important;
+        }
+        .chrome-icon-btn.is-reloading svg {
+          animation: none !important;
         }
       }
     </style>

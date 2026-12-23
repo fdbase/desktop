@@ -8,36 +8,19 @@
       content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none';"
     />
     <title>FDBase</title>
-    <style>
-      :root {
-        --bg: #ffffff;
-        --ink: #09090b;
-        --primary: #09090b;
-      }
-      @media (prefers-color-scheme: dark) {
-        :root:not([data-theme="light"]) {
-          --bg: #0a0a0b;
-          --ink: #fafafa;
-          --primary: #fafafa;
-        }
-      }
-      :root[data-theme="dark"] {
-        --bg: #0a0a0b;
-        --ink: #fafafa;
-        --primary: #fafafa;
-      }
-      html,
-      body {
-        margin: 0;
-        background: var(--bg);
-        color: var(--ink);
-      }
-    </style>
     <link rel="stylesheet" href="/tone-tokens.css" />
     <link rel="stylesheet" href="/tone-theme-override.css" />
     <link rel="stylesheet" href="/fabric-motion.css" />
     <link rel="stylesheet" href="/launcher.css" />
     <script src="/theme-init.js"></script>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: var(--tone-bg);
+        color: var(--tone-ink);
+      }
+    </style>
   </head>
   <body data-tone-density="default">
     <header class="shell-topbar" id="shell-topbar">
@@ -140,7 +123,7 @@
                 stroke-linecap="round"
               />
               <path
-                class="fdb-core fdb-mark-core-breathe"
+                class="fdb-core"
                 d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
                 fill="var(--tone-accent-solid)"
               />
@@ -166,7 +149,7 @@
               </g>
               <circle class="reticle-core" cx="8" cy="8" r="2" fill="currentColor" />
             </svg>
-            <span id="brand-stage-label" class="colophon-label tabular">DESKTOP</span>
+            <span id="brand-stage-label" class="colophon-label tabular">桌面端</span>
           </div>
 
           <span class="brand-colophon-rule" aria-hidden="true">
@@ -208,7 +191,6 @@
                   fill="currentColor"
                 />
                 <path
-                  class="fdb-mark-core-breathe"
                   d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
                   fill="var(--tone-accent-solid)"
                 />
@@ -292,7 +274,7 @@
                         type="url"
                         autocomplete="url"
                         spellcheck="false"
-                        placeholder="https://fdbase.example.com"
+                        placeholder="workspace.company.com"
                       />
                       <button
                         id="server-url-clear"
@@ -513,7 +495,7 @@
                 <ol id="ritual-steps" class="ritual-steps">
                   <li class="ritual-step" data-step="0" data-state="active">
                     <span class="ritual-step-indicator"></span>
-                    <span id="ritual-step-0" class="ritual-step-label">校验服务与 TLS 安全通道</span>
+                    <span id="ritual-step-0" class="ritual-step-label">确认安全连接</span>
                   </li>
                   <li class="ritual-step" data-step="1" data-state="pending">
                     <span class="ritual-step-indicator"></span>
@@ -546,22 +528,8 @@
           <section id="view-pair" class="stage compact-stage hidden" aria-labelledby="pair-title">
             <div class="tone-card paper-card" data-slot="card">
               <div class="card-head">
-                <div class="card-icon-badge" aria-hidden="true">
-                  <svg
-                    class="svg-icon"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.65"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    <path d="M9 12l2 2 4-4" />
-                  </svg>
-                </div>
                 <div>
-                  <h1 id="pair-title">确认配对服务器</h1>
+                  <h1 id="pair-title">确认配对工作台</h1>
                   <p id="pair-subtitle" class="card-subtitle"></p>
                 </div>
               </div>
@@ -589,25 +557,6 @@
           >
             <div class="tone-card paper-card" data-slot="card">
               <div class="card-head">
-                <div class="card-icon-badge err" aria-hidden="true">
-                  <svg
-                    class="svg-icon"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.65"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M2 2l20 20" />
-                    <path d="M8.5 16.5a5 5 0 0 1 7 0" />
-                    <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
-                    <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
-                    <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
-                    <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
-                    <line x1="12" y1="20" x2="12.01" y2="20" />
-                  </svg>
-                </div>
                 <div>
                   <h1 id="offline-title">连接已断开</h1>
                   <p id="offline-subtitle" class="card-subtitle"></p>

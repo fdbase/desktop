@@ -42,8 +42,8 @@
       launcherModeAria: "连接方式",
       fieldServerUrl: "服务器地址",
       fieldPairLink: "配对链接",
-      urlPlaceholder: "https://fdbase.example.com",
-      pairLinkPlaceholder: "fdb://pair?origin=...",
+      urlPlaceholder: "workspace.company.com",
+      pairLinkPlaceholder: "粘贴管理员发来的配对链接",
       connect: "连接工作台",
       connectPairCta: "验证并配对",
       connecting: "正在连接…",
@@ -51,39 +51,47 @@
       retryConnectCta: "重试连接",
       ritualTitle: "正在建立安全连接",
       ritualTitleSuccess: "连接就绪，正在进入工作台",
-      ritualStep0: "校验服务与 TLS 安全通道",
+      ritualStep0: "确认安全连接",
       ritualStep1: "同步工作台版本与能力",
       ritualStep2: "载入独立安全会话",
-      pairFootHint: "向管理员获取 fdb://pair 链接，粘贴即可完成配对",
-      errInvalidPairLink: "请输入以 fdb://pair 开头的有效配对链接",
-      quickLocalLabel: "连接本机开发服务",
+      brandStageIdle: "桌面端",
+      brandStageProbing: "正在验证",
+      brandStageConnecting: "正在连接",
+      brandStageSuccess: "已连接",
+      pairFootHint: "向管理员获取配对链接，粘贴即可完成配对",
+      errInvalidPairLink: "请粘贴有效的配对链接",
+      quickLocalLabel: "连接这台电脑上的工作台",
       switching: "正在切换…",
-      probing: "正在探测服务…",
-      checkingCert: "正在读取证书指纹…",
-      unreachable: "无法连接服务器",
-      errRefused: "连接被拒绝，请确认服务已启动且端口正确",
-      errDns: "域名无法解析，请检查网络连接或服务器拼写",
-      errTimeout: "连接超时，请检查网络连通性、代理或防火墙设置",
-      errCertSelfSigned: "服务器使用自签 TLS 证书，请核对下方 SPKI 指纹后信任钉扎",
-      errCert: "TLS 证书校验失败，请核对域名与证书指纹",
-      errNotFdbase: "目标地址可达，但未识别为有效的 FDBase 服务",
-      errHttpPrefix: "服务器返回异常状态码",
-      tryHttp: "改用 HTTP 重试",
+      probing: "正在查找工作台…",
+      checkingCert: "正在核对安全证书…",
+      unreachable: "暂时无法连接工作台",
+      errRefused: "暂时连不上工作台，请确认服务已开启",
+      errDns: "找不到该地址，请检查网络或拼写",
+      errTimeout: "连接超时，请检查网络连通性或防火墙设置",
+      errCertSelfSigned: "此工作台使用私有安全证书，请确认来源可信后继续",
+      errCert: "安全证书验证未通过，请向管理员确认工作台地址",
+      errNotFdbase: "目标地址可达，但未识别为有效的 FDBase 工作台",
+      errHttpPrefix: "工作台暂时无法响应",
+      errEdgeUnavailable: "本机助手服务正在启动中，请稍后重试",
+      errAudioUnavailable: "本机录音组件暂不可用，请重启桌面端后重试",
+      errInvalidUrl: "工作台地址格式有误，请检查后重试",
+      errNotFound: "未找到该工作台，可能已被移除",
+      tryHttp: "改用局域网直连重试",
       retryAction: "重试",
       clearAction: "清空",
       upgradeRequired: "桌面端版本过低，请升级后再连接",
       upgradeRecommended: "建议升级桌面端以获得完整兼容体验",
       hardBlockedTitle: "需要升级桌面端",
-      hardBlockedDesc: "当前桌面端版本低于此服务器的强制最低兼容版本，请升级后再连接。",
+      hardBlockedDesc: "当前桌面端版本低于此工作台的最低要求，请升级后再连接。",
       updateNowCta: "一键检查并更新",
       downloadUpdateCta: "下载更新",
       installUpdateCta: "重启并安装",
       openDownloadPage: "前往下载页",
       sectionUpdates: "桌面端更新",
       autoUpdateToggle: "允许自动检查更新",
-      autoUpdateDesc: "自动检查并拉取 FDBase 桌面端及 fdbase-edge 差分更新",
-      offlineModeToggle: "离线 / 气隙模式",
-      offlineModeDesc: "禁止访问任何公网更新源，适用于内网或涉密环境",
+      autoUpdateDesc: "自动检查并获取 FDBase 桌面端更新",
+      offlineModeToggle: "离线 / 内网模式",
+      offlineModeDesc: "禁止访问任何公网更新源，适用于内网或隔离环境",
       checkForUpdatesBtn: "检查更新",
       updateStatusIdle: "当前已是最新或尚未检查",
       updateStatusChecking: "正在检查更新…",
@@ -92,25 +100,29 @@
       updateStatusDownloading: "正在下载更新",
       updateStatusDownloaded: "更新已下载完成，可立即重启安装",
       updateStatusDeferredRecording: "会议录音进行中，录音结束后即可一键重启安装",
-      updateStatusInstalling: "正在关闭本机边车并安装更新…",
+      updateStatusInstalling: "正在准备并安装更新…",
       updateStatusDisabled: "已关闭自动更新（离线或手动禁用）",
-      updateStatusError: "检查更新失败",
-      feedSourceServer: "企业服务端内网源",
+      updateStatusError: "检查更新失败，请稍后重试",
+      feedSourceServer: "企业内网更新源",
       feedSourceCustom: "自定义更新源",
       feedSourceDefault: "官方发布源",
-      certCardTitle: "发现未受信任的 TLS 证书",
-      certCardDesc: "请与管理员核对以下 SPKI SHA-256 指纹。确认信任后，客户端将仅对此服务器主机钉扎该证书。",
-      certHost: "主机",
+      certCardTitle: "确认私有安全证书",
+      certCardDesc: "此工作台使用团队私有安全证书。请确认地址来自您的团队，确认后仅对此工作台生效。",
+      certHost: "地址",
       certSubject: "证书主体",
-      certIssuer: "颁发者",
+      certIssuer: "颁发机构",
       certValidity: "有效期",
-      certSelfSignedTag: "自签证书",
-      certHostnameMismatch: "证书域名与当前主机不匹配，请谨慎核对",
-      trustAndPin: "核对并信任此证书",
+      certSelfSignedTag: "私有证书",
+      certHostnameMismatch: "证书所属地址与当前工作台不一致，请谨慎核对",
+      trustAndPin: "确认并信任",
       trustingPin: "正在验证并连接…",
+      l2CertDetails: "查看证书与安全指纹",
+      l2PairDetails: "查看连接与安全详情",
+      l2OfflineDetails: "查看诊断详情",
+      l2DeviceDetails: "设备信息与诊断",
       copy: "复制",
       copied: "已复制到剪贴板",
-      localDiscovered: "发现本机服务",
+      localDiscovered: "发现本机工作台",
       localDefaultName: "本机工作台",
       localRunningSub: "正在本机运行",
       localSavedRunningSub: "本机运行中",
@@ -119,165 +131,166 @@
       localReadyCount: "{n} 台就绪",
       localPortPrefix: "本机",
       enterAction: "进入",
-      localScanning: "正在扫描本机开发服务…",
+      localScanning: "正在查找本机工作台…",
       openLocal: "直接进入",
       savedWorkspaces: "已保存工作台",
       shortcutSwitchHint: "⌘1–9 快速切换",
       activeBadge: "当前",
-      pinnedBadge: "已钉扎证书",
-      computeActiveTip: "本机算力已连接",
-      computeConnectingTip: "本机算力连接中",
+      pinnedBadge: "已信任私有证书",
+      computeActiveTip: "本机协作已开启",
+      computeConnectingTip: "本机协作连接中",
       statusOffline: "离线",
-      editAria: "编辑服务器",
+      editAria: "编辑工作台",
       removeAria: "移出工作台",
-      removeRootAria: "移除授权目录",
+      removeRootAria: "移除授权文件夹",
       confirmRemove: "确认移出",
-      removeConsequence: "移出将清除本机登录态与独立缓存，不影响远端服务器数据。",
+      removeConsequence: "移出将清除本机登录态与本地缓存，不影响远端工作台数据。",
       cancel: "取消",
-      emptyLocalTitle: "连接本机开发服务",
-      emptyLocalDesc: "如果你正在本机运行 FDBase，可一键填入默认地址 127.0.0.1:8080",
-      fillLocal: "填入本机地址",
+      emptyLocalTitle: "连接本机工作台",
+      emptyLocalDesc: "如果你正在这台电脑上运行 FDBase，可一键直接连接",
+      fillLocal: "连接本机工作台",
       emptyPairTitle: "通过配对链接快速接入",
-      emptyPairDesc: "向管理员获取 fdb://pair 链接，点击或直接粘贴到上方输入框即可完成信任配对",
-      pairTitle: "确认配对服务器",
-      pairSubtitle: "确认后将添加此服务器、钉扎证书指纹并建立加密会话",
+      emptyPairDesc: "向管理员获取配对链接，点击或粘贴到上方输入框即可完成配对",
+      pairTitle: "确认配对工作台",
+      pairSubtitle: "确认后将添加此工作台并建立安全连接",
       pairOrg: "组织",
       pairUser: "账号",
-      pairOrigin: "服务器地址",
+      pairOrigin: "工作台地址",
       pairCode: "配对码",
-      pairFp: "证书 SPKI 指纹（SHA-256）",
+      pairFp: "安全证书指纹",
       pairExpires: "链接有效期",
       pairRemaining: "剩余",
       pairExpired: "配对链接已过期，请向管理员重新获取",
       pairConnecting: "正在完成配对…",
       trustAndConnect: "信任并连接",
       offlineTitle: "无法连接工作台",
-      offlineSubtitle: "桌面端会持续检测连通性，服务恢复后将自动重连",
+      offlineSubtitle: "桌面端会持续检测连通性，恢复后将自动重连",
       offlineServer: "目标工作台",
       offlineFailedAt: "断开时间",
-      offlineErrorLabel: "错误诊断",
+      offlineErrorLabel: "原因说明",
       offlineCountdown: "秒后自动重试…",
       offlinePaused: "自动重连已暂停",
       offlinePauseBtn: "暂停",
       offlineResumeBtn: "恢复",
       offlineRetryingNow: "正在尝试重新连接…",
-      offlineRecovered: "服务已恢复，正在进入工作台…",
-      offlineCertHint: "检测到 TLS 证书校验异常。可先核对或清除已钉扎证书指纹，或通过配对链接重新信任。",
-      clearPinAndRetry: "清除钉扎并重试",
+      offlineRecovered: "连接已恢复，正在进入工作台…",
+      offlineCertHint: "检测到工作台安全证书已变更，可重新确认信任后连接。",
+      clearPinAndRetry: "重新信任并连接",
       copyDiagnostics: "复制诊断信息",
       openDataDir: "打开数据目录",
       switchServer: "切换工作台",
       retry: "立即重试",
       navServers: "工作台与连接",
-      navCapabilities: "本地算力与目录",
-      navEngines: "本地引擎与模型",
+      navCapabilities: "本机协作与文件",
+      navEngines: "本地工具与模型",
       navCompanion: "外部工具同步",
-      navGeneral: "通用与诊断",
+      navGeneral: "通用与关于",
       paneServersTitle: "工作台与连接",
-      paneServersDesc: "管理多台 FDBase 服务器、安全信任策略与 TLS 证书钉扎",
-      paneCapTitle: "本地算力与目录",
-      paneCapDesc: "按工作台独立控制反向算力隧道、本地工具权限与目录沙箱",
-      paneEnginesTitle: "本地引擎与模型",
-      paneEnginesDesc: "查看本机可用的 CLI 编程引擎与本地模型推理服务",
+      paneServersDesc: "管理已连接的工作台、本机操作确认方式与证书信任",
+      paneCapTitle: "本机协作与文件",
+      paneCapDesc: "按工作台控制本机协作权限、授权文件夹与自动同步",
+      paneEnginesTitle: "本地工具与模型",
+      paneEnginesDesc: "查看这台电脑上已安装的本地编程助手与本地模型服务",
       paneCompanionTitle: "外部工具同步",
-      paneCompanionDesc: "将 FDBase 网关配置同步到本机 Claude Code、Cursor 等外部开发工具",
-      paneGeneralTitle: "通用与诊断",
-      paneGeneralDesc: "配置桌面端启动行为、外观主题、语言与脱敏排障日志",
-      fieldAlias: "显示别名",
-      aliasPlaceholder: "例如：公司生产 / 个人主力",
-      fieldUrl: "服务器地址",
-      urlEditPlaceholder: "https://fdbase.example.com",
-      fieldEnv: "环境标记",
-      fieldTrust: "本地工具审批策略",
+      paneCompanionDesc: "将 FDBase 配置同步到本机 Claude Code、Cursor 等外部工具",
+      paneGeneralTitle: "通用与关于",
+      paneGeneralDesc: "配置桌面端启动行为、外观主题、语言与更新",
+      fieldAlias: "显示名称",
+      aliasPlaceholder: "例如：公司主力 / 个人工作台",
+      fieldUrl: "工作台地址",
+      urlEditPlaceholder: "workspace.company.com",
+      fieldEnv: "颜色标签",
+      fieldTrust: "本机操作确认方式",
       envNone: "默认",
       envProd: "生产",
       envPersonal: "个人",
       envDev: "开发",
       trustStandardTitle: "标准模式（推荐）",
-      trustStandardDesc: "远端触发本机敏感操作时，由 macOS 原生弹窗二次确认",
-      trustTrustedTitle: "受信任模式",
-      trustTrustedDesc: "允许已登录工作台通过单次加密令牌在界面内快捷审批",
+      trustStandardDesc: "执行本机敏感操作前，由系统弹窗二次确认",
+      trustTrustedTitle: "快捷确认模式",
+      trustTrustedDesc: "允许已登录工作台在界面内快捷确认本机操作",
       testConnection: "测试连接",
       testingConnection: "测试中…",
+      testConnectedOk: "连接正常",
       openServer: "进入工作台",
-      pinnedCert: "已钉扎 SPKI 指纹",
-      clearPin: "清除钉扎",
-      pinCleared: "已清除证书钉扎",
+      pinnedCert: "已信任私有证书",
+      clearPin: "取消信任",
+      pinCleared: "已取消证书信任",
       saved: "设置已保存",
       noServers: "尚未添加任何工作台",
       addFirstServer: "前往连接工作台",
-      targetServer: "配置目标工作台",
-      reverseWsSection: "反向算力隧道",
-      reverseWsToggle: "启用本机算力连接",
-      reverseWsDesc: "通过单条加密出站 WebSocket 接收该工作台的本地任务调度",
-      wsConnected: "已连接",
+      targetServer: "目标工作台",
+      reverseWsSection: "本机协作开关",
+      reverseWsToggle: "允许工作台调用本机能力",
+      reverseWsDesc: "开启后，该工作台可在授权范围内读取本机文件或调用本地工具",
+      wsConnected: "已就绪",
       wsConnecting: "连接中",
       wsBackoff: "重连等待中",
       wsClosing: "断开中",
       wsDisconnected: "已暂停",
-      wsUnbound: "未绑定节点",
-      slotsLabel: "活跃槽位",
-      computeUnbound: "尚未绑定本机算力节点凭据，请先登录该工作台完成自动注册后再开启。",
-      computeInsecure: "出于安全限制，非本机 HTTP 地址不支持开启本机算力隧道，请使用 HTTPS 或 localhost。",
-      capabilitiesSection: "细粒度本地权限",
+      wsUnbound: "待登录激活",
+      slotsLabel: "运行任务",
+      computeUnbound: "请先登录该工作台，系统会自动完成本机关联后再开启。",
+      computeInsecure: "出于安全保护，仅受加密保护的工作台或本机工作台支持开启此能力。",
+      capabilitiesSection: "可调用的本机能力",
       groupFiles: "本机文件只读",
-      groupFilesDesc: "允许工作台读取下方已授权目录中的文件（严格只读、禁止越权）",
-      groupBrowser: "浏览器自动化",
-      groupBrowserDesc: "允许通过受控浏览器上下文执行页面操作与截图",
-      groupCli: "本机 CLI 引擎",
-      groupCliDesc: "允许调度本机已安装的 Claude Code / Codex / Pi 等命令行引擎",
-      groupModel: "本机模型桥接",
-      groupModelDesc: "允许通过 Ollama / LM Studio 等本机回环模型服务执行推理",
-      capHttpsRequired: "开启本机 CLI 引擎或模型桥接需要 HTTPS / tsnet 或本机回环地址。",
-      allowedRoots: "授权工作目录",
-      addDirectory: "添加目录…",
-      noRoots: "尚未授权任何目录（默认拒绝全部本机文件访问）",
-      revealInFinder: "在访达中显示",
-      rootRemoved: "已移出授权目录",
+      groupFilesDesc: "允许工作台读取下方已授权文件夹中的文件（严格只读、不越界）",
+      groupBrowser: "浏览器协作",
+      groupBrowserDesc: "允许通过受控浏览器执行页面操作与截图",
+      groupCli: "本机编程助手",
+      groupCliDesc: "允许调度本机已安装的 Claude Code / Codex / Pi 等编程助手",
+      groupModel: "本机模型服务",
+      groupModelDesc: "允许调用这台电脑上运行的 Ollama / LM Studio 等本地模型",
+      capHttpsRequired: "开启本机编程助手或本地模型需要工作台使用加密连接或运行在本机。",
+      allowedRoots: "授权文件夹",
+      addDirectory: "添加文件夹…",
+      noRoots: "尚未授权任何文件夹（默认禁止访问本机文件）",
+      revealInFinder: "在文件夹中显示",
+      rootRemoved: "已移出授权文件夹",
       reAddDirectory: "重新添加…",
-      watchFoldersSection: "热目录自动同步 (Watch Folder)",
-      watchFoldersDesc: "监听本机文件夹变更并自动增量上传至指定资料空间（跳过 .git / .env / 密钥与 >50MB 文件）",
-      watchFolderSpacePlaceholder: "目标空间 slug（如 personal）",
-      watchFolderPrefixPlaceholder: "远端目录前缀（可选，如 inbox）",
-      addWatchFolder: "添加热目录",
-      noWatchFolders: "尚未配置热同步目录",
+      watchFoldersSection: "文件夹自动同步",
+      watchFoldersDesc: "自动监听本机文件夹并将新增或修改的文件同步到指定资料库（自动跳过隐私与超大文件）",
+      watchFolderSpacePlaceholder: "目标资料库名称（如 personal）",
+      watchFolderPrefixPlaceholder: "子文件夹名称（可选，如 inbox）",
+      addWatchFolder: "添加同步文件夹",
+      noWatchFolders: "尚未配置自动同步文件夹",
       watchFolderSyncNow: "立即同步",
       watchFolderSyncing: "同步中…",
-      watchFolderWatching: "监听中",
+      watchFolderWatching: "自动同步中",
       watchFolderPaused: "已暂停",
       watchFolderSyncedCount: "已同步",
       watchFolderFilesUnit: "个文件",
-      watchFolderRemoved: "已移除热目录",
+      watchFolderRemoved: "已移除同步文件夹",
       watchFolderSyncResult: "同步完成",
       quickCaptureToggle: "全局快捷键 ⌥Space 快速速记",
       quickCaptureDesc: "在任意应用按 ⌥Space（Win/Linux 为 Alt+Space）呼出悬浮速记栏，一键存入资料库或问 AI 员工",
       scQuickCapture: "全局快速速记",
-      companionBinaryMissing: "未在 PATH 中找到 fdbase 可执行文件，外部工具可能无法自动拉起网关。",
-      recentEventsLabel: "最近诊断事件",
-      rescan: "重新探测",
-      scanning: "探测中…",
-      detectedHarnesses: "已安装本机 CLI 引擎",
-      notInstalledHarnesses: "未安装的受支持引擎",
-      noHarnesses: "未在 PATH 中检测到受支持的 CLI 引擎（如 pi / codex / claude / opencode / agy）",
-      localModels: "本机模型推理服务",
+      companionBinaryMissing: "未检测到 FDBase 命令行工具，外部工具可能无法自动连接。",
+      recentEventsLabel: "最近运行记录",
+      rescan: "重新检测",
+      scanning: "检测中…",
+      detectedHarnesses: "已安装的本机编程助手",
+      notInstalledHarnesses: "未安装的支持助手",
+      noHarnesses: "未检测到已安装的本地编程助手（如 Claude Code / Codex / Pi / OpenCode）",
+      localModels: "本机模型服务",
       noLocalModels: "未检测到运行中的本机模型服务（Ollama / LM Studio / vLLM / MLX）",
-      modelOnline: "在线",
+      modelOnline: "运行中",
       modelOffline: "未启动",
-      modelCount: "个模型",
-      ready: "认证就绪",
+      modelCount: "个可用模型",
+      ready: "已就绪",
       available: "已安装",
-      companionPolicyGroup: "同步策略",
-      companionMode: "工作台绑定模式",
-      companionModeDesc: "决定外部 CLI / IDE 工具自动指向哪个 FDBase 工作台",
+      companionPolicyGroup: "同步方式",
+      companionMode: "工作台跟随方式",
+      companionModeDesc: "决定外部开发工具自动指向哪个 FDBase 工作台",
       followActive: "跟随当前工作台",
-      lockedServer: "固定绑定",
+      lockedServer: "固定指定工作台",
       syncNow: "立即同步",
       syncing: "同步中…",
       unsync: "取消同步",
       unsyncing: "恢复中…",
       syncDone: "外部工具配置同步已完成",
-      unsyncDone: "已安全移出托管块并保留用户自定义配置",
-      companionNotSynced: "尚未同步（点击右侧「立即同步」写入配置）",
+      unsyncDone: "已取消同步，您的自定义配置已完整保留",
+      companionNotSynced: "尚未同步（点击右侧「立即同步」即可生效）",
       companionTargets: "检测到的外部工具",
       targetSynced: "已同步",
       targetDetected: "已安装",
@@ -287,17 +300,17 @@
       launchAtLogin: "开机自动启动",
       launchAtLoginDesc: "登录系统后在后台自动启动 FDBase 桌面端",
       minimizeToTray: "关闭窗口时最小化到菜单栏",
-      minimizeToTrayDesc: "保持本机算力与断线重连在后台安静运行",
-      showTopChrome: "工作台顶部显示轻量连接微条",
-      showTopChromeDesc: "展示当前工作台环境色点、导航、本机算力状态与快捷入口",
+      minimizeToTrayDesc: "保持本机协作与自动重连在后台安静运行",
+      showTopChrome: "工作台顶部显示轻量导航条",
+      showTopChromeDesc: "展示当前工作台名称、前进后退与偏好设置快捷入口",
       sectionAppearance: "外观与语言",
       themeLabel: "界面外观",
-      themeDesc: "可跟随系统自动切换浅色或深色纸面主题",
+      themeDesc: "可跟随系统自动切换浅色或深色主题",
       themeSystem: "跟随系统",
       themeLight: "浅色",
       themeDark: "深色",
       langLabel: "界面语言",
-      langDesc: "切换桌面壳层、偏好设置与诊断提示语言",
+      langDesc: "切换桌面端界面与提示语言",
       langAuto: "自动",
       langZh: "简体中文",
       langEn: "English",
@@ -310,32 +323,32 @@
       scReload: "刷新 / 强刷",
       scZoom: "缩放 / 重置",
       scBack: "关闭浮层 / 返回",
-      sectionAbout: "设备与诊断",
+      sectionAbout: "关于与维护",
       version: "桌面端版本",
-      hostname: "主机名",
-      deviceId: "设备 ID",
-      exportDiagnostics: "导出脱敏诊断报告…",
-      exportSuccess: "脱敏诊断报告已导出",
-      actionFailed: "操作失败",
-      lastScanned: "上次探测",
+      hostname: "电脑名称",
+      deviceId: "设备编号",
+      exportDiagnostics: "导出诊断报告…",
+      exportSuccess: "诊断报告已导出",
+      actionFailed: "操作未能完成，请稍后重试",
+      lastScanned: "上次检测",
     },
     en: {
       topbarLauncher: "",
       topbarPrefs: "Preferences",
       topbarPair: "Confirm Pairing",
-      topbarOffline: "Connection Diagnostics",
+      topbarOffline: "Connection Status",
       returnToWorkspace: "Return to Workspace",
       preferences: "Preferences",
       connectWorkspace: "Connect Workspace",
       done: "Done",
       launcherTitle: "Connect Workspace",
-      launcherModeServer: "Server",
+      launcherModeServer: "Workspace",
       launcherModePair: "Pair Link",
       launcherModeAria: "Connection method",
-      fieldServerUrl: "Server URL",
+      fieldServerUrl: "Workspace Address",
       fieldPairLink: "Pairing Link",
-      urlPlaceholder: "https://fdbase.example.com",
-      pairLinkPlaceholder: "fdb://pair?origin=...",
+      urlPlaceholder: "workspace.company.com",
+      pairLinkPlaceholder: "Paste the pairing link from your admin",
       connect: "Connect Workspace",
       connectPairCta: "Verify & Pair",
       connecting: "Connecting…",
@@ -343,39 +356,47 @@
       retryConnectCta: "Retry Connection",
       ritualTitle: "Connecting to Workspace",
       ritualTitleSuccess: "Connected — Opening Workspace",
-      ritualStep0: "Verifying endpoint & TLS channel",
+      ritualStep0: "Verifying secure connection",
       ritualStep1: "Checking workspace version & capabilities",
       ritualStep2: "Loading isolated secure session",
-      pairFootHint: "Paste an admin fdb://pair link to trust and sign in",
-      errInvalidPairLink: "Enter a valid pairing link starting with fdb://pair",
-      quickLocalLabel: "Connect local dev server",
+      brandStageIdle: "Desktop",
+      brandStageProbing: "Checking",
+      brandStageConnecting: "Connecting",
+      brandStageSuccess: "Connected",
+      pairFootHint: "Paste an invite link from your admin to trust and sign in",
+      errInvalidPairLink: "Please paste a valid pairing link",
+      quickLocalLabel: "Connect workspace on this computer",
       switching: "Switching…",
-      probing: "Probing server…",
-      checkingCert: "Inspecting TLS certificate…",
-      unreachable: "Server unreachable",
-      errRefused: "Connection refused — verify the server is running and port is open",
-      errDns: "Hostname not found — check network connection or URL spelling",
-      errTimeout: "Connection timed out — check network reachability or firewall",
-      errCertSelfSigned: "Self-signed TLS certificate — verify the SPKI fingerprint below before trusting",
-      errCert: "TLS certificate verification failed — inspect host and certificate fingerprint",
-      errNotFdbase: "Server responded, but does not appear to be an FDBase instance",
-      errHttpPrefix: "Server returned HTTP error",
-      tryHttp: "Retry with HTTP",
+      probing: "Looking up workspace…",
+      checkingCert: "Checking security certificate…",
+      unreachable: "Workspace unreachable",
+      errRefused: "Could not reach workspace — verify that it is running",
+      errDns: "Address not found — check your network or spelling",
+      errTimeout: "Connection timed out — check your network or firewall",
+      errCertSelfSigned: "This workspace uses a private security certificate — confirm with your admin before trusting",
+      errCert: "Security certificate check failed — confirm the address with your admin",
+      errNotFdbase: "Address responded, but does not appear to be an FDBase workspace",
+      errHttpPrefix: "Workspace is temporarily unavailable",
+      errEdgeUnavailable: "Local assistant service is starting — please try again shortly",
+      errAudioUnavailable: "Local audio engine is temporarily unavailable",
+      errInvalidUrl: "Invalid workspace address — please check and try again",
+      errNotFound: "Workspace not found — it may have been removed",
+      tryHttp: "Retry over local network",
       retryAction: "Retry",
       clearAction: "Clear",
-      upgradeRequired: "Desktop upgrade required by this server",
+      upgradeRequired: "Desktop update required by this workspace",
       upgradeRecommended: "Desktop update recommended for full compatibility",
       hardBlockedTitle: "Desktop Update Required",
-      hardBlockedDesc: "This desktop version is below the server's required minimum. Update Desktop before connecting.",
+      hardBlockedDesc: "This desktop version is older than what this workspace requires. Update before connecting.",
       updateNowCta: "Check & Update Now",
       downloadUpdateCta: "Download Update",
       installUpdateCta: "Restart to Install",
       openDownloadPage: "Open Download Page",
       sectionUpdates: "Desktop Updates",
       autoUpdateToggle: "Automatically check for updates",
-      autoUpdateDesc: "Check and download incremental updates for FDBase Desktop and fdbase-edge",
-      offlineModeToggle: "Offline / Air-gapped Mode",
-      offlineModeDesc: "Disable all public update checks for air-gapped or private networks",
+      autoUpdateDesc: "Automatically check and download FDBase Desktop updates",
+      offlineModeToggle: "Offline / Private Network Mode",
+      offlineModeDesc: "Disable public update checks for isolated or private networks",
       checkForUpdatesBtn: "Check for Updates",
       updateStatusIdle: "Ready to check for updates",
       updateStatusChecking: "Checking for updates…",
@@ -384,25 +405,29 @@
       updateStatusDownloading: "Downloading update",
       updateStatusDownloaded: "Update ready to install",
       updateStatusDeferredRecording: "Recording in progress — install will unlock once recording stops",
-      updateStatusInstalling: "Shutting down sidecar and installing update…",
+      updateStatusInstalling: "Preparing and installing update…",
       updateStatusDisabled: "Automatic updates disabled (offline or preference)",
-      updateStatusError: "Update check failed",
-      feedSourceServer: "Enterprise Server Feed",
-      feedSourceCustom: "Custom Feed",
-      feedSourceDefault: "Official Release Feed",
-      certCardTitle: "Untrusted TLS Certificate",
-      certCardDesc: "Verify this SPKI SHA-256 fingerprint with your administrator. Trusting pins this certificate strictly to this host.",
-      certHost: "Host",
+      updateStatusError: "Update check failed. Please try again later.",
+      feedSourceServer: "Enterprise Update Source",
+      feedSourceCustom: "Custom Update Source",
+      feedSourceDefault: "Official Release",
+      certCardTitle: "Confirm Private Security Certificate",
+      certCardDesc: "This workspace uses a private certificate. Confirm it belongs to your team before trusting.",
+      certHost: "Address",
       certSubject: "Subject",
       certIssuer: "Issuer",
       certValidity: "Valid",
-      certSelfSignedTag: "Self-signed",
-      certHostnameMismatch: "Certificate hostname does not match the requested host — verify carefully",
-      trustAndPin: "Trust & Pin Certificate",
+      certSelfSignedTag: "Private",
+      certHostnameMismatch: "Certificate address does not match this workspace — verify carefully",
+      trustAndPin: "Confirm & Trust",
       trustingPin: "Verifying & connecting…",
+      l2CertDetails: "View certificate & fingerprint",
+      l2PairDetails: "View connection & security details",
+      l2OfflineDetails: "View diagnostic details",
+      l2DeviceDetails: "Device & diagnostic details",
       copy: "Copy",
       copied: "Copied to clipboard",
-      localDiscovered: "Local Servers Found",
+      localDiscovered: "Local Workspace Found",
       localDefaultName: "Local Workspace",
       localRunningSub: "Running on this Mac",
       localRunningSubGeneric: "Running locally",
@@ -412,156 +437,157 @@
       localReadyCount: "{n} ready",
       localPortPrefix: "Local",
       enterAction: "Enter",
-      localScanning: "Scanning local development servers…",
+      localScanning: "Looking for local workspace…",
       openLocal: "Open",
       savedWorkspaces: "Saved Workspaces",
       shortcutSwitchHint: "⌘1–9 to switch",
       activeBadge: "Active",
-      pinnedBadge: "Pinned TLS",
-      computeActiveTip: "Local compute connected",
-      computeConnectingTip: "Local compute connecting",
+      pinnedBadge: "Trusted Certificate",
+      computeActiveTip: "Local assistant active",
+      computeConnectingTip: "Local assistant connecting",
       statusOffline: "Offline",
       editAria: "Edit workspace",
       removeAria: "Remove workspace",
-      removeRootAria: "Remove allowed directory",
+      removeRootAria: "Remove allowed folder",
       confirmRemove: "Remove Workspace",
-      removeConsequence: "Removing clears local cookies, session state, and cached credentials for this workspace.",
+      removeConsequence: "Removing clears local sign-in state and cache for this workspace. Remote data stays safe.",
       cancel: "Cancel",
-      emptyLocalTitle: "Connect to a local dev server",
-      emptyLocalDesc: "Running FDBase locally? Prefill the default 127.0.0.1:8080 endpoint",
-      fillLocal: "Use Localhost",
+      emptyLocalTitle: "Connect to a local workspace",
+      emptyLocalDesc: "Running FDBase on this computer? Connect with one click",
+      fillLocal: "Connect Local Workspace",
       emptyPairTitle: "Pair with an invite link",
-      emptyPairDesc: "Click an admin fdb://pair link or paste it directly into the address field above",
-      pairTitle: "Confirm Server Pairing",
-      pairSubtitle: "Confirming adds this workspace, pins its TLS certificate, and signs in this device",
+      emptyPairDesc: "Click an admin invite link or paste it into the field above",
+      pairTitle: "Confirm Workspace Pairing",
+      pairSubtitle: "Confirming adds this workspace and sets up a secure connection",
       pairOrg: "Organization",
       pairUser: "Account",
-      pairOrigin: "Server Origin",
+      pairOrigin: "Workspace Address",
       pairCode: "Pair Code",
-      pairFp: "Certificate SPKI Fingerprint (SHA-256)",
+      pairFp: "Security Fingerprint",
       pairExpires: "Expires",
       pairRemaining: "Expires in",
       pairExpired: "Pairing link expired — request a new link from your administrator",
       pairConnecting: "Completing pairing…",
       trustAndConnect: "Trust & Connect",
       offlineTitle: "Workspace Unreachable",
-      offlineSubtitle: "FDBase will automatically reconnect once the server becomes reachable",
+      offlineSubtitle: "FDBase will automatically reconnect once the workspace is available again",
       offlineServer: "Workspace",
       offlineFailedAt: "Disconnected",
-      offlineErrorLabel: "Diagnostic Details",
+      offlineErrorLabel: "Details",
       offlineCountdown: "s until retry…",
       offlinePaused: "Auto-retry paused",
       offlinePauseBtn: "Pause",
       offlineResumeBtn: "Resume",
       offlineRetryingNow: "Reconnecting now…",
       offlineRecovered: "Reconnected — opening workspace…",
-      offlineCertHint: "TLS certificate error detected. Inspect or clear the pinned fingerprint in Preferences, or re-pair.",
-      clearPinAndRetry: "Clear Pin & Retry",
+      offlineCertHint: "This workspace's security certificate changed. Re-trust it to reconnect.",
+      clearPinAndRetry: "Re-trust & Reconnect",
       copyDiagnostics: "Copy Diagnostics",
       openDataDir: "Open Data Folder",
       switchServer: "Switch Workspace",
       retry: "Retry Now",
       navServers: "Workspaces",
-      navCapabilities: "Compute & Roots",
-      navEngines: "CLI & Models",
+      navCapabilities: "Local & Files",
+      navEngines: "Local Tools & Models",
       navCompanion: "Companion Sync",
-      navGeneral: "General & Diagnostics",
+      navGeneral: "General & About",
       paneServersTitle: "Workspaces & Connections",
-      paneServersDesc: "Manage FDBase servers, trust policies, and pinned TLS certificates",
-      paneCapTitle: "Local Compute & Directories",
-      paneCapDesc: "Configure per-workspace Reverse WS compute tunnel, tool permissions, and directory sandbox",
-      paneEnginesTitle: "Local CLI & Model Servers",
-      paneEnginesDesc: "Inspect local coding harnesses on PATH and loopback model inference servers",
+      paneServersDesc: "Manage connected workspaces, approval policies, and certificate trust",
+      paneCapTitle: "Local Collaboration & Files",
+      paneCapDesc: "Control local permissions, shared folders, and auto-sync per workspace",
+      paneEnginesTitle: "Local Tools & Models",
+      paneEnginesDesc: "View local coding assistants and local model services on this computer",
       paneCompanionTitle: "Companion Tool Sync",
-      paneCompanionDesc: "Sync FDBase gateway config to external tools like Claude Code, Cursor, and Codex",
-      paneGeneralTitle: "General & Diagnostics",
-      paneGeneralDesc: "Startup behavior, appearance theme, language, and redacted troubleshooting logs",
-      fieldAlias: "Display Alias",
-      aliasPlaceholder: "e.g. Production / Personal",
-      fieldUrl: "Server URL",
-      urlEditPlaceholder: "https://fdbase.example.com",
-      fieldEnv: "Environment Tag",
-      fieldTrust: "Local Tool Approval Policy",
+      paneCompanionDesc: "Sync FDBase settings to external tools like Claude Code, Cursor, and Codex",
+      paneGeneralTitle: "General & About",
+      paneGeneralDesc: "Startup behavior, appearance theme, language, and updates",
+      fieldAlias: "Display Name",
+      aliasPlaceholder: "e.g. Company / Personal",
+      fieldUrl: "Workspace Address",
+      urlEditPlaceholder: "workspace.company.com",
+      fieldEnv: "Color Tag",
+      fieldTrust: "Local Action Approval",
       envNone: "Default",
       envProd: "Prod",
       envPersonal: "Personal",
       envDev: "Dev",
       trustStandardTitle: "Standard (Recommended)",
-      trustStandardDesc: "Require native OS confirmation dialog for sensitive local actions",
-      trustTrustedTitle: "Trusted",
-      trustTrustedDesc: "Allow single-use cryptographic nonce approval inside the workspace UI",
+      trustStandardDesc: "Require native system confirmation dialog for sensitive local actions",
+      trustTrustedTitle: "Quick Approval",
+      trustTrustedDesc: "Allow quick approval inside the signed-in workspace UI",
       testConnection: "Test",
       testingConnection: "Testing…",
+      testConnectedOk: "Connected",
       openServer: "Open",
-      pinnedCert: "Pinned SPKI Fingerprint",
-      clearPin: "Clear Pin",
-      pinCleared: "Pinned certificate cleared",
+      pinnedCert: "Trusted Private Certificate",
+      clearPin: "Remove Trust",
+      pinCleared: "Certificate trust removed",
       saved: "Changes saved",
       noServers: "No workspaces configured yet",
       addFirstServer: "Connect a Workspace",
       targetServer: "Target Workspace",
-      reverseWsSection: "Reverse Compute Tunnel",
-      reverseWsToggle: "Enable Local Compute Connection",
-      reverseWsDesc: "Maintain a single outbound encrypted WebSocket for local task execution",
-      wsConnected: "Connected",
+      reverseWsSection: "Local Collaboration",
+      reverseWsToggle: "Allow workspace to use local capabilities",
+      reverseWsDesc: "Let this workspace access authorized folders and local tools on this computer",
+      wsConnected: "Ready",
       wsConnecting: "Connecting",
       wsBackoff: "Reconnecting",
       wsClosing: "Closing",
       wsDisconnected: "Paused",
-      wsUnbound: "Unbound",
-      slotsLabel: "Active slots",
-      computeUnbound: "Node credentials not bound yet. Sign in to this workspace first to enroll automatically.",
-      computeInsecure: "Reverse WS compute tunnel requires HTTPS/tsnet or localhost.",
-      capabilitiesSection: "Fine-Grained Capabilities",
+      wsUnbound: "Sign in to activate",
+      slotsLabel: "Active tasks",
+      computeUnbound: "Sign in to this workspace first to automatically activate local collaboration.",
+      computeInsecure: "Local collaboration requires a secure encrypted workspace or a local workspace.",
+      capabilitiesSection: "Allowed Local Capabilities",
       groupFiles: "Local Files (Read-Only)",
-      groupFilesDesc: "Allow reading files strictly inside the allowed directories listed below",
+      groupFilesDesc: "Allow reading files strictly inside the authorized folders listed below",
       groupBrowser: "Browser Automation",
       groupBrowserDesc: "Allow controlled browser inspection and automation actions",
-      groupCli: "Local CLI Agents",
-      groupCliDesc: "Allow dispatching runs to local Claude Code, Codex, Pi, or OpenCode CLIs",
-      groupModel: "Local Model Bridge",
-      groupModelDesc: "Allow routing inference to loopback Ollama, LM Studio, or MLX servers",
-      capHttpsRequired: "Enabling Local CLI Agents or Local Model Bridge requires HTTPS/tsnet or loopback.",
-      allowedRoots: "Allowed Directories",
-      addDirectory: "Add Directory…",
-      noRoots: "No allowed directories (all local file access is fail-closed)",
-      revealInFinder: "Reveal in Finder",
-      rootRemoved: "Directory removed",
+      groupCli: "Local Coding Assistants",
+      groupCliDesc: "Allow running locally installed Claude Code, Codex, Pi, or OpenCode assistants",
+      groupModel: "Local Model Services",
+      groupModelDesc: "Allow using local Ollama, LM Studio, or MLX model servers on this computer",
+      capHttpsRequired: "Enabling local assistants or local models requires an encrypted or local workspace.",
+      allowedRoots: "Authorized Folders",
+      addDirectory: "Add Folder…",
+      noRoots: "No authorized folders yet (local file access is off by default)",
+      revealInFinder: "Reveal in Folder",
+      rootRemoved: "Folder removed",
       reAddDirectory: "Re-add…",
-      watchFoldersSection: "Watch Folders (Auto Sync)",
-      watchFoldersDesc: "Watch local folders and incrementally upload new or changed files to a target space (ignores .git, .env, keys, and files >50 MB)",
-      watchFolderSpacePlaceholder: "Target space slug (e.g. personal)",
-      watchFolderPrefixPlaceholder: "Remote prefix (optional, e.g. inbox)",
-      addWatchFolder: "Add Watch Folder",
-      noWatchFolders: "No watch folders configured for this workspace",
+      watchFoldersSection: "Auto-Sync Folders",
+      watchFoldersDesc: "Watch local folders and automatically upload new or changed files to a library (skips private and large files)",
+      watchFolderSpacePlaceholder: "Target library name (e.g. personal)",
+      watchFolderPrefixPlaceholder: "Subfolder name (optional, e.g. inbox)",
+      addWatchFolder: "Add Sync Folder",
+      noWatchFolders: "No auto-sync folders configured for this workspace",
       watchFolderSyncNow: "Sync Now",
       watchFolderSyncing: "Syncing…",
       watchFolderWatching: "Watching",
       watchFolderPaused: "Paused",
       watchFolderSyncedCount: "Synced",
       watchFolderFilesUnit: "files",
-      watchFolderRemoved: "Watch folder removed",
+      watchFolderRemoved: "Sync folder removed",
       watchFolderSyncResult: "Sync complete",
       quickCaptureToggle: "Global ⌥Space Quick Capture",
       quickCaptureDesc: "Press ⌥Space (Alt+Space on Win/Linux) anywhere to capture notes, tasks, or prompts",
       scQuickCapture: "Global Quick Capture",
-      companionBinaryMissing: "fdbase CLI binary was not found on PATH; external tools may fail to launch the gateway.",
-      recentEventsLabel: "Recent diagnostic events",
+      companionBinaryMissing: "FDBase command-line tool not detected; external tools may not connect automatically.",
+      recentEventsLabel: "Recent activity log",
       rescan: "Re-scan",
       scanning: "Scanning…",
-      detectedHarnesses: "Installed CLI Harnesses",
+      detectedHarnesses: "Installed Local Assistants",
       notInstalledHarnesses: "Not Installed",
-      noHarnesses: "No supported local CLI harnesses detected on PATH (pi, codex, claude, opencode, agy).",
-      localModels: "Local Model Inference Servers",
+      noHarnesses: "No supported local assistants detected (Claude Code, Codex, Pi, OpenCode).",
+      localModels: "Local Model Services",
       noLocalModels: "No running local model servers detected (Ollama, LM Studio, vLLM, MLX).",
-      modelOnline: "Online",
-      modelOffline: "Offline",
+      modelOnline: "Running",
+      modelOffline: "Stopped",
       modelCount: "models",
-      ready: "Auth Ready",
+      ready: "Ready",
       available: "Installed",
       companionPolicyGroup: "Sync Policy",
       companionMode: "Target Workspace Mode",
-      companionModeDesc: "Choose which workspace external CLI/IDE companions point to",
+      companionModeDesc: "Choose which workspace external tools connect to",
       followActive: "Follow Active",
       lockedServer: "Locked",
       syncNow: "Sync Now",
@@ -569,8 +595,8 @@
       unsync: "Unsync",
       unsyncing: "Restoring…",
       syncDone: "Companion sync completed",
-      unsyncDone: "Removed managed blocks while preserving custom settings",
-      companionNotSynced: "Not synced yet — click Sync Now to write config",
+      unsyncDone: "Sync removed while keeping your custom settings",
+      companionNotSynced: "Not synced yet — click Sync Now to apply",
       companionTargets: "External Tool Targets",
       targetSynced: "Synced",
       targetDetected: "Installed",
@@ -580,17 +606,17 @@
       launchAtLogin: "Launch at login",
       launchAtLoginDesc: "Start FDBase Desktop automatically when you sign in",
       minimizeToTray: "Minimize to menu bar on close",
-      minimizeToTrayDesc: "Keep local compute and background sync alive when window closes",
-      showTopChrome: "Show top connection bar",
-      showTopChromeDesc: "Display workspace indicator, navigation, compute status, and quick actions",
+      minimizeToTrayDesc: "Keep local collaboration and background sync alive when window closes",
+      showTopChrome: "Show top navigation bar",
+      showTopChromeDesc: "Display workspace switcher, navigation, and quick preferences entry",
       sectionAppearance: "Appearance & Language",
       themeLabel: "Appearance",
-      themeDesc: "Match system appearance or lock light / dark paper surfaces",
+      themeDesc: "Match system appearance or choose light / dark theme",
       themeSystem: "System",
       themeLight: "Light",
       themeDark: "Dark",
       langLabel: "Language",
-      langDesc: "Controls desktop shell, preferences, and diagnostics copy",
+      langDesc: "Controls desktop shell and preferences language",
       langAuto: "Auto",
       langZh: "简体中文",
       langEn: "English",
@@ -603,13 +629,13 @@
       scReload: "Reload / Hard Reload",
       scZoom: "Zoom / Reset",
       scBack: "Dismiss / Return",
-      sectionAbout: "Device & Diagnostics",
+      sectionAbout: "About & Maintenance",
       version: "Desktop Version",
-      hostname: "Hostname",
+      hostname: "Computer Name",
       deviceId: "Device ID",
       exportDiagnostics: "Export Diagnostics…",
-      exportSuccess: "Redacted diagnostics report exported",
-      actionFailed: "Action failed",
+      exportSuccess: "Diagnostics report exported",
+      actionFailed: "Action could not be completed. Please try again.",
       lastScanned: "Last scan",
     },
   };
@@ -859,7 +885,7 @@
       case "disabled":
         return t.updateStatusDisabled;
       case "error":
-        return `${t.updateStatusError}${st.error ? `: ${st.error}` : ""}`;
+        return t.updateStatusError;
       default:
         return `${t.updateStatusIdle}${feedTag}`;
     }
@@ -936,6 +962,7 @@
   }
 
   function setBrandStageState(state, hostText) {
+    const t = tr();
     const resolvedState = state || "idle";
     const markState =
       resolvedState === "probing" || resolvedState === "connecting"
@@ -950,13 +977,13 @@
       if (hostText) {
         brandStageLabelEl.textContent = hostText;
       } else if (resolvedState === "probing") {
-        brandStageLabelEl.textContent = "PROBING";
+        brandStageLabelEl.textContent = t.brandStageProbing;
       } else if (resolvedState === "connecting") {
-        brandStageLabelEl.textContent = "HANDSHAKE";
+        brandStageLabelEl.textContent = t.brandStageConnecting;
       } else if (resolvedState === "success") {
-        brandStageLabelEl.textContent = "CONNECTED";
+        brandStageLabelEl.textContent = t.brandStageSuccess;
       } else {
-        brandStageLabelEl.textContent = "DESKTOP";
+        brandStageLabelEl.textContent = t.brandStageIdle;
       }
     }
     if (brandVersionEl && cachedAppInfo && cachedAppInfo.version) {
@@ -1136,6 +1163,52 @@
     }
   }
 
+  function humanizeError(err, fallback) {
+    const t = tr();
+    const fb = fallback || t.actionFailed;
+    const raw = typeof err === "string" ? err.trim() : err instanceof Error ? err.message.trim() : "";
+    if (!raw) return fb;
+    if (/edge sidecar unavailable|fdbase-edge/i.test(raw)) return t.errEdgeUnavailable;
+    if (/native audio engine unavailable/i.test(raw)) return t.errAudioUnavailable;
+    if (/HTTPS\/tsnet|insecure_origin/i.test(raw)) return t.capHttpsRequired;
+    if (/ECONNREFUSED|ERR_CONNECTION_REFUSED/i.test(raw)) return t.errRefused;
+    if (/ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED/i.test(raw)) return t.errDns;
+    if (/ETIMEDOUT|TIMED_OUT|timeout|abort/i.test(raw)) return t.errTimeout;
+    if (/CERT_|ERR_TLS|ERR_SSL|self[- ]signed|certificate/i.test(raw)) return t.errCert;
+    if (/Invalid server URL|Unsupported protocol|embedded credentials|valid hostname/i.test(raw)) return t.errInvalidUrl;
+    if (/not found/i.test(raw)) return t.errNotFound;
+    if (/^HTTP[\s_]\d{3}/i.test(raw)) return t.errHttpPrefix;
+    return fb;
+  }
+
+  function createL2Disclosure(summaryText, buildBody) {
+    const details = document.createElement("details");
+    details.className = "l2-disclosure";
+    const summary = document.createElement("summary");
+    summary.appendChild(createSvgIcon("chevron-down", "sm"));
+    summary.appendChild(document.createTextNode(summaryText));
+    details.appendChild(summary);
+    const body = document.createElement("div");
+    body.className = "l2-disclosure-body";
+    buildBody(body);
+    details.appendChild(body);
+    return details;
+  }
+
+  function resolveFriendlyHostLabel(rawUrl, preferredName) {
+    const t = tr();
+    const trimmedName = String(preferredName || "").trim();
+    if (trimmedName && !/^(local fdbase|127\.0\.0\.1|localhost)/i.test(trimmedName)) {
+      return trimmedName;
+    }
+    if (rawUrl && isLoopbackUrl(rawUrl)) return t.localDefaultName;
+    if (rawUrl) {
+      const host = formatCleanHost(rawUrl);
+      if (host) return host;
+    }
+    return t.localDefaultName;
+  }
+
   function formatProbeDiagnostic(res) {
     const t = tr();
     if (!res) return t.unreachable;
@@ -1149,9 +1222,9 @@
     }
     if (code === "NOT_FDBASE" || res.status === "not_fdbase") return t.errNotFdbase;
     if (code.startsWith("HTTP_")) {
-      return `${t.errHttpPrefix} (${code.slice(5)})`;
+      return t.errHttpPrefix;
     }
-    return res.error || t.unreachable;
+    return humanizeError(res.error, t.unreachable);
   }
 
   function describeOfflineReason(desc) {
@@ -1169,7 +1242,7 @@
     if (/ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(raw)) {
       return { human: t.errTimeout, code: raw, isCert: false };
     }
-    return { human: raw || t.unreachable, code: "", isCert: false };
+    return { human: humanizeError(raw, t.unreachable), code: raw, isCert: false };
   }
 
   // --- Shared Reusable UI Builders ---
@@ -1194,7 +1267,7 @@
         await onToggle(next, btn);
       } catch (err) {
         btn.setAttribute("aria-checked", String(!next));
-        showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        showToast(humanizeError(err), { kind: "err" });
       } finally {
         btn.disabled = false;
       }
@@ -1227,7 +1300,7 @@
         try {
           await onSelect(opt.value);
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       group.appendChild(btn);
@@ -1553,6 +1626,7 @@
     if (addSrvBtn) addSrvBtn.textContent = t.connectWorkspace;
     updateTopbar();
     buildPrefsNav();
+    setBrandStageState(brandPanelEl ? brandPanelEl.getAttribute("data-state") || "idle" : "idle");
   }
 
   function setLocalePreference(nextPref) {
@@ -1829,49 +1903,53 @@
     main.appendChild(lead);
     card.appendChild(main);
 
-    const kv = document.createElement("div");
-    kv.className = "diag-kv";
-    const addRow = (kText, vText) => {
-      if (!vText) return;
-      const r = document.createElement("div");
-      r.className = "diag-kv-row";
-      const k = document.createElement("span");
-      k.className = "diag-kv-key";
-      k.textContent = kText;
-      const v = document.createElement("span");
-      v.className = "diag-kv-val tabular";
-      v.textContent = vText;
-      r.appendChild(k);
-      r.appendChild(v);
-      kv.appendChild(r);
-    };
-    addRow(t.certHost, `${certInfo.hostname}:${certInfo.port}`);
-    addRow(t.certSubject, certInfo.subject);
-    addRow(t.certIssuer, certInfo.issuer);
-    if (certInfo.validFrom || certInfo.validTo) {
-      addRow(
-        t.certValidity,
-        `${formatDateWithYear(certInfo.validFrom)} – ${formatDateWithYear(certInfo.validTo)}`,
-      );
-    }
-    card.appendChild(kv);
+    const l2Cert = createL2Disclosure(t.l2CertDetails, (body) => {
+      const kv = document.createElement("div");
+      kv.className = "diag-kv";
+      const addRow = (kText, vText) => {
+        if (!vText) return;
+        const r = document.createElement("div");
+        r.className = "diag-kv-row";
+        const k = document.createElement("span");
+        k.className = "diag-kv-key";
+        k.textContent = kText;
+        const v = document.createElement("span");
+        v.className = "diag-kv-val tabular";
+        v.textContent = vText;
+        r.appendChild(k);
+        r.appendChild(v);
+        kv.appendChild(r);
+      };
+      addRow(t.certHost, `${certInfo.hostname}:${certInfo.port}`);
+      addRow(t.certSubject, certInfo.subject);
+      addRow(t.certIssuer, certInfo.issuer);
+      if (certInfo.validFrom || certInfo.validTo) {
+        addRow(
+          t.certValidity,
+          `${formatDateWithYear(certInfo.validFrom)} – ${formatDateWithYear(certInfo.validTo)}`,
+        );
+      }
+      body.appendChild(kv);
 
-    const fpWrap = document.createElement("div");
-    fpWrap.className = "fp-block";
-    const fpText = document.createElement("span");
-    fpText.className = "fp-code";
-    fpText.textContent = formatSpkiGroups(certInfo.spkiSha256);
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "compact";
-    copyBtn.appendChild(createSvgIcon("copy", "sm"));
-    copyBtn.appendChild(document.createTextNode(t.copy));
-    copyBtn.addEventListener("click", () => {
-      void copyToClipboard(`sha256:${certInfo.spkiSha256}`);
+      const fpWrap = document.createElement("div");
+      fpWrap.className = "fp-block";
+      fpWrap.style.marginTop = "8px";
+      const fpText = document.createElement("span");
+      fpText.className = "fp-code";
+      fpText.textContent = formatSpkiGroups(certInfo.spkiSha256);
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "compact";
+      copyBtn.appendChild(createSvgIcon("copy", "sm"));
+      copyBtn.appendChild(document.createTextNode(t.copy));
+      copyBtn.addEventListener("click", () => {
+        void copyToClipboard(`sha256:${certInfo.spkiSha256}`);
+      });
+      fpWrap.appendChild(fpText);
+      fpWrap.appendChild(copyBtn);
+      body.appendChild(fpWrap);
     });
-    fpWrap.appendChild(fpText);
-    fpWrap.appendChild(copyBtn);
-    card.appendChild(fpWrap);
+    card.appendChild(l2Cert);
 
     const actions = document.createElement("div");
     actions.className = "diag-actions";
@@ -1930,7 +2008,7 @@
       } catch (err) {
         trustBtn.disabled = false;
         trustBtn.textContent = tr().trustAndPin;
-        setProbeState("err", err instanceof Error ? err.message : tr().unreachable);
+        setProbeState("err", humanizeError(err, tr().unreachable));
       }
     });
 
@@ -1979,15 +2057,11 @@
     const arrow = createSvgIcon("arrow-right", "sm quick-local-arrow");
     right.appendChild(arrow);
 
-    localBtn.title = "http://127.0.0.1:8080";
     localBtn.appendChild(left);
     localBtn.appendChild(right);
     localBtn.addEventListener("click", () => {
       setLauncherMode("url");
-      urlInput.value = "http://127.0.0.1:8080";
-      syncClearBtnVisibility();
-      urlInput.focus();
-      void runProbe(urlInput.value);
+      void connectTarget("http://127.0.0.1:8080");
     });
 
     emptyGuideEl.appendChild(localBtn);
@@ -2082,10 +2156,11 @@
   }
 
   function buildInstanceTooltip(url, version, latencyMs) {
-    const parts = [url];
-    if (version) parts.push(`v${String(version).replace(/^v/i, "")}`);
-    if (typeof latencyMs === "number") parts.push(`${latencyMs}ms`);
-    return parts.join(" · ");
+    const lines = [];
+    if (url) lines.push(url);
+    if (version) lines.push(`v${String(version).replace(/^v/i, "")}`);
+    if (typeof latencyMs === "number") lines.push(`${latencyMs}ms`);
+    return lines.join("\n");
   }
 
   function renderServers(servers) {
@@ -2106,7 +2181,7 @@
     header.className = "section-header";
     const label = document.createElement("span");
     label.className = "section-label tabular";
-    label.textContent = `${t.savedWorkspaces} (${savedServers.length})`;
+    label.textContent = savedServers.length > 1 ? `${t.savedWorkspaces} (${savedServers.length})` : t.savedWorkspaces;
     header.appendChild(label);
     if (savedServers.length > 1) {
       const hint = document.createElement("span");
@@ -2131,14 +2206,20 @@
       const row = document.createElement("div");
       row.className = "server-row";
 
+      const isLocalSrv = isLoopbackUrl(srv.url);
+      const rawTitle = displayServerTitle(srv);
+      const friendlyTitle =
+        isLocalSrv && (!srv.alias && (/^(127\.0\.0\.1|localhost)/i.test(rawTitle) || /^local\s+fdbase$/i.test(rawTitle)))
+          ? t.localDefaultName
+          : rawTitle;
+
       const mainBtn = document.createElement("button");
       mainBtn.type = "button";
       mainBtn.className = "server-main-btn";
-      mainBtn.title = srv.url;
       mainBtn.addEventListener("click", async () => {
         if (!shellApi) return;
         mainBtn.disabled = true;
-        const seq = openConnectRitual(srv.url.replace(/^https?:\/\//i, ""));
+        const seq = openConnectRitual(friendlyTitle);
         try {
           updateConnectRitualStep(1, false);
           await sleepMs(180);
@@ -2149,7 +2230,7 @@
           await shellApi.switchServer(srv.id);
         } catch (err) {
           closeConnectRitual();
-          setProbeState("err", err instanceof Error ? err.message : t.unreachable);
+          setProbeState("err", humanizeError(err, t.unreachable));
         } finally {
           mainBtn.disabled = false;
         }
@@ -2170,14 +2251,9 @@
       const titleLine = document.createElement("span");
       titleLine.className = "row-title-line";
 
-      const isLocalSrv = isLoopbackUrl(srv.url);
       const title = document.createElement("span");
       title.className = "row-title";
-      const rawTitle = displayServerTitle(srv);
-      title.textContent =
-        isLocalSrv && (!srv.alias && (/^(127\.0\.0\.1|localhost)/i.test(rawTitle) || /^local\s+fdbase$/i.test(rawTitle)))
-          ? t.localDefaultName
-          : rawTitle;
+      title.textContent = friendlyTitle;
       titleLine.appendChild(title);
 
       if (isActive) {
@@ -2187,11 +2263,11 @@
         titleLine.appendChild(badge);
       }
 
-      if (comp && comp.computeEnabled) {
+      if (comp && comp.computeEnabled && (comp.wsState === "connecting" || comp.wsState === "backoff")) {
         const cBadge = document.createElement("span");
         const wsLoc = localizeWsState(comp.wsState, comp.bound);
         cBadge.className = wsLoc.kind ? `badge ${wsLoc.kind}` : "badge";
-        cBadge.title = comp.wsState === "connected" ? t.computeActiveTip : t.computeConnectingTip;
+        cBadge.title = t.computeConnectingTip;
         cBadge.textContent = wsLoc.label;
         titleLine.appendChild(cBadge);
       }
@@ -2285,7 +2361,7 @@
             await shellApi.removeServer(srv.id);
             await refreshLauncherData();
           } catch (err) {
-            showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            showToast(humanizeError(err), { kind: "err" });
           }
         });
 
@@ -2363,21 +2439,12 @@
           renderHardBlockedCard(res);
           return res;
         }
-        const labelText = res.brandName || deriveName(res.url, res);
-        const metaParts = [];
-        if (res.serverVersion || res.version) {
-          const v = String(res.serverVersion || res.version).replace(/^v/i, "");
-          metaParts.push(`v${v}`);
-        }
-        if (typeof res.latencyMs === "number") metaParts.push(`${res.latencyMs}ms`);
+        const labelText = resolveFriendlyHostLabel(res.url, res.brandName || deriveName(res.url, res));
+        probeStatus.title = buildInstanceTooltip(res.url, res.serverVersion || res.version, res.latencyMs);
         if (isSoftSkew(res.versionSkew)) {
-          setProbeState(
-            "warn",
-            `${labelText} · ${t.upgradeRecommended}${res.minDesktopVersion ? ` (>= v${String(res.minDesktopVersion).replace(/^v/i, "")})` : ""}`,
-            metaParts.join(" · "),
-          );
+          setProbeState("warn", `${labelText} — ${t.upgradeRecommended}`, "");
         } else {
-          setProbeState("ok", labelText, metaParts.join(" · "));
+          setProbeState("ok", labelText, "");
         }
         if (connectBtnStatus === "error") setConnectBtnStatus("idle", { shake: false });
         return res;
@@ -2435,7 +2502,7 @@
       if (seq === probeSeq) {
         lastProbe = null;
         setProbeState("", "");
-        renderErrorDiagnosticCard(err instanceof Error ? err.message : t.unreachable, [
+        renderErrorDiagnosticCard(humanizeError(err, t.unreachable), [
           {
             label: t.retryAction,
             onClick: () => void runProbe(trimmed, { force: true }),
@@ -2475,7 +2542,7 @@
             setConnectBtnStatus("error");
           }
         } catch (err) {
-          renderErrorDiagnosticCard(err instanceof Error ? err.message : t.unreachable, []);
+          renderErrorDiagnosticCard(humanizeError(err, t.unreachable), []);
           setConnectBtnStatus("error");
         }
       }
@@ -2485,12 +2552,11 @@
     const normalized = normalizeInputUrl(trimmed);
     if (!normalized) return;
 
-    let displayHost = normalized.replace(/^https?:\/\//i, "");
-    try {
-      displayHost = new URL(normalized).host;
-    } catch {
-      // Keep fallback.
-    }
+    const existingMatch = savedServers.find((s) => s.url === normalized);
+    const displayHost = resolveFriendlyHostLabel(
+      normalized,
+      (existingMatch && displayServerTitle(existingMatch)) || (knownProbe && knownProbe.brandName) || "",
+    );
 
     const seq = openConnectRitual(displayHost);
     setConnectBtnStatus("loading");
@@ -2536,7 +2602,7 @@
     } catch (err) {
       if (seq === ritualSeq) {
         closeConnectRitual();
-        renderErrorDiagnosticCard(err instanceof Error ? err.message : tr().unreachable, []);
+        renderErrorDiagnosticCard(humanizeError(err, tr().unreachable), []);
         setConnectBtnStatus("error");
       }
     }
@@ -2667,45 +2733,53 @@
         : `@${pending.preview.username}`;
       appendKvRow(kv, t.pairUser, userText);
     }
-    appendKvRow(kv, t.pairOrigin, pending.origin, { mono: true });
-    if (pending.code) appendKvRow(kv, t.pairCode, pending.code, { mono: true });
 
     let expiresValEl = null;
     if (pending.preview && pending.preview.expiresAt) {
       expiresValEl = appendKvRow(kv, t.pairExpires, formatDateShort(pending.preview.expiresAt));
     }
 
-    if (pending.fingerprint) {
-      fpWrap.classList.remove("hidden");
-      const label = document.createElement("div");
-      label.className = "field-label";
-      label.style.marginBottom = "6px";
-      label.textContent = t.pairFp;
+    fpWrap.classList.remove("hidden");
+    fpWrap.appendChild(
+      createL2Disclosure(t.l2PairDetails, (body) => {
+        const techKv = document.createElement("div");
+        techKv.className = "diag-kv";
+        appendKvRow(techKv, t.pairOrigin, pending.origin, { mono: true });
+        if (pending.code) appendKvRow(techKv, t.pairCode, pending.code, { mono: true });
+        body.appendChild(techKv);
 
-      const block = document.createElement("div");
-      block.className = "fp-block";
-      block.style.marginTop = "0";
-      const code = document.createElement("span");
-      code.className = "fp-code";
-      code.textContent = formatSpkiGroups(pending.fingerprint);
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "compact";
-      copyBtn.appendChild(createSvgIcon("copy", "sm"));
-      copyBtn.appendChild(document.createTextNode(t.copy));
-      copyBtn.addEventListener("click", () => {
-        void copyToClipboard(pending.fingerprint);
-      });
-      block.appendChild(code);
-      block.appendChild(copyBtn);
-      fpWrap.appendChild(label);
-      fpWrap.appendChild(block);
-    }
+        if (pending.fingerprint) {
+          const label = document.createElement("div");
+          label.className = "field-label";
+          label.style.margin = "8px 0 6px";
+          label.textContent = t.pairFp;
+
+          const block = document.createElement("div");
+          block.className = "fp-block";
+          block.style.marginTop = "0";
+          const code = document.createElement("span");
+          code.className = "fp-code";
+          code.textContent = formatSpkiGroups(pending.fingerprint);
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "compact";
+          copyBtn.appendChild(createSvgIcon("copy", "sm"));
+          copyBtn.appendChild(document.createTextNode(t.copy));
+          copyBtn.addEventListener("click", () => {
+            void copyToClipboard(pending.fingerprint);
+          });
+          block.appendChild(code);
+          block.appendChild(copyBtn);
+          body.appendChild(label);
+          body.appendChild(block);
+        }
+      }),
+    );
 
     if (pending.previewError) {
       statusEl.classList.remove("hidden");
       dotEl.className = "dot warn";
-      textEl.textContent = pending.previewError;
+      textEl.textContent = humanizeError(pending.previewError, t.unreachable);
     }
 
     // Live 1s expiry countdown with expired lockout
@@ -2755,7 +2829,7 @@
         await shellApi.confirmPair();
       } catch (err) {
         dotEl.className = "dot err";
-        textEl.textContent = err instanceof Error ? err.message : String(err);
+        textEl.textContent = humanizeError(err, tr().actionFailed);
         confirmBtn.disabled = false;
       }
     };
@@ -2789,9 +2863,8 @@
       return;
     }
 
-    appendKvRow(kv, t.offlineServer, state.serverName ? `${state.serverName} (${state.serverUrl})` : state.serverUrl, {
-      mono: true,
-    });
+    const friendlyOfflineName = resolveFriendlyHostLabel(state.serverUrl, state.serverName);
+    appendKvRow(kv, t.offlineServer, friendlyOfflineName);
     if (state.failedAt) {
       appendKvRow(kv, t.offlineFailedAt, formatDateShort(state.failedAt));
     }
@@ -2809,18 +2882,27 @@
       const mainP = document.createElement("div");
       mainP.textContent = reason.human;
       box.appendChild(mainP);
-      if (reason.code && reason.code !== reason.human) {
-        const codeDiv = document.createElement("div");
-        codeDiv.className = "offline-reason-code mono";
-        codeDiv.textContent =
-          typeof state.errorCode === "number"
-            ? `${reason.code} (code ${state.errorCode})`
-            : reason.code;
-        box.appendChild(codeDiv);
-      }
 
       reasonWrap.appendChild(label);
       reasonWrap.appendChild(box);
+
+      if (state.serverUrl || reason.code || typeof state.errorCode === "number") {
+        reasonWrap.appendChild(
+          createL2Disclosure(t.l2OfflineDetails, (body) => {
+            const diagKv = document.createElement("div");
+            diagKv.className = "diag-kv";
+            if (state.serverUrl) appendKvRow(diagKv, t.pairOrigin, state.serverUrl, { mono: true });
+            if (reason.code || typeof state.errorCode === "number") {
+              const codeText =
+                typeof state.errorCode === "number" && reason.code
+                  ? `${reason.code} (${state.errorCode})`
+                  : reason.code || String(state.errorCode);
+              appendKvRow(diagKv, t.offlineErrorLabel, codeText, { mono: true });
+            }
+            body.appendChild(diagKv);
+          }),
+        );
+      }
     }
 
     // Extra troubleshooting actions
@@ -2835,7 +2917,7 @@
           await shellApi.updateServer(state.serverId, { pinnedCertSpkiSha256: null });
           await shellApi.retryActiveServer();
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         } finally {
           clearPinRetryBtn.disabled = false;
         }
@@ -2931,7 +3013,7 @@
       } catch (err) {
         if (currentView === "offline") {
           offlineDot.className = "dot err";
-          offlineText.textContent = err instanceof Error ? err.message : tr().unreachable;
+          offlineText.textContent = humanizeError(err, tr().unreachable);
         }
       } finally {
         offlineProbeInFlight = false;
@@ -3103,12 +3185,12 @@
         try {
           const res = await shellApi.probeServer(srv.id, { force: true });
           if (res && res.reachable && res.healthy) {
-            showToast(`${displayServerTitle(srv)} · ${res.latencyMs}ms`, { kind: "ok" });
+            showToast(`${resolveFriendlyHostLabel(srv.url, displayServerTitle(srv))} — ${tr().testConnectedOk}`, { kind: "ok" });
           } else {
             showToast(formatProbeDiagnostic(res), { kind: "err" });
           }
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().unreachable, { kind: "err" });
+          showToast(humanizeError(err, tr().unreachable), { kind: "err" });
         } finally {
           testBtn.disabled = false;
           testBtn.textContent = tr().testConnection;
@@ -3124,7 +3206,7 @@
         try {
           await shellApi.switchServer(srv.id);
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().unreachable, { kind: "err" });
+          showToast(humanizeError(err, tr().unreachable), { kind: "err" });
         } finally {
           openBtn.disabled = false;
         }
@@ -3177,7 +3259,7 @@
             await shellApi.removeServer(srv.id);
             await renderPrefsServersPanel();
           } catch (err) {
-            showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            showToast(humanizeError(err), { kind: "err" });
           }
         });
         acts.appendChild(cBtn);
@@ -3215,7 +3297,7 @@
           nameSpan.textContent = displayServerTitle(updated);
           showToast(tr().saved, { kind: "ok" });
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       aliasGroup.appendChild(aliasLabel);
@@ -3244,7 +3326,7 @@
           showToast(tr().saved, { kind: "ok" });
         } catch (err) {
           urlEdit.value = srv.url;
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       urlGroup.appendChild(urlLabel);
@@ -3310,7 +3392,7 @@
             }
             showToast(tr().saved, { kind: "ok" });
           } catch (err) {
-            showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            showToast(humanizeError(err), { kind: "err" });
           }
         });
         trustGrid.appendChild(optBtn);
@@ -3362,7 +3444,7 @@
             showToast(tr().pinCleared, { kind: "ok" });
             await renderPrefsServersPanel();
           } catch (err) {
-            showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            showToast(humanizeError(err), { kind: "err" });
           } finally {
             clearPinBtn.disabled = false;
           }
@@ -3426,7 +3508,7 @@
     for (const srv of servers) {
       const opt = document.createElement("option");
       opt.value = srv.id;
-      opt.textContent = `${displayServerTitle(srv)} (${srv.url})`;
+      opt.textContent = resolveFriendlyHostLabel(srv.url, displayServerTitle(srv));
       opt.selected = srv.id === selectedCapServerId;
       srvSelect.appendChild(opt);
     }
@@ -3471,12 +3553,9 @@
     wsBadge.className = wsLoc.kind ? `badge ${wsLoc.kind}` : "badge";
     wsBadge.textContent = wsLoc.label;
 
-    const wsDescParts = [t.reverseWsDesc];
-    if (cfg.nodeSlug) wsDescParts.push(`Node: ${cfg.nodeSlug}`);
-
     const { row: wsRow } = createSettingsToggleRow(
       t.reverseWsToggle,
-      wsDescParts.join(" · "),
+      t.reverseWsDesc,
       Boolean(cfg.computeEnabled),
       async (enabled, sw) => {
         const nextCfg = await shellApi.setServerComputeEnabled(selectedCapServerId, enabled);
@@ -3521,8 +3600,7 @@
           showToast(tr().saved, { kind: "ok" });
         } catch (err) {
           sw.setAttribute("aria-checked", String(Boolean(groups[key])));
-          const msg = err instanceof Error ? err.message : String(err);
-          showToast(/HTTPS\/tsnet/i.test(msg) ? tr().capHttpsRequired : msg, {
+          showToast(humanizeError(err), {
             kind: "err",
             durationMs: 4000,
           });
@@ -3554,7 +3632,7 @@
           await renderPrefsCapabilitiesPanel();
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        showToast(humanizeError(err), { kind: "err" });
       }
     });
     rootsHeader.appendChild(rootsLabel);
@@ -3622,7 +3700,7 @@
             });
             await renderPrefsCapabilitiesPanel();
           } catch (err) {
-            showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+            showToast(humanizeError(err), { kind: "err" });
           }
         });
         acts.appendChild(rmBtn);
@@ -3695,7 +3773,7 @@
             await renderPrefsCapabilitiesPanel();
           }
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         } finally {
           addWfBtn.disabled = false;
         }
@@ -3765,9 +3843,9 @@
             metaParts.push(formatDateShort(wf.lastSyncedAt));
           }
           if (wf.lastError) {
-            metaParts.push(wf.lastError);
+            metaParts.push(humanizeError(wf.lastError));
           }
-          metaLine.textContent = metaParts.join(" · ");
+          metaLine.textContent = metaParts.join(" — ");
           copy.appendChild(metaLine);
 
           const acts = document.createElement("div");
@@ -3783,34 +3861,24 @@
             try {
               const syncRes = await shellApi.syncWatchFolderNow(wf.id);
               const detail = syncRes
-                ? `${tr().watchFolderSyncResult} (+${syncRes.uploaded} / ${syncRes.skipped} skipped${syncRes.failed ? ` / ${syncRes.failed} failed` : ""})`
+                ? currentLocale === "zh"
+                  ? `${tr().watchFolderSyncResult}：上传 ${syncRes.uploaded} 个${syncRes.failed ? `，失败 ${syncRes.failed} 个` : ""}`
+                  : `${tr().watchFolderSyncResult}: ${syncRes.uploaded} uploaded${syncRes.failed ? `, ${syncRes.failed} failed` : ""}`
                 : tr().watchFolderSyncResult;
               showToast(detail, { kind: syncRes && syncRes.failed > 0 ? "warn" : "ok" });
               await renderPrefsCapabilitiesPanel();
             } catch (err) {
-              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              showToast(humanizeError(err), { kind: "err" });
               syncNowBtn.disabled = false;
               syncNowBtn.textContent = tr().watchFolderSyncNow;
             }
           });
           acts.appendChild(syncNowBtn);
 
-          const sw = document.createElement("button");
-          sw.type = "button";
-          sw.className = "switch";
-          sw.setAttribute("role", "switch");
-          sw.setAttribute("aria-checked", String(Boolean(wf.enabled)));
-          sw.addEventListener("click", async () => {
-            const nextEnabled = sw.getAttribute("aria-checked") !== "true";
-            sw.disabled = true;
-            try {
-              await shellApi.toggleWatchFolder(wf.id, nextEnabled);
-              showToast(tr().saved, { kind: "ok" });
-              await renderPrefsCapabilitiesPanel();
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
-              sw.disabled = false;
-            }
+          const sw = createToneSwitch(Boolean(wf.enabled), wf.localDir, async (nextEnabled) => {
+            await shellApi.toggleWatchFolder(wf.id, nextEnabled);
+            showToast(tr().saved, { kind: "ok" });
+            await renderPrefsCapabilitiesPanel();
           });
           acts.appendChild(sw);
 
@@ -3827,7 +3895,7 @@
               showToast(tr().watchFolderRemoved, { kind: "ok" });
               await renderPrefsCapabilitiesPanel();
             } catch (err) {
-              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              showToast(humanizeError(err), { kind: "err" });
               rmWfBtn.disabled = false;
             }
           });
@@ -3900,21 +3968,16 @@
         copy.className = "row-copy";
         const lbl = document.createElement("div");
         lbl.className = "row-label";
-        const dot = document.createElement("span");
-        dot.className = agent.auth_ready ? "dot ok" : "dot dev";
         const name = document.createElement("span");
         name.textContent = agent.display_name || agent.id;
-        lbl.appendChild(dot);
         lbl.appendChild(name);
         copy.appendChild(lbl);
 
-        const subParts = [];
-        if (agent.version) subParts.push(agent.version);
-        if (agent.resolved_path) subParts.push(agent.resolved_path);
-        if (subParts.length > 0) {
+        if (agent.version) {
           const sub = document.createElement("div");
-          sub.className = "row-sub mono";
-          sub.textContent = subParts.join(" · ");
+          sub.className = "row-sub tabular";
+          sub.textContent = agent.version;
+          if (agent.resolved_path) sub.title = agent.resolved_path;
           copy.appendChild(sub);
         }
 
@@ -3981,28 +4044,17 @@
         copy.className = "row-copy";
         const lbl = document.createElement("div");
         lbl.className = "row-label";
-        const dot = document.createElement("span");
-        dot.className = srv.status === "online" ? "dot ok" : "dot dev";
         const name = document.createElement("span");
         name.textContent = formatModelEngineName(srv.engine);
-        lbl.appendChild(dot);
         lbl.appendChild(name);
         copy.appendChild(lbl);
-
-        const sub = document.createElement("div");
-        sub.className = "row-sub mono";
-        const subParts = [srv.base_url];
-        if (srv.status === "online" && typeof srv.latency_ms === "number") {
-          subParts.push(`${srv.latency_ms}ms`);
-        }
-        sub.textContent = subParts.join(" · ");
-        copy.appendChild(sub);
 
         const badge = document.createElement("span");
         if (srv.status === "online") {
           const count = Array.isArray(srv.models) ? srv.models.length : 0;
           badge.className = "badge ok tabular";
-          badge.textContent = `${t.modelOnline} · ${count} ${t.modelCount}`;
+          badge.textContent = count > 0 ? `${count} ${t.modelCount}` : t.modelOnline;
+          if (srv.base_url) badge.title = srv.base_url;
         } else {
           badge.className = "badge";
           badge.textContent = t.modelOffline;
@@ -4024,8 +4076,7 @@
             for (const m of detailsList.slice(0, 12)) {
               const chip = document.createElement("span");
               chip.className = "chip mono";
-              const extra = m.parameter_size || m.quantization || "";
-              chip.textContent = extra ? `${m.name} · ${extra}` : m.name;
+              chip.textContent = m.name;
               chips.appendChild(chip);
             }
             if (detailsList.length > 12) {
@@ -4122,7 +4173,7 @@
       for (const srv of servers) {
         const opt = document.createElement("option");
         opt.value = srv.id;
-        opt.textContent = `${displayServerTitle(srv)} (${srv.url})`;
+        opt.textContent = resolveFriendlyHostLabel(srv.url, displayServerTitle(srv));
         opt.selected = srv.id === companionCfg.lockedServerId;
         lockSelect.appendChild(opt);
       }
@@ -4132,7 +4183,7 @@
           showToast(tr().saved, { kind: "ok" });
           await renderPrefsCompanionPanel();
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       lockRow.appendChild(lockLbl);
@@ -4152,11 +4203,15 @@
         ? servers.find((s) => s.id === companionCfg.lockedServerId) || servers[0] || null
         : active || servers.find((s) => s.id === activeServerId) || servers[0] || null;
     const actSub = document.createElement("div");
-    actSub.className = "row-sub mono";
-    if (activeTargetUrl) {
-      actSub.textContent = activeTargetUrl;
+    actSub.className = "row-sub";
+    if (activeTargetUrl && resolvedTargetSrv) {
+      actSub.textContent = resolveFriendlyHostLabel(activeTargetUrl, displayServerTitle(resolvedTargetSrv));
+      actSub.title = activeTargetUrl;
+    } else if (activeTargetUrl) {
+      actSub.textContent = resolveFriendlyHostLabel(activeTargetUrl, "");
+      actSub.title = activeTargetUrl;
     } else if (resolvedTargetSrv) {
-      actSub.textContent = `${resolvedTargetSrv.url} · ${t.companionNotSynced}`;
+      actSub.textContent = t.companionNotSynced;
     } else {
       actSub.textContent = servers.length > 0 ? t.companionNotSynced : t.noServers;
     }
@@ -4175,13 +4230,13 @@
       try {
         const res = await shellApi.unsyncCompanion();
         if (res && res.ok === false && Array.isArray(res.errors) && res.errors.length > 0) {
-          showToast(res.errors.join("; "), { kind: "err", durationMs: 4500 });
+          showToast(humanizeError(res.errors[0]), { kind: "err", durationMs: 4500 });
         } else {
           showToast(tr().unsyncDone, { kind: "ok" });
         }
         await renderPrefsCompanionPanel();
       } catch (err) {
-        showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        showToast(humanizeError(err), { kind: "err" });
         unsyncBtn.disabled = false;
         unsyncBtn.textContent = tr().unsync;
       }
@@ -4199,13 +4254,13 @@
           companionCfg.mode === "locked" ? companionCfg.lockedServerId || undefined : undefined,
         );
         if (res && res.ok === false && Array.isArray(res.errors) && res.errors.length > 0) {
-          showToast(res.errors.join("; "), { kind: "err", durationMs: 4500 });
+          showToast(humanizeError(res.errors[0]), { kind: "err", durationMs: 4500 });
         } else {
           showToast(tr().syncDone, { kind: "ok" });
         }
         await renderPrefsCompanionPanel();
       } catch (err) {
-        showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        showToast(humanizeError(err), { kind: "err" });
         syncBtn.disabled = false;
         syncBtn.textContent = tr().syncNow;
       }
@@ -4365,7 +4420,7 @@
     notifGrp.appendChild(
       createSettingsToggleRow(
         isZhUI ? "开启系统原生通知" : "Enable native notifications",
-        isZhUI ? "审批、AI 员工长任务、会议转写与热目录异常通过 macOS 通知中心推送" : "Deliver approvals, AI agent runs, transcripts, and sync alerts via OS notifications",
+        isZhUI ? "审批、AI 员工长任务、会议转写与文件夹同步异常通过系统通知中心推送" : "Deliver approvals, AI agent runs, transcripts, and sync alerts via system notifications",
         prefs.notificationsEnabled !== false,
         async (nextVal) => {
           await shellApi.setAppPreferences({ notificationsEnabled: nextVal });
@@ -4397,7 +4452,7 @@
     );
     notifGrp.appendChild(
       createSettingsToggleRow(
-        isZhUI ? "AI 员工完成与权限请求" : "AI agent completions & HITL",
+        isZhUI ? "AI 员工完成与确认请求" : "AI agent completions & approvals",
         isZhUI ? "后台长任务跑完或需要人工确认本机工具权限时提醒" : "Alert when an agent run finishes or requests local tool approval",
         prefs.notifyAgentEvents !== false,
         async (nextVal) => {
@@ -4440,8 +4495,8 @@
       const testSub = document.createElement("div");
       testSub.className = "row-sub";
       testSub.textContent = isZhUI
-        ? "立刻发送一条原生系统通知，验证 macOS 通知权限是否已开启"
-        : "Send an immediate native notification to verify OS permission";
+        ? "立刻发送一条系统通知，确认通知权限已开启"
+        : "Send a test notification to verify system permission";
       testCopy.appendChild(testLbl);
       testCopy.appendChild(testSub);
       const testBtn = document.createElement("button");
@@ -4644,7 +4699,7 @@
             await shellApi.checkForUpdates();
           }
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       syncUpdateRowDom();
@@ -4665,37 +4720,18 @@
     aboutGrp.className = "settings-group";
 
     if (appInfo) {
-      const addInfoRow = (kText, vText, copyable) => {
-        const r = document.createElement("div");
-        r.className = "settings-row";
-        const k = document.createElement("span");
-        k.className = "row-label";
-        k.textContent = kText;
-        const right = document.createElement("div");
-        right.className = "row-actions";
-        const v = document.createElement("span");
-        v.className = "row-sub mono";
-        v.style.marginTop = "0";
-        v.textContent = vText;
-        right.appendChild(v);
-        if (copyable) {
-          const cp = document.createElement("button");
-          cp.type = "button";
-          cp.className = "icon-btn";
-          cp.setAttribute("aria-label", t.copy);
-          cp.title = t.copy;
-          cp.appendChild(createSvgIcon("copy", "sm"));
-          cp.addEventListener("click", () => void copyToClipboard(vText));
-          right.appendChild(cp);
-        }
-        r.appendChild(k);
-        r.appendChild(right);
-        aboutGrp.appendChild(r);
-      };
-
-      addInfoRow(t.version, `v${appInfo.version} (${appInfo.platform}/${appInfo.arch})`, false);
-      if (appInfo.hostname) addInfoRow(t.hostname, appInfo.hostname, true);
-      if (appInfo.deviceId) addInfoRow(t.deviceId, appInfo.deviceId, true);
+      const verRow = document.createElement("div");
+      verRow.className = "settings-row";
+      const verKey = document.createElement("span");
+      verKey.className = "row-label";
+      verKey.textContent = t.version;
+      const verVal = document.createElement("span");
+      verVal.className = "row-sub tabular";
+      verVal.style.marginTop = "0";
+      verVal.textContent = `v${appInfo.version}`;
+      verRow.appendChild(verKey);
+      verRow.appendChild(verVal);
+      aboutGrp.appendChild(verRow);
     }
 
     if (typeof shellApi.getFileCacheStats === "function") {
@@ -4718,8 +4754,8 @@
         };
         const renderStatsText = (st) =>
           currentLocale === "zh"
-            ? `已缓存 ${st.fileCount} 个文件 · ${formatBytes(st.totalBytes)} / ${formatBytes(st.maxBytes)}（二次打开秒开本机应用）`
-            : `${st.fileCount} cached files · ${formatBytes(st.totalBytes)} / ${formatBytes(st.maxBytes)} (instant native reopen)`;
+            ? `已缓存 ${st.fileCount} 个文件，共占用 ${formatBytes(st.totalBytes)}（再次打开可直接秒开）`
+            : `${st.fileCount} cached files (${formatBytes(st.totalBytes)}) for faster reopening`;
         cacheSub.textContent = renderStatsText(cacheStats);
         cacheCopy.appendChild(cacheLbl);
         cacheCopy.appendChild(cacheSub);
@@ -4746,7 +4782,7 @@
               });
             } catch (err) {
               clearBtn.disabled = false;
-              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              showToast(humanizeError(err), { kind: "err" });
             }
           });
           cacheRow.appendChild(clearBtn);
@@ -4772,7 +4808,7 @@
         try {
           await shellApi.openDataDir();
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         }
       });
       diagBtns.appendChild(openDirBtn);
@@ -4791,7 +4827,7 @@
             showToast(tr().exportSuccess, { kind: "ok" });
           }
         } catch (err) {
-          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+          showToast(humanizeError(err), { kind: "err" });
         } finally {
           expBtn.disabled = false;
         }
@@ -4802,6 +4838,19 @@
     diagRow.appendChild(diagBtns);
     aboutGrp.appendChild(diagRow);
     panel.appendChild(aboutGrp);
+
+    if (appInfo && (appInfo.hostname || appInfo.deviceId || appInfo.platform)) {
+      panel.appendChild(
+        createL2Disclosure(t.l2DeviceDetails, (body) => {
+          const techKv = document.createElement("div");
+          techKv.className = "diag-kv";
+          appendKvRow(techKv, t.version, `v${appInfo.version} (${appInfo.platform}/${appInfo.arch})`, { mono: true });
+          if (appInfo.hostname) appendKvRow(techKv, t.hostname, appInfo.hostname, { mono: true });
+          if (appInfo.deviceId) appendKvRow(techKv, t.deviceId, appInfo.deviceId, { mono: true });
+          body.appendChild(techKv);
+        }),
+      );
+    }
 
     if (typeof shellApi.getDiagnostics === "function") {
       const diagSnap = await shellApi.getDiagnostics().catch(() => null);

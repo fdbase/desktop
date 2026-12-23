@@ -1,74 +1,6 @@
 (() => {
   const api = window.fdbaseQuickCapture;
 
-  // Inject Tone UI snappy/pressRelease motion styles without altering quick-capture.html
-  if (!document.getElementById("qc-motion-style")) {
-    const motionStyle = document.createElement("style");
-    motionStyle.id = "qc-motion-style";
-    motionStyle.textContent = `
-      :root {
-        --spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
-        --spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
-      }
-      @keyframes qc-card-enter {
-        from {
-          opacity: 0;
-          transform: translateY(-5px) scale(0.985);
-        }
-        to {
-          opacity: 1;
-          transform: translateY(0) scale(1);
-        }
-      }
-      .qc-card.qc-enter {
-        animation: qc-card-enter 240ms var(--spring-snappy) both;
-      }
-      .qc-mode-pill,
-      .qc-btn,
-      .qc-icon-btn {
-        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 230ms var(--spring-press);
-      }
-      .qc-mode-pill:active:not(:disabled),
-      .qc-btn:active:not(:disabled),
-      .qc-icon-btn:active:not(:disabled) {
-        transform: scale(0.98);
-      }
-      @keyframes qc-chip-enter {
-        from {
-          opacity: 0;
-          transform: translateY(3px);
-        }
-        to {
-          opacity: 1;
-          transform: translateY(0);
-        }
-      }
-      .qc-attachment:not(.hidden) {
-        animation: qc-chip-enter 200ms var(--spring-snappy) both;
-      }
-      .qc-toast {
-        transition: opacity 160ms ease, color 160ms ease;
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .qc-card.qc-enter,
-        .qc-attachment:not(.hidden) {
-          animation: none !important;
-        }
-        .qc-mode-pill,
-        .qc-btn,
-        .qc-icon-btn,
-        .qc-toast {
-          transition-duration: 0.01ms !important;
-        }
-        .qc-mode-pill:active:not(:disabled),
-        .qc-btn:active:not(:disabled),
-        .qc-icon-btn:active:not(:disabled) {
-          transform: none !important;
-        }
-      }
-    `;
-    document.head.appendChild(motionStyle);
-  }
   const dialogEl = document.querySelector(".qc-card");
   const modesContainer = document.querySelector(".qc-modes");
   const modeButtons = Array.from(document.querySelectorAll(".qc-mode-pill"));
@@ -116,8 +48,10 @@
       clipboardError: "读取剪贴板失败",
       savedOk: "已保存",
       sentOk: "已发送",
-      submitError: "提交失败，请重试",
-      inputAria: "快速捕获内容",
+      noWorkspace: "请先连接工作台后再保存",
+      submitError: "保存失败，请稍后重试",
+      inputAria: "快速速记内容",
+      localDefaultName: "本机工作台",
     },
     en: {
       dialogLabel: "Quick Capture",
@@ -148,8 +82,10 @@
       clipboardError: "Failed to read clipboard",
       savedOk: "Saved",
       sentOk: "Sent",
-      submitError: "Failed to submit. Please try again.",
+      noWorkspace: "Connect a workspace before saving",
+      submitError: "Could not save. Please try again.",
       inputAria: "Quick capture text",
+      localDefaultName: "Local Workspace",
     },
   };
 
@@ -170,11 +106,40 @@
   function applyTheme(themeSource, shouldUseDark) {
     if (themeSource === "light" || themeSource === "dark") {
       document.documentElement.setAttribute("data-theme", themeSource);
+      document.documentElement.classList.toggle("dark", themeSource === "dark");
     } else if (typeof shouldUseDark === "boolean") {
       document.documentElement.setAttribute("data-theme", shouldUseDark ? "dark" : "light");
+      document.documentElement.classList.toggle("dark", shouldUseDark);
     } else {
       document.documentElement.removeAttribute("data-theme");
+      document.documentElement.classList.remove("dark");
     }
+  }
+
+  function resolveServerDisplayName(rawName) {
+    const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+    if (!trimmed) return "FDBase";
+    if (/^(local fdbase|127\.0\.0\.1|localhost)/i.test(trimmed)) {
+      return t().localDefaultName;
+    }
+    return trimmed;
+  }
+
+  function humanizeCaptureError(raw) {
+    const copy = t();
+    const msg = typeof raw === "string" ? raw.trim() : raw instanceof Error ? raw.message.trim() : "";
+    if (/no active server/i.test(msg)) return copy.noWorkspace;
+    return copy.submitError;
+  }
+
+  function humanizeCaptureSuccess(raw) {
+    const copy = t();
+    const msg = typeof raw === "string" ? raw.trim() : "";
+    if (!msg || /^saved$/i.test(msg)) {
+      return activeMode === "agent" ? copy.sentOk : copy.savedOk;
+    }
+    if (/^sent$/i.test(msg)) return copy.sentOk;
+    return msg;
   }
 
   function clearToast() {
@@ -266,18 +231,8 @@
     if (typeof ctx.locale === "string" && ctx.locale) {
       isZh = ctx.locale.toLowerCase().startsWith("zh");
     }
-    const serverName =
-      typeof ctx.serverName === "string" && ctx.serverName.trim()
-        ? ctx.serverName.trim()
-        : typeof ctx.serverOrigin === "string" && ctx.serverOrigin.trim()
-          ? ctx.serverOrigin.trim()
-          : "FDBase";
-    serverLabelEl.textContent = serverName;
-    if (typeof ctx.serverOrigin === "string" && ctx.serverOrigin.trim()) {
-      serverLabelEl.setAttribute("title", ctx.serverOrigin.trim());
-    } else {
-      serverLabelEl.removeAttribute("title");
-    }
+    serverLabelEl.textContent = resolveServerDisplayName(ctx.serverName);
+    serverLabelEl.removeAttribute("title");
     const hasClip = Boolean(ctx.hasClipboardText || ctx.hasClipboardImage);
     clipboardDotEl.classList.toggle("hidden", !hasClip);
     applyLocale();
@@ -349,7 +304,6 @@
     const includeImage = Boolean(attachedImageDataUrl);
     if (!text.trim() && !includeImage) return;
 
-    const copy = t();
     submitting = true;
     clearToast();
     updateSubmitState();
@@ -364,13 +318,7 @@
         inputEl.value = "";
         attachedImageDataUrl = "";
         renderAttachment();
-        const okMsg =
-          typeof res.message === "string" && res.message.trim()
-            ? res.message.trim()
-            : activeMode === "agent"
-              ? copy.sentOk
-              : copy.savedOk;
-        showToast(okMsg, "ok");
+        showToast(humanizeCaptureSuccess(res.message), "ok");
         cancelAutoHide();
         if (activeMode === "agent") {
           hideWindow();
@@ -381,15 +329,10 @@
           }, 420);
         }
       } else {
-        const errMsg =
-          res && typeof res.error === "string" && res.error.trim()
-            ? res.error.trim()
-            : copy.submitError;
-        showToast(errMsg, "err");
+        showToast(humanizeCaptureError(res && res.error), "err");
       }
     } catch (err) {
-      const errMsg = err instanceof Error && err.message ? err.message : copy.submitError;
-      showToast(errMsg, "err");
+      showToast(humanizeCaptureError(err), "err");
     } finally {
       submitting = false;
       updateSubmitState();

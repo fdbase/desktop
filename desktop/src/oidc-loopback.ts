@@ -55,25 +55,17 @@ export type OidcLoopbackErrorKind =
   | "origin_mismatch"
   | "exchange_failed";
 
-export function renderLoopbackHtml(
-  ok: boolean,
-  acceptLanguage?: string,
-  errorKind?: OidcLoopbackErrorKind,
-): string {
+export function renderLoopbackHtml(ok: boolean, acceptLanguage?: string, errorKind?: OidcLoopbackErrorKind): string {
   const isZh = typeof acceptLanguage === "string" && acceptLanguage.toLowerCase().includes("zh");
   const title = ok ? (isZh ? "FDBase 登录成功" : "FDBase Sign-In") : isZh ? "FDBase 登录失败" : "FDBase Sign-In Failed";
   const heading = ok ? (isZh ? "已登录到 FDBase" : "Signed in to FDBase") : isZh ? "无法完成登录" : "Sign-in failed";
   const body = ok
-    ? isZh
-      ? "验证已完成。您可以关闭此标签页并返回 FDBase 桌面端。"
-      : "Authentication succeeded. You may close this tab and return to FDBase Desktop."
+    ? (isZh ? "验证已完成，可关闭此标签页并返回 FDBase 桌面端。" : "Sign-in complete. You can close this tab and return to FDBase Desktop.")
     : errorKind === "origin_mismatch" || errorKind === "invalid_origin"
-      ? isZh
-        ? "回调来源与当前目标服务器不匹配，已拒绝。"
-        : "Callback origin does not match the active server."
-      : isZh
-        ? "登录未能完成，请返回 FDBase 桌面端重试。"
-        : "Sign-in could not be completed. Return to FDBase Desktop to try again.";
+      ? (isZh ? "登录验证信息不一致，请返回 FDBase 桌面端重试。" : "Sign-in verification did not match. Return to FDBase Desktop to try again.")
+      : errorKind === "expired"
+        ? (isZh ? "本次登录链接已过期，请返回 FDBase 桌面端重新登录。" : "This sign-in link has expired. Return to FDBase Desktop to sign in again.")
+        : (isZh ? "登录未能完成，请返回 FDBase 桌面端重试。" : "Sign-in could not be completed. Return to FDBase Desktop to try again.");
 
   return `<!doctype html><html lang="${isZh ? "zh-CN" : "en"}"><head><meta charset="utf-8"><title>${title}</title>` +
     `<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#fff;color:#09090b;}@media(prefers-color-scheme:dark){body{background:#0a0a0b;color:#fafafa;}.card{background:#121215;border-color:#242428;}}.card{max-width:380px;padding:24px;border:1px solid #e6e6e8;border-radius:12px;background:#fafafa;text-align:center;}h1{margin:0 0 8px;font-size:18px;}p{margin:0;font-size:13px;opacity:.78;}</style>` +
