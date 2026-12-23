@@ -4,12 +4,12 @@
 import type {
   AddServerInput, AddWatchFolderShellInput, AddWatchFolderShellResult, AllowedRootsSnapshot,
   ChromeActionInput, ChromeStateIPC, CompanionConfigIPC, CompanionPolicyMode, CompanionSyncResult,
-  ContextBridgeLike, DesktopAppInfo, DesktopAppPreferences, DesktopAppPreferencesPatch,
+  ContextBridgeLike, DesktopAppInfo, DesktopAppPreferences, DesktopAppPreferencesPatch, DesktopUpdateState,
   DiagnosticsSnapshotIPC, FileCacheStats, IpcRendererLike, LocalCapabilities, LocalCapabilitiesPatch,
   LocalIntelligenceDiscoveryResult, OfflineShellState, PendingPairState, ProbeServerOptions,
   SelectAllowedRootResult, ServerCapabilitiesIPC, ServerCertInspectionResult, ServerComputeSummaryIPC,
-  ServerProbeResult, ServerSummary, ShellRouteEventIPC, UpdateServerInput, WatchFolderConfig,
-  WatchFolderSyncResult,
+  ServerProbeResult, ServerSummary, ShellRouteEventIPC, UpdateCheckOptions, UpdateInstallResult,
+  UpdateServerInput, WatchFolderConfig, WatchFolderSyncResult,
 } from "./ipc-types.js";
 
 export const SHELL_IPC_CHANNELS = Object.freeze({
@@ -58,8 +58,13 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   CHROME_ACTION: "fdbase:shell:chrome:action",
   GET_CHROME_STATE: "fdbase:shell:chrome:state",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
+  UPDATE_CHECK: "fdbase:update:check",
+  UPDATE_DOWNLOAD: "fdbase:update:download",
+  UPDATE_INSTALL: "fdbase:update:install",
+  GET_UPDATE_STATE: "fdbase:update:state",
   EVENT_CHROME_STATE: "fdbase:event:chrome-state",
   EVENT_SHELL_ROUTE: "fdbase:event:shell-route",
+  EVENT_UPDATE_STATE: "fdbase:event:update-state",
 } as const);
 
 export interface FDBaseShellBridge {
@@ -110,6 +115,11 @@ export interface FDBaseShellBridge {
   readonly onChromeState: (listener: (state: ChromeStateIPC) => void) => () => void;
   readonly onShellRoute: (listener: (route: ShellRouteEventIPC) => void) => () => void;
   readonly openExternal: (url: string) => Promise<boolean>;
+  readonly getUpdateState: () => Promise<DesktopUpdateState>;
+  readonly checkForUpdates: (opts?: UpdateCheckOptions) => Promise<DesktopUpdateState>;
+  readonly downloadUpdate: () => Promise<DesktopUpdateState>;
+  readonly installUpdate: () => Promise<UpdateInstallResult>;
+  readonly onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
 }
 
 const reqStr = (v: unknown, n: string): string => {
@@ -173,6 +183,11 @@ export function createShellPreloadBridge(ipc: IpcRendererLike): FDBaseShellBridg
     onChromeState: (fn) => sub(C.EVENT_CHROME_STATE, "serverTitle", fn),
     onShellRoute: (fn) => sub(C.EVENT_SHELL_ROUTE, "path", fn),
     openExternal: (u) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
+    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<DesktopUpdateState>,
+    checkForUpdates: (o) => ipc.invoke(C.UPDATE_CHECK, o) as Promise<DesktopUpdateState>,
+    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<DesktopUpdateState>,
+    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<UpdateInstallResult>,
+    onUpdateState: (fn) => sub(C.EVENT_UPDATE_STATE, "status", fn),
   });
 }
 

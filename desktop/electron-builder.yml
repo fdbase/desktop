@@ -30,6 +30,12 @@ asarUnpack:
   - build/icon.png
 afterPack: scripts/after-pack.mjs
 
+publish:
+  - provider: github
+    owner: realchendahuang
+    repo: fdbase
+    releaseType: release
+
 protocols:
   - name: FDBase Global Resource Link
     schemes:

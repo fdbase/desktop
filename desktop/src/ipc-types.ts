@@ -53,10 +53,26 @@ export interface ServerMetaIPC {
   readonly envColor?: ServerEnvColor; readonly trustLevel: ServerTrustLevel; readonly hasPinnedCert: boolean;
 }
 
+export type VersionSkewStatus = "compatible" | "soft_update_recommended" | "hard_blocked";
+export type DesktopUpdateStatus = "idle" | "disabled" | "checking" | "available" | "not_available" | "downloading" | "downloaded" | "deferred_recording" | "installing" | "error";
+export interface DesktopUpdateState {
+  readonly status: DesktopUpdateStatus; readonly currentVersion: string; readonly availableVersion?: string;
+  readonly releaseDate?: string; readonly releaseNotes?: string; readonly progressPercent?: number;
+  readonly bytesPerSecond?: number; readonly transferredBytes?: number; readonly totalBytes?: number;
+  readonly feedUrl?: string; readonly feedSource: "default" | "server" | "custom";
+  readonly autoUpdateEnabled: boolean; readonly offlineMode: boolean; readonly deferredByRecording: boolean;
+  readonly lastCheckedAt?: string; readonly error?: string;
+}
+export interface UpdateCheckOptions { readonly feedUrl?: string; }
+export interface UpdateInstallResult { readonly ok: boolean; readonly deferred?: boolean; readonly reason?: string; }
+
 export interface ProbeServerOptions { readonly pinnedCertSpkiSha256?: string; readonly force?: boolean; readonly timeoutMs?: number; }
 export interface ServerProbeResult {
-  readonly ok: boolean; readonly url: string; readonly status?: number; readonly latencyMs: number;
-  readonly brandName?: string; readonly serverVersion?: string; readonly error?: string; readonly certError?: boolean;
+  readonly ok: boolean; readonly reachable?: boolean; readonly healthy?: boolean;
+  readonly url: string; readonly status?: number; readonly latencyMs: number;
+  readonly brandName?: string; readonly version?: string; readonly serverVersion?: string;
+  readonly minDesktopVersion?: string; readonly hardBlockBelow?: string; readonly desktopUpdateFeedUrl?: string;
+  readonly versionSkew?: VersionSkewStatus; readonly error?: string; readonly errorCode?: string; readonly certError?: boolean;
 }
 
 export interface ServerCertInspectionResult {
@@ -160,6 +176,7 @@ export interface OidcLoginResult { readonly ok: boolean; readonly error?: string
 export interface DesktopAppPreferences {
   readonly launchAtLogin: boolean; readonly minimizeToTray: boolean; readonly themeSource?: ThemeSourcePreference;
   readonly showTopChrome?: boolean; readonly quickCaptureEnabled?: boolean; readonly notificationsEnabled?: boolean;
+  readonly autoUpdateEnabled?: boolean; readonly offlineMode?: boolean; readonly customUpdateFeedUrl?: string;
 }
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
 

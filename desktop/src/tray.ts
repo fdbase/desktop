@@ -1,144 +1,94 @@
 import type { MenuItemConstructorOptions, NativeImage, Tray } from "electron";
-import type { ComputeNodeSnapshot, ServerSummary } from "./ipc-types.js";
+import type { ComputeNodeSnapshot, DesktopUpdateState, ServerSummary } from "./ipc-types.js";
 
 export interface TrayMenuState {
-  readonly brandName: string;
-  readonly servers: readonly ServerSummary[];
-  readonly activeServerId: string | null;
-  readonly computeNode: ComputeNodeSnapshot;
-  readonly locale?: string;
+  readonly brandName: string; readonly servers: readonly ServerSummary[]; readonly activeServerId: string | null;
+  readonly computeNode: ComputeNodeSnapshot; readonly updateState?: DesktopUpdateState; readonly locale?: string;
 }
-
 export interface TrayMenuActions {
-  readonly onOpenWorkbench: () => void;
-  readonly onOpenQuickCapture?: () => void;
-  readonly onStartMeetingRecording?: () => void;
-  readonly onOpenServerLauncher?: () => void;
-  readonly onOpenPreferences?: () => void;
-  readonly onSwitchServer: (serverId: string) => void;
-  readonly onToggleComputeNode: (enable: boolean) => void;
-  readonly onQuit: () => void;
+  readonly onOpenWorkbench: () => void; readonly onOpenQuickCapture?: () => void;
+  readonly onStartMeetingRecording?: () => void; readonly onOpenServerLauncher?: () => void;
+  readonly onOpenPreferences?: () => void; readonly onCheckForUpdates?: () => void;
+  readonly onInstallUpdate?: () => void; readonly onSwitchServer: (serverId: string) => void;
+  readonly onToggleComputeNode: (enable: boolean) => void; readonly onQuit: () => void;
 }
+export interface NativeImageLike { isEmpty(): boolean; setTemplateImage?(option: boolean): void; }
+export interface MenuLike { readonly items?: unknown[]; }
+export interface TrayLike { setToolTip(toolTip: string): void; setContextMenu(menu: MenuLike | null): void; on(event: "click" | "double-click", listener: () => void): unknown; destroy(): void; }
+export interface MenuApiLike { buildFromTemplate(template: MenuItemConstructorOptions[]): MenuLike; }
 
-export interface NativeImageLike {
-  isEmpty(): boolean;
-  setTemplateImage?(option: boolean): void;
-}
-
-export interface MenuLike {
-  readonly items?: unknown[];
-}
-
-export interface TrayLike {
-  setToolTip(toolTip: string): void;
-  setContextMenu(menu: MenuLike | null): void;
-  on(event: "click" | "double-click", listener: () => void): unknown;
-  destroy(): void;
-}
-
-export interface MenuApiLike {
-  buildFromTemplate(template: MenuItemConstructorOptions[]): MenuLike;
-}
-
-export function buildTrayMenuTemplate(
-  state: TrayMenuState,
-  actions: TrayMenuActions,
-): MenuItemConstructorOptions[] {
+export function buildTrayMenuTemplate(state: TrayMenuState, actions: TrayMenuActions): MenuItemConstructorOptions[] {
   const isZh = (state.locale || "").toLowerCase().startsWith("zh");
   const active = state.servers.find((s) => s.id === state.activeServerId) ?? null;
   const brand = active?.brandName || state.brandName || "FDBase";
   const serverLabel = active ? `${brand} · ${active.alias || active.name}` : brand;
 
-  const serverSubmenu: MenuItemConstructorOptions[] =
-    state.servers.length > 0
-      ? state.servers.map((srv) => ({
-          id: `server:${srv.id}`,
-          label: `${srv.alias || srv.name} (${srv.url})`,
-          type: "radio" as const,
-          checked: srv.id === state.activeServerId,
-          click: () => actions.onSwitchServer(srv.id),
-        }))
-      : [{ id: "server:empty", label: isZh ? "尚未配置服务器" : "No servers configured", enabled: false }];
-
+  const serverSubmenu: MenuItemConstructorOptions[] = state.servers.length > 0
+    ? state.servers.map((srv) => ({
+        id: `server:${srv.id}`, label: `${srv.alias || srv.name} (${srv.url})`,
+        type: "radio" as const, checked: srv.id === state.activeServerId, click: () => actions.onSwitchServer(srv.id),
+      }))
+    : [{ id: "server:empty", label: isZh ? "尚未配置服务器" : "No servers configured", enabled: false }];
   if (actions.onOpenServerLauncher) {
-    serverSubmenu.push(
-      { type: "separator" },
-      {
-        id: "server:manage",
-        label: isZh ? "连接服务器…" : "Connect Server…",
-        click: () => actions.onOpenServerLauncher?.(),
-      },
-    );
+    serverSubmenu.push({ type: "separator" }, { id: "server:manage", label: isZh ? "连接服务器…" : "Connect Server…", click: () => actions.onOpenServerLauncher?.() });
   }
 
   const running = state.computeNode.enabled;
   const computeText = running
-    ? isZh
-      ? `本机算力节点：${state.computeNode.state}（${state.computeNode.activeSlots}/${state.computeNode.maxSlots}）`
-      : `Local Compute Node: ${state.computeNode.state} (${state.computeNode.activeSlots}/${state.computeNode.maxSlots})`
-    : isZh
-      ? "本机算力节点：已暂停"
-      : "Local Compute Node: paused";
+    ? (isZh ? `本机算力节点：${state.computeNode.state}（${state.computeNode.activeSlots}/${state.computeNode.maxSlots}）` : `Local Compute Node: ${state.computeNode.state} (${state.computeNode.activeSlots}/${state.computeNode.maxSlots})`)
+    : (isZh ? "本机算力节点：已暂停" : "Local Compute Node: paused");
+
+  const upd = state.updateState;
+  const updVer = upd?.availableVersion ? `v${upd.availableVersion.replace(/^v/i, "")}` : "";
+  const updateItem: MenuItemConstructorOptions | null =
+    upd?.status === "downloaded" && actions.onInstallUpdate
+      ? { id: "install-update", label: (isZh ? `重启并安装 ${updVer}` : `Restart to Install ${updVer}`).trim(), click: () => actions.onInstallUpdate?.() }
+      : upd?.status === "deferred_recording"
+        ? { id: "install-update", label: isZh ? `更新就绪（录音中暂缓 ${updVer}）` : `Update Ready (Deferred: Recording ${updVer})`, enabled: false }
+        : upd?.status === "downloading"
+          ? { id: "check-updates", label: isZh ? `正在下载更新 (${Math.round(upd.progressPercent ?? 0)}%)…` : `Downloading Update (${Math.round(upd.progressPercent ?? 0)}%)…`, enabled: false }
+          : upd?.status === "checking"
+            ? { id: "check-updates", label: isZh ? "正在检查更新…" : "Checking for Updates…", enabled: false }
+            : actions.onCheckForUpdates
+              ? { id: "check-updates", label: isZh ? "检查更新…" : "Check for Updates…", click: () => actions.onCheckForUpdates?.() }
+              : null;
 
   return [
     { id: "header", label: serverLabel, enabled: false },
     { type: "separator" },
     { id: "open-workbench", label: isZh ? "打开工作台" : "Open Workbench", click: () => actions.onOpenWorkbench() },
-    ...(actions.onOpenQuickCapture
-      ? [{ id: "quick-capture", label: isZh ? "快速速记 (⌥Space)" : "Quick Capture (⌥Space)", click: () => actions.onOpenQuickCapture?.() }]
-      : []),
-    ...(actions.onStartMeetingRecording
-      ? [{ id: "start-meeting-recording", label: isZh ? "开始会议录音" : "Start Meeting Recording", click: () => actions.onStartMeetingRecording?.() }]
-      : []),
+    ...(actions.onOpenQuickCapture ? [{ id: "quick-capture", label: isZh ? "快速速记 (⌥Space)" : "Quick Capture (⌥Space)", click: () => actions.onOpenQuickCapture?.() }] : []),
+    ...(actions.onStartMeetingRecording ? [{ id: "start-meeting-recording", label: isZh ? "开始会议录音" : "Start Meeting Recording", click: () => actions.onStartMeetingRecording?.() }] : []),
     { id: "switch-server", label: isZh ? "切换服务器" : "Switch Server", type: "submenu", submenu: serverSubmenu },
-    ...(actions.onOpenServerLauncher
-      ? [{ id: "connect-server", label: isZh ? "连接新服务器…" : "Connect New Server…", click: () => actions.onOpenServerLauncher?.() }]
-      : []),
+    ...(actions.onOpenServerLauncher ? [{ id: "connect-server", label: isZh ? "连接新服务器…" : "Connect New Server…", click: () => actions.onOpenServerLauncher?.() }] : []),
     { type: "separator" },
     { id: "compute-status", label: computeText, enabled: false },
-    {
-      id: "compute-toggle",
-      label: running
-        ? isZh ? "暂停本机算力节点" : "Pause Local Compute Node"
-        : isZh ? "启动本机算力节点" : "Start Local Compute Node",
-      click: () => actions.onToggleComputeNode(!running),
-    },
-    ...(actions.onOpenPreferences
-      ? [
-          { type: "separator" as const },
-          { id: "open-preferences", label: isZh ? "偏好设置…" : "Preferences…", click: () => actions.onOpenPreferences?.() },
-        ]
-      : []),
+    { id: "compute-toggle", label: running ? (isZh ? "暂停本机算力节点" : "Pause Local Compute Node") : (isZh ? "启动本机算力节点" : "Start Local Compute Node"), click: () => actions.onToggleComputeNode(!running) },
+    ...(actions.onOpenPreferences || updateItem ? [
+      { type: "separator" as const },
+      ...(actions.onOpenPreferences ? [{ id: "open-preferences", label: isZh ? "偏好设置…" : "Preferences…", click: () => actions.onOpenPreferences?.() }] : []),
+      ...(updateItem ? [updateItem] : []),
+    ] : []),
     { type: "separator" },
     { id: "quit", label: isZh ? `退出 ${brand}` : `Quit ${brand}`, click: () => actions.onQuit() },
   ];
 }
 
 export interface TrayRuntimeDeps {
-  readonly TrayClass: new (image: unknown) => Tray | TrayLike;
-  readonly MenuApi: MenuApiLike;
-  readonly createIcon: () => NativeImage | NativeImageLike | string;
-  readonly platform?: NodeJS.Platform;
+  readonly TrayClass: new (image: unknown) => Tray | TrayLike; readonly MenuApi: MenuApiLike;
+  readonly createIcon: () => NativeImage | NativeImageLike | string; readonly platform?: NodeJS.Platform;
 }
 
 export class DesktopTrayController {
   private readonly deps: TrayRuntimeDeps;
   private readonly actions: TrayMenuActions;
   private tray: TrayLike | null = null;
-
-  constructor(deps: TrayRuntimeDeps, actions: TrayMenuActions) {
-    this.deps = deps;
-    this.actions = actions;
-  }
+  constructor(deps: TrayRuntimeDeps, actions: TrayMenuActions) { this.deps = deps; this.actions = actions; }
 
   init(initialState: TrayMenuState): void {
-    if (this.tray) {
-      this.update(initialState);
-      return;
-    }
+    if (this.tray) { this.update(initialState); return; }
     this.tray = new this.deps.TrayClass(this.deps.createIcon());
-    const platform = this.deps.platform ?? process.platform;
-    if (platform !== "darwin") {
+    if ((this.deps.platform ?? process.platform) !== "darwin") {
       this.tray.on("click", () => this.actions.onOpenWorkbench());
       this.tray.on("double-click", () => this.actions.onOpenWorkbench());
     }
@@ -154,8 +104,5 @@ export class DesktopTrayController {
     this.tray.setContextMenu(this.deps.MenuApi.buildFromTemplate(buildTrayMenuTemplate(state, this.actions)));
   }
 
-  destroy(): void {
-    this.tray?.destroy();
-    this.tray = null;
-  }
+  destroy(): void { this.tray?.destroy(); this.tray = null; }
 }

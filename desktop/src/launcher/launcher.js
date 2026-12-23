@@ -56,6 +56,32 @@
       retryAction: "重试",
       clearAction: "清空",
       upgradeRequired: "桌面端版本过低，请升级后再连接",
+      upgradeRecommended: "建议升级桌面端以获得完整兼容体验",
+      hardBlockedTitle: "需要升级桌面端",
+      hardBlockedDesc: "当前桌面端版本低于此服务器的强制最低兼容版本，请升级后再连接。",
+      updateNowCta: "一键检查并更新",
+      downloadUpdateCta: "下载更新",
+      installUpdateCta: "重启并安装",
+      openDownloadPage: "前往下载页",
+      sectionUpdates: "桌面端更新",
+      autoUpdateToggle: "允许自动检查更新",
+      autoUpdateDesc: "自动检查并拉取 FDBase 桌面端及 fdbase-edge 差分更新",
+      offlineModeToggle: "离线 / 气隙模式",
+      offlineModeDesc: "禁止访问任何公网更新源，适用于内网或涉密环境",
+      checkForUpdatesBtn: "检查更新",
+      updateStatusIdle: "当前已是最新或尚未检查",
+      updateStatusChecking: "正在检查更新…",
+      updateStatusAvailable: "发现新版本",
+      updateStatusNotAvailable: "当前已是最新版本",
+      updateStatusDownloading: "正在下载更新",
+      updateStatusDownloaded: "更新已下载完成，可立即重启安装",
+      updateStatusDeferredRecording: "会议录音进行中，录音结束后即可一键重启安装",
+      updateStatusInstalling: "正在关闭本机边车并安装更新…",
+      updateStatusDisabled: "已关闭自动更新（离线或手动禁用）",
+      updateStatusError: "检查更新失败",
+      feedSourceServer: "企业服务端内网源",
+      feedSourceCustom: "自定义更新源",
+      feedSourceDefault: "官方发布源",
       certCardTitle: "发现未受信任的 TLS 证书",
       certCardDesc: "请与管理员核对以下 SPKI SHA-256 指纹。确认信任后，客户端将仅对此服务器主机钉扎该证书。",
       certHost: "主机",
@@ -298,6 +324,32 @@
       retryAction: "Retry",
       clearAction: "Clear",
       upgradeRequired: "Desktop upgrade required by this server",
+      upgradeRecommended: "Desktop update recommended for full compatibility",
+      hardBlockedTitle: "Desktop Update Required",
+      hardBlockedDesc: "This desktop version is below the server's required minimum. Update Desktop before connecting.",
+      updateNowCta: "Check & Update Now",
+      downloadUpdateCta: "Download Update",
+      installUpdateCta: "Restart to Install",
+      openDownloadPage: "Open Download Page",
+      sectionUpdates: "Desktop Updates",
+      autoUpdateToggle: "Automatically check for updates",
+      autoUpdateDesc: "Check and download incremental updates for FDBase Desktop and fdbase-edge",
+      offlineModeToggle: "Offline / Air-gapped Mode",
+      offlineModeDesc: "Disable all public update checks for air-gapped or private networks",
+      checkForUpdatesBtn: "Check for Updates",
+      updateStatusIdle: "Ready to check for updates",
+      updateStatusChecking: "Checking for updates…",
+      updateStatusAvailable: "Update available",
+      updateStatusNotAvailable: "You're up to date",
+      updateStatusDownloading: "Downloading update",
+      updateStatusDownloaded: "Update ready to install",
+      updateStatusDeferredRecording: "Recording in progress — install will unlock once recording stops",
+      updateStatusInstalling: "Shutting down sidecar and installing update…",
+      updateStatusDisabled: "Automatic updates disabled (offline or preference)",
+      updateStatusError: "Update check failed",
+      feedSourceServer: "Enterprise Server Feed",
+      feedSourceCustom: "Custom Feed",
+      feedSourceDefault: "Official Release Feed",
       certCardTitle: "Untrusted TLS Certificate",
       certCardDesc: "Verify this SPKI SHA-256 fingerprint with your administrator. Trusting pins this certificate strictly to this host.",
       certHost: "Host",
@@ -660,6 +712,81 @@
   let selectedCapServerId = null;
   let currentThemeSource = "system";
   let cachedAppInfo = null;
+  let cachedUpdateState = null;
+  let hardBlockedProbe = null;
+  let updateStatusSubEl = null;
+  let updateActionBtnEl = null;
+
+  function isHardBlockedSkew(skew) {
+    return skew === "hard_blocked" || skew === "upgrade_required";
+  }
+
+  function isSoftSkew(skew) {
+    return skew === "soft_update_recommended" || skew === "upgrade_recommended";
+  }
+
+  function formatUpdateStatusText(st) {
+    const t = tr();
+    if (!st) return t.updateStatusIdle;
+    const ver = st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
+    const feedTag =
+      st.feedSource === "server"
+        ? ` · ${t.feedSourceServer}`
+        : st.feedSource === "custom"
+          ? ` · ${t.feedSourceCustom}`
+          : "";
+    switch (st.status) {
+      case "checking":
+        return `${t.updateStatusChecking}${feedTag}`;
+      case "available":
+        return `${t.updateStatusAvailable}${ver}${feedTag}`;
+      case "not_available":
+        return `${t.updateStatusNotAvailable} (v${st.currentVersion})${feedTag}`;
+      case "downloading":
+        return `${t.updateStatusDownloading}${ver} (${Math.round(st.progressPercent || 0)}%)…`;
+      case "downloaded":
+        return `${t.updateStatusDownloaded}${ver}`;
+      case "deferred_recording":
+        return `${t.updateStatusDeferredRecording}${ver}`;
+      case "installing":
+        return t.updateStatusInstalling;
+      case "disabled":
+        return t.updateStatusDisabled;
+      case "error":
+        return `${t.updateStatusError}${st.error ? `: ${st.error}` : ""}`;
+      default:
+        return `${t.updateStatusIdle}${feedTag}`;
+    }
+  }
+
+  function syncUpdateRowDom() {
+    if (!updateStatusSubEl || !updateActionBtnEl || !cachedUpdateState) return;
+    const t = tr();
+    const st = cachedUpdateState;
+    updateStatusSubEl.textContent = formatUpdateStatusText(st);
+    const ver = st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
+    if (st.status === "downloaded") {
+      updateActionBtnEl.textContent = `${t.installUpdateCta}${ver}`;
+      updateActionBtnEl.className = "compact primary";
+      updateActionBtnEl.disabled = false;
+    } else if (st.status === "deferred_recording") {
+      updateActionBtnEl.textContent = `${t.installUpdateCta}${ver}`;
+      updateActionBtnEl.className = "compact";
+      updateActionBtnEl.disabled = true;
+    } else if (st.status === "available") {
+      updateActionBtnEl.textContent = `${t.downloadUpdateCta}${ver}`;
+      updateActionBtnEl.className = "compact primary";
+      updateActionBtnEl.disabled = false;
+    } else if (st.status === "checking" || st.status === "downloading" || st.status === "installing") {
+      updateActionBtnEl.textContent = st.status === "downloading" ? `${Math.round(st.progressPercent || 0)}%` : t.updateStatusChecking;
+      updateActionBtnEl.className = "compact";
+      updateActionBtnEl.disabled = true;
+    } else {
+      updateActionBtnEl.textContent = t.checkForUpdatesBtn;
+      updateActionBtnEl.className = "compact";
+      updateActionBtnEl.disabled = st.status === "disabled";
+    }
+  }
   let imeComposing = false;
 
   let pairCountdownTimer = null;
@@ -1123,8 +1250,96 @@
   }
 
   function clearDiagnosticCard() {
+    hardBlockedProbe = null;
     probeDiagnostic.textContent = "";
     probeDiagnostic.classList.add("hidden");
+  }
+
+  function renderHardBlockedCard(probe) {
+    const t = tr();
+    hardBlockedProbe = probe;
+    probeDiagnostic.textContent = "";
+    probeDiagnostic.classList.remove("hidden");
+
+    const card = document.createElement("div");
+    card.className = "diag-card";
+
+    const head = document.createElement("div");
+    head.className = "diag-head";
+    const dot = document.createElement("span");
+    dot.className = "dot err";
+    const title = document.createElement("span");
+    title.textContent = t.hardBlockedTitle;
+    head.appendChild(dot);
+    head.appendChild(title);
+    card.appendChild(head);
+
+    const curVer = cachedAppInfo && cachedAppInfo.version ? `v${cachedAppInfo.version}` : "";
+    const reqVer = probe.hardBlockBelow || probe.minDesktopVersion || "";
+    const body = document.createElement("p");
+    body.className = "diag-body";
+    body.textContent = `${t.hardBlockedDesc}${curVer || reqVer ? ` (${curVer ? `${curVer} → ` : ""}>= v${String(reqVer).replace(/^v/i, "")})` : ""}`;
+    card.appendChild(body);
+
+    const st = cachedUpdateState;
+    if (st && st.status && st.status !== "idle") {
+      const statusP = document.createElement("p");
+      statusP.className = "diag-body";
+      statusP.textContent = formatUpdateStatusText(st);
+      card.appendChild(statusP);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "diag-actions";
+
+    if (shellApi && typeof shellApi.checkForUpdates === "function") {
+      const ctaBtn = document.createElement("button");
+      ctaBtn.type = "button";
+      ctaBtn.className = "compact primary";
+      const ver = st && st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
+      if (st && st.status === "downloaded") {
+        ctaBtn.textContent = `${t.installUpdateCta}${ver}`;
+        ctaBtn.addEventListener("click", () => void shellApi.installUpdate());
+      } else if (st && st.status === "deferred_recording") {
+        ctaBtn.textContent = `${t.installUpdateCta}${ver}`;
+        ctaBtn.disabled = true;
+      } else if (st && st.status === "available") {
+        ctaBtn.textContent = `${t.downloadUpdateCta}${ver}`;
+        ctaBtn.addEventListener("click", () => void shellApi.downloadUpdate());
+      } else if (st && (st.status === "checking" || st.status === "downloading" || st.status === "installing")) {
+        ctaBtn.textContent = st.status === "downloading" ? `${t.updateStatusDownloading} (${Math.round(st.progressPercent || 0)}%)…` : t.updateStatusChecking;
+        ctaBtn.disabled = true;
+      } else {
+        ctaBtn.textContent = t.updateNowCta;
+        ctaBtn.addEventListener("click", async () => {
+          const next = await shellApi.checkForUpdates(probe.desktopUpdateFeedUrl ? { feedUrl: probe.desktopUpdateFeedUrl } : undefined);
+          if (next && next.status === "available" && typeof shellApi.downloadUpdate === "function") {
+            await shellApi.downloadUpdate();
+          }
+        });
+      }
+      bar.appendChild(ctaBtn);
+    }
+
+    if (shellApi && typeof shellApi.openExternal === "function") {
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "compact";
+      dlBtn.textContent = t.openDownloadPage;
+      const dlUrl = probe.desktopUpdateFeedUrl || "https://github.com/realchendahuang/fdbase/releases";
+      dlBtn.addEventListener("click", () => void shellApi.openExternal(dlUrl));
+      bar.appendChild(dlBtn);
+    }
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "compact";
+    clearBtn.textContent = t.clearAction;
+    clearBtn.addEventListener("click", () => clearDiagnosticCard());
+    bar.appendChild(clearBtn);
+
+    card.appendChild(bar);
+    probeDiagnostic.appendChild(card);
   }
 
   function renderErrorDiagnosticCard(message, actions) {
@@ -1269,13 +1484,11 @@
           setProbeState("err", formatProbeDiagnostic(pinnedProbe));
           return;
         }
-        if (pinnedProbe.versionSkew === "upgrade_required") {
+        if (isHardBlockedSkew(pinnedProbe.versionSkew)) {
           trustBtn.disabled = false;
           trustBtn.textContent = tr().trustAndPin;
-          setProbeState(
-            "err",
-            `${tr().upgradeRequired}${pinnedProbe.minDesktopVersion ? ` (>= ${pinnedProbe.minDesktopVersion})` : ""}`,
-          );
+          setProbeState("", "");
+          renderHardBlockedCard(pinnedProbe);
           return;
         }
         const existing = savedServers.find((s) => s.url === pinnedProbe.url);
@@ -1623,18 +1836,18 @@
       if (seq !== probeSeq) return res;
       lastProbe = res;
       if (res && res.reachable && res.healthy) {
-        if (res.versionSkew === "upgrade_required") {
+        if (isHardBlockedSkew(res.versionSkew)) {
           setProbeState("", "");
-          renderErrorDiagnosticCard(
-            `${t.upgradeRequired}${res.minDesktopVersion ? ` (>= ${res.minDesktopVersion})` : ""}`,
-            [{ label: t.clearAction, onClick: () => clearDiagnosticCard() }],
-          );
+          renderHardBlockedCard(res);
           return res;
         }
         const parts = [res.brandName || deriveName(res.url, res)];
-        if (res.version) parts.push(res.version);
+        if (res.serverVersion || res.version) parts.push(res.serverVersion || res.version);
         parts.push(`${res.latencyMs}ms`);
-        setProbeState(res.versionSkew === "upgrade_recommended" ? "warn" : "ok", parts.join(" · "));
+        if (isSoftSkew(res.versionSkew)) {
+          parts.push(`${t.upgradeRecommended}${res.minDesktopVersion ? ` (>= v${String(res.minDesktopVersion).replace(/^v/i, "")})` : ""}`);
+        }
+        setProbeState(isSoftSkew(res.versionSkew) ? "warn" : "ok", parts.join(" · "));
         return res;
       }
 
@@ -1742,7 +1955,8 @@
       if (!probe || !probe.reachable || !probe.healthy) {
         return;
       }
-      if (probe.versionSkew === "upgrade_required") {
+      if (isHardBlockedSkew(probe.versionSkew)) {
+        renderHardBlockedCard(probe);
         return;
       }
 
@@ -3796,6 +4010,84 @@
     scGrp.appendChild(scGrid);
     panel.appendChild(scGrp);
 
+    // 3b. Desktop Updates
+    if (typeof shellApi.getUpdateState === "function") {
+      const updTitle = document.createElement("div");
+      updTitle.className = "group-title";
+      updTitle.textContent = t.sectionUpdates;
+      panel.appendChild(updTitle);
+
+      const updGrp = document.createElement("div");
+      updGrp.className = "settings-group";
+
+      updGrp.appendChild(
+        createSettingsToggleRow(
+          t.autoUpdateToggle,
+          t.autoUpdateDesc,
+          prefs.autoUpdateEnabled !== false,
+          async (nextVal) => {
+            await shellApi.setAppPreferences({ autoUpdateEnabled: nextVal });
+            cachedUpdateState = await shellApi.getUpdateState().catch(() => cachedUpdateState);
+            syncUpdateRowDom();
+            showToast(tr().saved, { kind: "ok" });
+          },
+        ).row,
+      );
+      updGrp.appendChild(
+        createSettingsToggleRow(
+          t.offlineModeToggle,
+          t.offlineModeDesc,
+          Boolean(prefs.offlineMode),
+          async (nextVal) => {
+            await shellApi.setAppPreferences({ offlineMode: nextVal });
+            cachedUpdateState = await shellApi.getUpdateState().catch(() => cachedUpdateState);
+            syncUpdateRowDom();
+            showToast(tr().saved, { kind: "ok" });
+          },
+        ).row,
+      );
+
+      cachedUpdateState = await shellApi.getUpdateState().catch(() => cachedUpdateState);
+      const updRow = document.createElement("div");
+      updRow.className = "settings-row";
+      const updCopy = document.createElement("div");
+      updCopy.className = "row-copy";
+      const updLbl = document.createElement("div");
+      updLbl.className = "row-label";
+      updLbl.textContent = `${t.version}${appInfo ? ` v${appInfo.version}` : ""}`;
+      const updSub = document.createElement("div");
+      updSub.className = "row-sub";
+      updateStatusSubEl = updSub;
+      updCopy.appendChild(updLbl);
+      updCopy.appendChild(updSub);
+
+      const updBtn = document.createElement("button");
+      updBtn.type = "button";
+      updBtn.className = "compact";
+      updateActionBtnEl = updBtn;
+      updBtn.addEventListener("click", async () => {
+        const st = cachedUpdateState;
+        try {
+          if (st && st.status === "downloaded") {
+            const res = await shellApi.installUpdate();
+            if (res && res.deferred) showToast(tr().updateStatusDeferredRecording, { kind: "warn" });
+          } else if (st && st.status === "available") {
+            await shellApi.downloadUpdate();
+          } else {
+            await shellApi.checkForUpdates();
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        }
+      });
+      syncUpdateRowDom();
+
+      updRow.appendChild(updCopy);
+      updRow.appendChild(updBtn);
+      updGrp.appendChild(updRow);
+      panel.appendChild(updGrp);
+    }
+
     // 4. Device & Diagnostics
     const aboutTitle = document.createElement("div");
     aboutTitle.className = "group-title";
@@ -4178,6 +4470,16 @@
     if (imeComposing) return;
     void connectTarget(urlInput.value, lastProbe);
   });
+
+  if (shellApi && typeof shellApi.onUpdateState === "function") {
+    shellApi.onUpdateState((nextState) => {
+      cachedUpdateState = nextState;
+      syncUpdateRowDom();
+      if (hardBlockedProbe && currentView === "launcher") {
+        renderHardBlockedCard(hardBlockedProbe);
+      }
+    });
+  }
 
   // Subscribe to flash-free main-process route events
   if (shellApi && typeof shellApi.onShellRoute === "function") {

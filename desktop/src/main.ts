@@ -23,7 +23,7 @@ import {
   type AllowedRootsSnapshot, type BindNodeCredentialsInput, type CacheOpenFileInput,
   type CacheOpenFileResult, type ChromeActionInput, type ChromeStateIPC, type CompanionConfigIPC,
   type CompanionPolicyMode, type CompanionSyncInput, type ComputeNodeSnapshot,
-  type DesktopAppInfo, type DesktopAppPreferences, type DesktopAppPreferencesPatch,
+  type DesktopAppInfo, type DesktopAppPreferences, type DesktopAppPreferencesPatch, type DesktopUpdateState,
   type FileCacheStats, type IpcMainInvokeEventLike, type LocalCapabilities,
   type LocalCapabilitiesPatch, type LocalPermissionResponseInput, type LocalRunEvent,
   type LocalRunStartInput, type NativeRecordingStartInput, type NodeBindingStatus,
@@ -32,7 +32,8 @@ import {
   type QuickCaptureSubmitInput, type QuickCaptureSubmitResult, type RecordingLevelFrame,
   type SelectAllowedRootResult, type ServerCapabilitiesIPC, type ServerComputeSummaryIPC,
   type ServerMetaIPC, type ServerProbeResult, type ServerSummary, type ShellRoutePath,
-  type ThemeSourcePreference, type UpdateServerInput,
+  type ThemeSourcePreference, type UpdateCheckOptions, type UpdateInstallResult, type UpdateServerInput,
+  type VersionSkewStatus,
 } from "./ipc-types.js";
 import { DesktopOidcLoopbackManager } from "./oidc-loopback.js";
 import { QUICK_CAPTURE_IPC_CHANNELS } from "./preload-quick-capture.js";
@@ -51,66 +52,74 @@ const TOP_CHROME_HEIGHT = 36;
 const QUICK_CAPTURE_ACCELERATOR = "Alt+Space";
 const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
 const ALLOWED_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write", "media"]);
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".json": "application/json; charset=utf-8",
-};
+const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json; charset=utf-8" };
 
 export const resolveWindowBackgroundColor = (dark = false): string => (dark ? TONE_WINDOW_BG_DARK : TONE_WINDOW_BG_LIGHT);
 export const serverPartitionForId = (serverId: string): string => `persist:fdbase-srv-${serverId}`;
 
-export interface WebContentsLike {
-  readonly id?: number;
-  loadURL(url: string): Promise<void>;
-  getURL(): string;
-  send(channel: string, ...args: unknown[]): void;
-  setWindowOpenHandler(handler: (details: HandlerDetails) => WindowOpenHandlerResponse): void;
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  isDestroyed?(): boolean;
-  close?(): void;
-  reload?(): void;
-  reloadIgnoringCache?(): void;
-  canGoBack?(): boolean;
-  canGoForward?(): boolean;
-  goBack?(): void;
-  goForward?(): void;
-  isLoading?(): boolean;
+export function parseSemVer(raw: string): { major: number; minor: number; patch: number; pre: string[] } | null {
+  const m = raw.trim().replace(/^v/i, "").split("+", 1)[0]?.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ? m[4].split(".") : [] } : null;
 }
 
+export function compareSemVer(a: string, b: string): number | null {
+  const pa = parseSemVer(a); const pb = parseSemVer(b);
+  if (!pa || !pb) return null;
+  for (const [x, y] of [[pa.major, pb.major], [pa.minor, pb.minor], [pa.patch, pb.patch]] as const) if (x !== y) return x < y ? -1 : 1;
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+    const sa = pa.pre[i]; const sb = pb.pre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    if (sa === sb) continue;
+    const na = /^\d+$/.test(sa); const nb = /^\d+$/.test(sb);
+    return na && nb ? (Number(sa) < Number(sb) ? -1 : 1) : na !== nb ? (na ? -1 : 1) : (sa < sb ? -1 : 1);
+  }
+  return 0;
+}
+
+export function classifyVersionSkew(desktopVer: string, minDesktopVer?: string, hardBlockBelow?: string): VersionSkewStatus {
+  if (hardBlockBelow && compareSemVer(desktopVer, hardBlockBelow) === -1) return "hard_blocked";
+  if (minDesktopVer && compareSemVer(desktopVer, minDesktopVer) === -1) return "soft_update_recommended";
+  return "compatible";
+}
+
+function normalizeFeedUrl(raw?: string): string | undefined {
+  const t = raw?.trim();
+  if (!t) return undefined;
+  try {
+    const u = new URL(t);
+    return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password ? u.toString() : undefined;
+  } catch { return undefined; }
+}
+
+export interface WebContentsLike {
+  readonly id?: number; loadURL(url: string): Promise<void>; getURL(): string; send(channel: string, ...args: unknown[]): void;
+  setWindowOpenHandler(handler: (details: HandlerDetails) => WindowOpenHandlerResponse): void;
+  on(event: string, listener: (...args: any[]) => void): unknown; isDestroyed?(): boolean; close?(): void;
+  reload?(): void; reloadIgnoringCache?(): void; canGoBack?(): boolean; canGoForward?(): boolean;
+  goBack?(): void; goForward?(): void; isLoading?(): boolean;
+}
 export interface SessionPartitionLike {
   readonly protocol?: { handle?(scheme: string, handler: (req: Request) => Response | Promise<Response>): void };
-  clearStorageData?(): Promise<void>;
-  fetch?(input: string, init?: RequestInit): Promise<Response>;
-  setCertificateVerifyProc?(
-    proc: ((req: { readonly hostname: string; readonly certificate: { readonly data: string } }, cb: (r: number) => void) => void) | null,
-  ): void;
-  setPermissionRequestHandler?(
-    h: ((wc: unknown, perm: string, cb: (ok: boolean) => void, details?: { readonly requestingUrl?: string }) => void) | null,
-  ): void;
+  clearStorageData?(): Promise<void>; fetch?(input: string, init?: RequestInit): Promise<Response>;
+  setCertificateVerifyProc?(proc: ((req: { readonly hostname: string; readonly certificate: { readonly data: string } }, cb: (r: number) => void) => void) | null): void;
+  setPermissionRequestHandler?(h: ((wc: unknown, perm: string, cb: (ok: boolean) => void, details?: { readonly requestingUrl?: string }) => void) | null): void;
 }
-
 export interface AutoUpdaterLike {
-  autoDownload?: boolean;
-  checkForUpdatesAndNotify?(): Promise<unknown>;
+  autoDownload?: boolean; autoInstallOnAppQuit?: boolean;
+  setFeedURL?(options: { provider: "generic"; url: string } | string): void;
+  checkForUpdates?(): Promise<unknown>; checkForUpdatesAndNotify?(): Promise<unknown>; downloadUpdate?(): Promise<unknown>;
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
+  on?(event: string, listener: (...args: any[]) => void): unknown; removeListener?(event: string, listener: (...args: any[]) => void): unknown;
 }
-
 export interface ElectronRuntimeLike {
   readonly app: {
-    requestSingleInstanceLock(): boolean;
-    setAsDefaultProtocolClient(protocol: string): boolean;
-    whenReady(): Promise<void>;
-    getPath(name: "userData"): string;
-    getVersion(): string;
-    getLocale?(): string;
-    setName(name: string): void;
-    setLoginItemSettings?(s: { openAtLogin: boolean }): void;
-    quit(): void;
-    on(event: string, listener: (...args: any[]) => void): unknown;
+    requestSingleInstanceLock(): boolean; setAsDefaultProtocolClient(protocol: string): boolean; whenReady(): Promise<void>;
+    getPath(name: "userData"): string; getVersion(): string; getLocale?(): string; setName(name: string): void;
+    setLoginItemSettings?(s: { openAtLogin: boolean }): void; quit(): void; on(event: string, listener: (...args: any[]) => void): unknown;
   };
   readonly BrowserWindow: new (opts?: BrowserWindowConstructorOptions) => BrowserWindow;
   readonly BaseWindow: new (opts?: BaseWindowConstructorOptions) => BaseWindow;
@@ -125,34 +134,19 @@ export interface ElectronRuntimeLike {
   readonly clipboard?: { readText(): string; readImage(): { isEmpty(): boolean; toDataURL(): string } };
   readonly Notification?: new (o: { title: string; body: string }) => { on(e: "click", cb: () => void): void; show(): void };
   readonly shell: { openExternal(url: string): Promise<void>; openPath?(p: string): Promise<string>; showItemInFolder?(p: string): void };
-  readonly dialog?: {
-    showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>;
-    showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }>;
-  };
+  readonly dialog?: { showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>; showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }> };
   readonly ipcMain: { handle(ch: string, fn: (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown | Promise<unknown>): void };
 }
-
 interface PersistedShellState {
-  deviceId: string;
-  activeServerId: string | null;
-  servers: ServerSummary[];
-  preferences: DesktopAppPreferences;
-  capabilities: LocalCapabilities;
-  allowedRoots: string[];
-  companionMode?: CompanionPolicyMode;
-  companionLockedServerId?: string | null;
+  deviceId: string; activeServerId: string | null; servers: ServerSummary[]; preferences: DesktopAppPreferences;
+  capabilities: LocalCapabilities; allowedRoots: string[]; companionMode?: CompanionPolicyMode; companionLockedServerId?: string | null;
 }
 
 export interface FDBaseDesktopAppOptions {
-  readonly userDataDir?: string;
-  readonly shellPreloadPath?: string;
-  readonly remotePreloadPath?: string;
-  readonly quickCapturePreloadPath?: string;
-  readonly launcherDir?: string;
-  readonly edgeSupervisor?: EdgeSupervisor;
-  readonly autoUpdater?: AutoUpdaterLike;
-  readonly disableEdgeSidecar?: boolean;
-  readonly seedDefaultLocalServer?: boolean;
+  readonly userDataDir?: string; readonly shellPreloadPath?: string; readonly remotePreloadPath?: string;
+  readonly quickCapturePreloadPath?: string; readonly launcherDir?: string; readonly edgeSupervisor?: EdgeSupervisor;
+  readonly autoUpdater?: AutoUpdaterLike; readonly disableEdgeSidecar?: boolean; readonly seedDefaultLocalServer?: boolean;
+  readonly fetchFn?: typeof globalThis.fetch;
 }
 
 const moduleDir = () => path.dirname(fileURLToPath(import.meta.url));
@@ -164,8 +158,14 @@ export class FDBaseDesktopApp {
   private readonly statePath: string;
   private readonly edgeSupervisor: EdgeSupervisor | null;
   private readonly autoUpdater: AutoUpdaterLike | null;
+  private readonly fetchFn: typeof globalThis.fetch;
   private readonly oidcManager = new DesktopOidcLoopbackManager();
   private readonly trayController: DesktopTrayController;
+  private readonly serverFeedUrls = new Map<string, string>();
+  private appliedFeedUrl: string | undefined;
+  private isRecordingActive = false;
+  private updateState: DesktopUpdateState;
+  private unsubUpdater: (() => void)[] = [];
 
   private state: PersistedShellState;
   private baseWindow: BaseWindow | null = null;
@@ -200,30 +200,29 @@ export class FDBaseDesktopApp {
       ? null
       : (opts.edgeSupervisor ?? new EdgeSupervisor({ appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"), logger: log }));
     this.autoUpdater = opts.autoUpdater ?? (electronUpdater.autoUpdater as AutoUpdaterLike);
-
+    this.fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
+    this.updateState = {
+      status: this.isUpdateDisabled() ? "disabled" : "idle", currentVersion: electron.app.getVersion(),
+      feedSource: "default", autoUpdateEnabled: this.state.preferences.autoUpdateEnabled !== false,
+      offlineMode: this.isOfflineUpdateMode(), deferredByRecording: false,
+    };
+    this.bindAutoUpdaterEvents();
     this.trayController = new DesktopTrayController(
       {
-        TrayClass: electron.Tray,
-        MenuApi: electron.Menu,
+        TrayClass: electron.Tray, MenuApi: electron.Menu,
         createIcon: () => {
           const p = path.resolve(moduleDir(), "..", "build", "trayTemplate.png");
-          if (fs.existsSync(p) && electron.nativeImage.createFromPath) {
-            const img = electron.nativeImage.createFromPath(p);
-            img.setTemplateImage?.(true);
-            return img;
-          }
+          if (fs.existsSync(p) && electron.nativeImage.createFromPath) { const img = electron.nativeImage.createFromPath(p); img.setTemplateImage?.(true); return img; }
           return electron.nativeImage.createEmpty();
         },
       },
       {
-        onOpenWorkbench: () => this.showMainWindow(),
-        onOpenQuickCapture: () => void this.openQuickCapture(),
+        onOpenWorkbench: () => this.showMainWindow(), onOpenQuickCapture: () => void this.openQuickCapture(),
         onStartMeetingRecording: () => { this.showMainWindow(); void this.navigateActiveServer("/meetings"); },
-        onOpenServerLauncher: () => this.openShellRoute("/"),
-        onOpenPreferences: () => this.openShellRoute("/preferences"),
-        onSwitchServer: (id) => void this.switchServer(id),
-        onToggleComputeNode: (e) => void this.setComputeNodeEnabled(e),
-        onQuit: () => void this.quitCleanly(),
+        onOpenServerLauncher: () => this.openShellRoute("/"), onOpenPreferences: () => this.openShellRoute("/preferences"),
+        onCheckForUpdates: () => { this.showMainWindow(); this.openShellRoute("/preferences", "general"); void this.checkForUpdates(); },
+        onInstallUpdate: () => void this.installDownloadedUpdate(), onSwitchServer: (id) => void this.switchServer(id),
+        onToggleComputeNode: (e) => void this.setComputeNodeEnabled(e), onQuit: () => void this.quitCleanly(),
       },
     );
   }
@@ -310,16 +309,108 @@ export class FDBaseDesktopApp {
             const wc = view.webContents as WebContentsLike;
             if (!wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE, this.computeSnapshot);
           }
+        } else if ((ev.kind === "audio_recording_state" || ev.kind === "recording_state") && ev.payload && typeof ev.payload === "object") {
+          const active = Boolean((ev.payload as { active?: boolean }).active);
+          if (active) this.isRecordingActive = true;
+          else this.handleRecordingStopped();
         }
       }),
     ];
   }
 
-  /** Always awaits `edgeSupervisor.shutdown()` BEFORE `autoUpdater.quitAndInstall()` (prevents Windows `EBUSY`). */
-  async installDownloadedUpdate(): Promise<void> {
+  private isOfflineUpdateMode(): boolean { return Boolean(this.state.preferences.offlineMode || process.env["FDBASE_OFFLINE_MODE"] === "true"); }
+  private isUpdateDisabled(): boolean { return this.isOfflineUpdateMode() || this.state.preferences.autoUpdateEnabled === false; }
+  getUpdateState(): DesktopUpdateState { return { ...this.updateState }; }
+
+  private setUpdateState(patch: Partial<DesktopUpdateState>): void {
+    this.updateState = { ...this.updateState, ...patch, currentVersion: this.electron.app.getVersion(), autoUpdateEnabled: this.state.preferences.autoUpdateEnabled !== false, offlineMode: this.isOfflineUpdateMode() };
+    for (const v of [this.shellView, this.chromeView, ...this.serverViews.values()]) {
+      const wc = v?.webContents as WebContentsLike | undefined;
+      if (wc && !wc.isDestroyed?.()) wc.send(SHELL_IPC_CHANNELS.EVENT_UPDATE_STATE, this.updateState);
+    }
+    this.trayController.update(this.buildTrayState());
+  }
+
+  private bindAutoUpdaterEvents(): void {
+    const au = this.autoUpdater;
+    if (!au) return;
+    au.autoDownload = false;
+    au.autoInstallOnAppQuit = false;
+    if (typeof au.on !== "function") return;
+    const notesText = (raw: unknown): string | undefined =>
+      typeof raw === "string" ? raw.trim() || undefined : Array.isArray(raw) ? raw.map((x: any) => x?.note || "").filter(Boolean).join("\n") || undefined : undefined;
+    const bind = (ev: string, fn: (...a: any[]) => void) => { au.on!(ev, fn); this.unsubUpdater.push(() => au.removeListener?.(ev, fn)); };
+    bind("checking-for-update", () => this.setUpdateState({ status: "checking", error: undefined, lastCheckedAt: new Date().toISOString() }));
+    bind("update-available", (i?: { version?: string; releaseDate?: string; releaseNotes?: unknown }) =>
+      this.setUpdateState({ status: "available", availableVersion: i?.version, releaseDate: i?.releaseDate, releaseNotes: notesText(i?.releaseNotes), error: undefined }));
+    bind("update-not-available", () => this.setUpdateState({ status: "not_available", availableVersion: undefined, progressPercent: undefined, error: undefined }));
+    bind("download-progress", (p?: { percent?: number; bytesPerSecond?: number; transferred?: number; total?: number }) =>
+      this.setUpdateState({ status: "downloading", progressPercent: Math.round((p?.percent ?? 0) * 10) / 10, bytesPerSecond: p?.bytesPerSecond, transferredBytes: p?.transferred, totalBytes: p?.total }));
+    bind("update-downloaded", (i?: { version?: string; releaseDate?: string; releaseNotes?: unknown }) =>
+      this.setUpdateState({ status: "downloaded", availableVersion: i?.version ?? this.updateState.availableVersion, releaseDate: i?.releaseDate ?? this.updateState.releaseDate, releaseNotes: notesText(i?.releaseNotes) ?? this.updateState.releaseNotes, progressPercent: 100, error: undefined }));
+    bind("error", (err?: unknown) => this.setUpdateState({ status: "error", error: err instanceof Error ? err.message : String(err ?? "Update failed") }));
+  }
+
+  applyUpdateFeedUrl(overrideUrl?: string, sourceHint?: "server" | "custom"): void {
+    const override = normalizeFeedUrl(overrideUrl);
+    const custom = normalizeFeedUrl(this.state.preferences.customUpdateFeedUrl);
+    const active = this.getActiveServer();
+    const serverFeed = active ? this.serverFeedUrls.get(active.url) : undefined;
+    const url = override ?? custom ?? serverFeed;
+    const feedSource: DesktopUpdateState["feedSource"] = override
+      ? (sourceHint ?? ([...this.serverFeedUrls.values()].includes(override) ? "server" : "custom"))
+      : custom ? "custom" : serverFeed ? "server" : "default";
+    if (url && url !== this.appliedFeedUrl) {
+      this.autoUpdater?.setFeedURL?.({ provider: "generic", url });
+      this.appliedFeedUrl = url;
+    }
+    if (this.updateState.feedUrl !== url || this.updateState.feedSource !== feedSource) {
+      this.setUpdateState({ feedUrl: url, feedSource });
+    }
+  }
+
+  async checkForUpdates(opts?: UpdateCheckOptions): Promise<DesktopUpdateState> {
+    if (this.isUpdateDisabled()) { this.setUpdateState({ status: "disabled", error: undefined }); return this.getUpdateState(); }
+    this.applyUpdateFeedUrl(opts?.feedUrl);
+    this.setUpdateState({ status: "checking", error: undefined, lastCheckedAt: new Date().toISOString() });
+    try { await (this.autoUpdater?.checkForUpdates?.() ?? this.autoUpdater?.checkForUpdatesAndNotify?.()); }
+    catch (err) { this.setUpdateState({ status: "error", error: err instanceof Error ? err.message : String(err) }); }
+    return this.getUpdateState();
+  }
+
+  async downloadUpdate(): Promise<DesktopUpdateState> {
+    if (this.isUpdateDisabled()) { this.setUpdateState({ status: "disabled", error: undefined }); return this.getUpdateState(); }
+    if (this.updateState.status === "downloaded") return this.getUpdateState();
+    this.setUpdateState({ status: "downloading", error: undefined, progressPercent: this.updateState.progressPercent ?? 0 });
+    try { await this.autoUpdater?.downloadUpdate?.(); }
+    catch (err) { this.setUpdateState({ status: "error", error: err instanceof Error ? err.message : String(err) }); }
+    return this.getUpdateState();
+  }
+
+  private async isMeetingRecordingActive(): Promise<boolean> {
+    if (this.edgeSupervisor?.isRunning && typeof this.edgeSupervisor.getAudioStatus === "function") {
+      try { this.isRecordingActive = Boolean((await this.edgeSupervisor.getAudioStatus())?.active); return this.isRecordingActive; }
+      catch { /* fallback to cached flag */ }
+    }
+    return this.isRecordingActive;
+  }
+
+  private handleRecordingStopped(): void {
+    this.isRecordingActive = false;
+    if (this.updateState.deferredByRecording) this.setUpdateState({ status: "downloaded", deferredByRecording: false });
+  }
+
+  /** Defers if recording is active; always awaits `edgeSupervisor.shutdown()` BEFORE `autoUpdater.quitAndInstall()` (prevents Windows `EBUSY`). */
+  async installDownloadedUpdate(): Promise<UpdateInstallResult> {
+    if (await this.isMeetingRecordingActive()) {
+      this.setUpdateState({ status: "deferred_recording", deferredByRecording: true });
+      return { ok: false, deferred: true, reason: "RECORDING_ACTIVE" };
+    }
+    this.setUpdateState({ status: "installing", deferredByRecording: false });
     this.isQuitting = true;
     await this.shutdown();
     this.autoUpdater?.quitAndInstall(false, true);
+    return { ok: true };
   }
 
   async quitCleanly(): Promise<void> {
@@ -333,6 +424,8 @@ export class FDBaseDesktopApp {
     this.electron.globalShortcut?.unregister(QUICK_CAPTURE_ACCELERATOR);
     for (const u of this.unsubEdge) u();
     this.unsubEdge = [];
+    for (const u of this.unsubUpdater) u();
+    this.unsubUpdater = [];
     this.trayController.destroy();
     if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) this.quickCaptureWindow.destroy();
     this.quickCaptureWindow = null;
@@ -481,6 +574,7 @@ export class FDBaseDesktopApp {
     this.offlineState = null;
     this.attachView(this.ensureServerView(server), "server");
     this.baseWindow?.setTitle(server.alias || server.name);
+    this.applyUpdateFeedUrl();
     this.trayController.update(this.buildTrayState());
   }
 
@@ -655,6 +749,15 @@ export class FDBaseDesktopApp {
     h(R.OPEN_SERVER_LAUNCHER, () => { this.openShellRoute("/"); return true; });
     h(R.OPEN_DESKTOP_PREFERENCES, () => { this.openShellRoute("/preferences"); return true; });
     h(R.OPEN_EXTERNAL, async (_ev, u) => { if (!isSafeExternalUrl(String(u))) return false; await this.electron.shell.openExternal(String(u)); return true; });
+    h(R.GET_UPDATE_STATE, () => this.getUpdateState());
+    h(R.UPDATE_CHECK, (ev, o) => {
+      const rawFeed = (o as UpdateCheckOptions | undefined)?.feedUrl;
+      const callerUrl = ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "";
+      const safeFeed = rawFeed && (isShellAppOrigin(callerUrl) || (normalizeFeedUrl(rawFeed) && isAllowedNavigation(rawFeed, this.getActiveServer()?.url ?? ""))) ? rawFeed : undefined;
+      return this.checkForUpdates(safeFeed ? { feedUrl: safeFeed } : undefined);
+    });
+    h(R.UPDATE_DOWNLOAD, () => this.downloadUpdate());
+    h(R.UPDATE_INSTALL, () => this.installDownloadedUpdate());
 
     sh(S.LIST_SERVERS, () => [...this.state.servers]);
     sh(S.ADD_SERVER, (i) => this.addServer(i as AddServerInput));
@@ -737,6 +840,9 @@ export class FDBaseDesktopApp {
       this.saveState();
       this.syncViewBounds();
       this.pushChromeState();
+      if (this.isUpdateDisabled()) this.setUpdateState({ status: "disabled" });
+      else if (this.updateState.status === "disabled") this.setUpdateState({ status: "idle" });
+      else this.applyUpdateFeedUrl();
       return { ...this.state.preferences };
     });
     sh(S.OPEN_DATA_DIR, async () => { await this.electron.shell.openPath?.(this.userDataDir); return true; });
@@ -810,13 +916,15 @@ export class FDBaseDesktopApp {
     rm(R.GET_FILE_CACHE_STATS, () => this.getFileCacheStats());
     rm(R.CLEAR_FILE_CACHE, () => this.clearFileCache());
     rm(R.GET_AUDIO_DEVICES, async () => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listAudioDevices()).devices : []));
-    rm(R.START_NATIVE_RECORDING, (srv, i) => {
+    rm(R.START_NATIVE_RECORDING, async (srv, i) => {
       if (!this.edgeSupervisor?.isRunning) throw new Error("Native audio engine unavailable");
-      return this.edgeSupervisor.startNativeRecording(srv.id, (i as NativeRecordingStartInput) ?? {});
+      const st = await this.edgeSupervisor.startNativeRecording(srv.id, (i as NativeRecordingStartInput) ?? {});
+      if (st?.active) this.isRecordingActive = true;
+      return st;
     });
-    rm(R.STOP_NATIVE_RECORDING, () => {
+    rm(R.STOP_NATIVE_RECORDING, async () => {
       if (!this.edgeSupervisor?.isRunning) throw new Error("Native audio engine unavailable");
-      return this.edgeSupervisor.stopNativeRecording();
+      try { return await this.edgeSupervisor.stopNativeRecording(); } finally { this.handleRecordingStopped(); }
     });
     rm(R.LIST_SPOOLED_AUDIO, async (srv) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listSpooledAudio(srv.id)).entries : []));
     rm(R.RETRY_SPOOLED_AUDIO, async (_srv, id) => ({ ok: false, id: String(id), error: "Upload retry requires active meeting transcription upload" }));
@@ -912,17 +1020,42 @@ export class FDBaseDesktopApp {
     return srv;
   }
 
-  private async probeServer(target: string, opts?: ProbeServerOptions): Promise<ServerProbeResult> {
+  async probeServer(target: string, opts?: ProbeServerOptions): Promise<ServerProbeResult> {
     const found = this.state.servers.find((s) => s.id === target);
     const url = normalizeServerOrigin(found ? found.url : target);
     const t0 = Date.now();
+    const timeoutMs = opts?.timeoutMs ?? 5_000;
     try {
-      const res = await fetch(`${url}/api/v1/health`, { signal: AbortSignal.timeout(opts?.timeoutMs ?? 5_000) });
-      const b = (await res.json().catch(() => ({}))) as { version?: string; brand_name?: string };
-      return { ok: res.ok, url, status: res.status, latencyMs: Date.now() - t0, ...(b.brand_name ? { brandName: b.brand_name } : {}), ...(b.version ? { serverVersion: b.version } : {}) };
+      let res = await this.fetchFn(`${url}/api/v1/capabilities`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) res = await this.fetchFn(`${url}/api/v1/health`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+      const b = (await res.json().catch(() => ({}))) as {
+        server_version?: string; version?: string; brand_name?: string;
+        min_desktop_version?: string; hard_block_below?: string; desktop_update_feed_url?: string;
+      };
+      const serverVersion = b.server_version || b.version;
+      const minDesktopVersion = b.min_desktop_version?.trim() || undefined;
+      const hardBlockBelow = b.hard_block_below?.trim() || undefined;
+      const desktopUpdateFeedUrl = normalizeFeedUrl(b.desktop_update_feed_url);
+      if (res.ok && desktopUpdateFeedUrl) {
+        this.serverFeedUrls.set(url, desktopUpdateFeedUrl);
+        if (this.getActiveServer()?.url === url) this.applyUpdateFeedUrl(desktopUpdateFeedUrl, "server");
+      }
+      const versionSkew = res.ok ? classifyVersionSkew(this.electron.app.getVersion(), minDesktopVersion, hardBlockBelow) : undefined;
+      return {
+        ok: res.ok, reachable: true, healthy: res.ok, url, status: res.status, latencyMs: Date.now() - t0,
+        ...(b.brand_name ? { brandName: b.brand_name } : {}),
+        ...(serverVersion ? { version: serverVersion, serverVersion } : {}),
+        ...(minDesktopVersion ? { minDesktopVersion } : {}),
+        ...(hardBlockBelow ? { hardBlockBelow } : {}),
+        ...(desktopUpdateFeedUrl ? { desktopUpdateFeedUrl } : {}),
+        ...(versionSkew ? { versionSkew } : {}),
+        ...(!res.ok ? { error: `HTTP ${res.status}`, errorCode: `HTTP_${res.status}` } : {}),
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, url, latencyMs: Date.now() - t0, error: msg, certError: /cert|tls|ssl|self[- ]signed/i.test(msg) };
+      const certError = /cert|tls|ssl|self[- ]signed|unable to verify/i.test(msg);
+      const errorCode = certError ? "CERT_SELF_SIGNED" : /ECONNREFUSED/i.test(msg) ? "ECONNREFUSED" : /ENOTFOUND/i.test(msg) ? "ENOTFOUND" : /timeout|abort/i.test(msg) ? "ETIMEDOUT" : undefined;
+      return { ok: false, reachable: false, healthy: false, url, latencyMs: Date.now() - t0, error: msg, ...(errorCode ? { errorCode } : {}), certError };
     }
   }
 
@@ -950,23 +1083,13 @@ export class FDBaseDesktopApp {
     };
   }
 
-  private async setServerComputeEnabled(serverId: string, enabled: boolean): Promise<ServerCapabilitiesIPC> {
-    await this.setComputeNodeEnabled(enabled, serverId).catch(() => {});
-    return this.getServerCapabilities(serverId);
-  }
-
+  private async setServerComputeEnabled(serverId: string, enabled: boolean): Promise<ServerCapabilitiesIPC> { await this.setComputeNodeEnabled(enabled, serverId).catch(() => {}); return this.getServerCapabilities(serverId); }
   private async getServersComputeSummary(): Promise<ServerComputeSummaryIPC[]> {
-    return Promise.all(this.state.servers.map(async (s) => {
-      const c = await this.getServerCapabilities(s.id);
-      return { serverId: s.id, bound: c.bound, computeEnabled: c.computeEnabled, wsState: c.wsState, activeSlots: this.computeSnapshot.activeSlots };
-    }));
+    return Promise.all(this.state.servers.map(async (s) => { const c = await this.getServerCapabilities(s.id); return { serverId: s.id, bound: c.bound, computeEnabled: c.computeEnabled, wsState: c.wsState, activeSlots: this.computeSnapshot.activeSlots }; }));
   }
-
   private async detectLocalDevServers(): Promise<ServerProbeResult[]> {
-    const results = await Promise.all(["http://127.0.0.1:8080", "http://127.0.0.1:18080"].map((u) => this.probeServer(u, { timeoutMs: 800 })));
-    return results.filter((r) => r.ok);
+    return (await Promise.all(["http://127.0.0.1:8080", "http://127.0.0.1:18080"].map((u) => this.probeServer(u, { timeoutMs: 800 })))).filter((r) => r.ok);
   }
-
   private async getCompanionConfig(serverId?: string): Promise<CompanionConfigIPC> {
     const mode: CompanionPolicyMode = this.state.companionMode === "locked" ? "locked" : "follow_active";
     const targetId = serverId ?? (mode === "locked" ? this.state.companionLockedServerId : this.state.activeServerId) ?? undefined;
@@ -975,41 +1098,17 @@ export class FDBaseDesktopApp {
       : { activeServerUrl: this.getActiveServer()?.url ?? null, activeServerName: this.getActiveServer()?.name ?? null, targets: [] };
     return { mode, lockedServerId: this.state.companionLockedServerId ?? null, status };
   }
-
-  private syncCompanion(input?: CompanionSyncInput) {
-    if (!this.edgeSupervisor?.isRunning) return Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] });
-    return this.edgeSupervisor.syncCompanion(input);
-  }
-
-  private unsyncCompanion(targets?: readonly string[]) {
-    if (!this.edgeSupervisor?.isRunning) return Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] });
-    return this.edgeSupervisor.unsyncCompanion(targets);
-  }
-
+  private syncCompanion(input?: CompanionSyncInput) { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor.syncCompanion(input) : Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] }); }
+  private unsyncCompanion(targets?: readonly string[]) { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor.unsyncCompanion(targets) : Promise.resolve({ ok: false, targets: [], errors: ["Edge sidecar unavailable"] }); }
   private fileCacheDir(): string { return path.join(this.userDataDir, "file-cache"); }
-
   private getFileCacheStats(): FileCacheStats {
-    const cacheDir = this.fileCacheDir();
-    let fileCount = 0; let totalBytes = 0;
-    if (fs.existsSync(cacheDir)) {
-      for (const f of fs.readdirSync(cacheDir)) {
-        const st = fs.statSync(path.join(cacheDir, f));
-        if (st.isFile()) { fileCount++; totalBytes += st.size; }
-      }
-    }
+    const cacheDir = this.fileCacheDir(); let fileCount = 0; let totalBytes = 0;
+    if (fs.existsSync(cacheDir)) for (const f of fs.readdirSync(cacheDir)) { const st = fs.statSync(path.join(cacheDir, f)); if (st.isFile()) { fileCount++; totalBytes += st.size; } }
     return { fileCount, totalBytes, maxBytes: 512 * 1024 * 1024, cacheDir };
   }
-
   private clearFileCache() {
-    const cacheDir = this.fileCacheDir();
-    let clearedFiles = 0; let freedBytes = 0;
-    if (fs.existsSync(cacheDir)) {
-      for (const f of fs.readdirSync(cacheDir)) {
-        const fp = path.join(cacheDir, f);
-        const st = fs.statSync(fp);
-        if (st.isFile()) { freedBytes += st.size; fs.unlinkSync(fp); clearedFiles++; }
-      }
-    }
+    const cacheDir = this.fileCacheDir(); let clearedFiles = 0; let freedBytes = 0;
+    if (fs.existsSync(cacheDir)) for (const f of fs.readdirSync(cacheDir)) { const fp = path.join(cacheDir, f); const st = fs.statSync(fp); if (st.isFile()) { freedBytes += st.size; fs.unlinkSync(fp); clearedFiles++; } }
     return { ok: true, clearedFiles, freedBytes };
   }
 
@@ -1063,10 +1162,7 @@ export class FDBaseDesktopApp {
     return this.allowedRootsSnapshot();
   }
 
-  private buildTrayState() {
-    return { brandName: "FDBase", servers: this.state.servers, activeServerId: this.state.activeServerId, computeNode: this.computeSnapshot, locale: this.electron.app.getLocale?.() ?? "en" };
-  }
-
+  private buildTrayState() { return { brandName: "FDBase", servers: this.state.servers, activeServerId: this.state.activeServerId, computeNode: this.computeSnapshot, updateState: this.updateState, locale: this.electron.app.getLocale?.() ?? "en" }; }
   private buildChromeState(): ChromeStateIPC {
     const a = this.getActiveServer();
     const wc = a ? (this.serverViews.get(a.id)?.webContents as WebContentsLike | undefined) : undefined;
@@ -1079,11 +1175,7 @@ export class FDBaseDesktopApp {
       shouldUseDarkColors: Boolean(this.electron.nativeTheme?.shouldUseDarkColors), locale: this.electron.app.getLocale?.() ?? "en", platform: process.platform,
     };
   }
-
-  private pushChromeState(): void {
-    const wc = this.chromeView?.webContents as WebContentsLike | undefined;
-    if (wc && !wc.isDestroyed?.()) wc.send(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState());
-  }
+  private pushChromeState(): void { const wc = this.chromeView?.webContents as WebContentsLike | undefined; if (wc && !wc.isDestroyed?.()) wc.send(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState()); }
 
   private installAppMenu(): void {
     if (!this.electron.Menu.setApplicationMenu) return;
@@ -1092,6 +1184,7 @@ export class FDBaseDesktopApp {
         label: "FDBase",
         submenu: [
           { label: "Preferences…", accelerator: "CmdOrCtrl+,", click: () => this.openShellRoute("/preferences") },
+          { label: "Check for Updates…", click: () => { this.showMainWindow(); this.openShellRoute("/preferences", "general"); void this.checkForUpdates(); } },
           { label: "Switch Workspace…", accelerator: "CmdOrCtrl+Shift+S", click: () => this.openShellRoute("/") },
           { type: "separator" },
           { label: "Quit FDBase", accelerator: "CmdOrCtrl+Q", click: () => void this.quitCleanly() },
@@ -1103,29 +1196,21 @@ export class FDBaseDesktopApp {
   }
 
   private loadState(): PersistedShellState {
+    const defPrefs: DesktopAppPreferences = { launchAtLogin: false, minimizeToTray: true, showTopChrome: true, quickCaptureEnabled: true, autoUpdateEnabled: true, offlineMode: false };
     try {
       const r = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as Partial<PersistedShellState>;
       return {
-        deviceId: r.deviceId || crypto.randomBytes(8).toString("hex"),
-        activeServerId: r.activeServerId ?? null,
-        servers: Array.isArray(r.servers) ? r.servers : [],
-        preferences: { launchAtLogin: false, minimizeToTray: true, showTopChrome: true, quickCaptureEnabled: true, ...r.preferences },
-        capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS, ...r.capabilities },
-        allowedRoots: Array.isArray(r.allowedRoots) ? r.allowedRoots : [],
+        deviceId: r.deviceId || crypto.randomBytes(8).toString("hex"), activeServerId: r.activeServerId ?? null,
+        servers: Array.isArray(r.servers) ? r.servers : [], preferences: { ...defPrefs, ...r.preferences },
+        capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS, ...r.capabilities }, allowedRoots: Array.isArray(r.allowedRoots) ? r.allowedRoots : [],
+        companionMode: r.companionMode, companionLockedServerId: r.companionLockedServerId ?? null,
       };
     } catch {
-      return {
-        deviceId: crypto.randomBytes(8).toString("hex"), activeServerId: null, servers: [],
-        preferences: { launchAtLogin: false, minimizeToTray: true, showTopChrome: true, quickCaptureEnabled: true },
-        capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS }, allowedRoots: [],
-      };
+      return { deviceId: crypto.randomBytes(8).toString("hex"), activeServerId: null, servers: [], preferences: defPrefs, capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS }, allowedRoots: [] };
     }
   }
 
-  private saveState(): void {
-    fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-  }
+  private saveState(): void { fs.mkdirSync(this.userDataDir, { recursive: true }); fs.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), { mode: 0o600 }); }
 }
 
 export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> {

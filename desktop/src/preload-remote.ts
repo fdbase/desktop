@@ -5,12 +5,13 @@
 import type {
   AllowedRootsSnapshot, AudioDeviceInfo, BindNodeCredentialsInput, CacheOpenFileInput,
   CacheOpenFileResult, CompanionStatus, CompanionSyncInput, CompanionSyncResult,
-  ComputeNodeSnapshot, ContextBridgeLike, DesktopAppInfo, FileCacheStats, IpcRendererLike,
+  ComputeNodeSnapshot, ContextBridgeLike, DesktopAppInfo, DesktopUpdateState, FileCacheStats, IpcRendererLike,
   LocalCapabilities, LocalCapabilitiesPatch, LocalIntelligenceDiscoveryResult,
   LocalPermissionResponseInput, LocalRunEvent, LocalRunStartInput, LocalRunStartResult,
   LocalRunSyncStatus, NativeRecordingStartInput, NativeRecordingStatus, NativeRecordingStopResult,
   NodeBindingStatus, NotifyNativeInput, OidcLoginResult, RecordingLevelFrame,
   SelectAllowedRootResult, ServerMetaIPC, ServerSummary, SpooledAudioEntry,
+  UpdateCheckOptions, UpdateInstallResult,
 } from "./ipc-types.js";
 import type { ParsedFDBDeepLink } from "./security.js";
 
@@ -73,12 +74,17 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   DELETE_SPOOLED_AUDIO: "fdbase:audio:spool-delete",
   OPEN_EXTERNAL: "fdbase:shell:open-external",
   NOTIFY_NATIVE: "fdbase:notify:native",
+  UPDATE_CHECK: "fdbase:update:check",
+  UPDATE_DOWNLOAD: "fdbase:update:download",
+  UPDATE_INSTALL: "fdbase:update:install",
+  GET_UPDATE_STATE: "fdbase:update:state",
   EVENT_DEEP_LINK: "fdbase:event:deep-link",
   EVENT_COMPUTE_STATE: "fdbase:event:compute-state",
   EVENT_LOCAL_RUN_EVENT: "fdbase:event:local-run",
   EVENT_LOCAL_RUN_SYNC_STATUS: "fdbase:event:local-run-sync",
   EVENT_RECORDING_LEVEL: "fdbase:event:recording-level",
   EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state",
+  EVENT_UPDATE_STATE: "fdbase:event:update-state",
 } as const);
 
 export interface FDBaseRemoteDesktopBridge {
@@ -124,6 +130,11 @@ export interface FDBaseRemoteDesktopBridge {
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTopChromeChange: (listener: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void) => () => void;
+  readonly getUpdateState: () => Promise<DesktopUpdateState>;
+  readonly checkForUpdates: (opts?: UpdateCheckOptions) => Promise<DesktopUpdateState>;
+  readonly downloadUpdate: () => Promise<DesktopUpdateState>;
+  readonly installUpdate: () => Promise<UpdateInstallResult>;
+  readonly onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
 }
 
 export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDesktopBridge {
@@ -189,6 +200,11 @@ export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDes
     onDeepLink: (fn) => sub(C.EVENT_DEEP_LINK, "routePath", fn),
     onComputeNodeState: (fn) => sub(C.EVENT_COMPUTE_STATE, "state", fn),
     onTopChromeChange: (fn) => sub(C.EVENT_TOP_CHROME_STATE, "hasTopChrome", fn),
+    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<DesktopUpdateState>,
+    checkForUpdates: (o) => ipc.invoke(C.UPDATE_CHECK, o) as Promise<DesktopUpdateState>,
+    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<DesktopUpdateState>,
+    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<UpdateInstallResult>,
+    onUpdateState: (fn) => sub(C.EVENT_UPDATE_STATE, "status", fn),
   });
 }
 
