@@ -883,7 +883,7 @@ export class FDBaseDesktopApp {
         "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"),
         "switch-server": () => (serverId ? this.switchServer(serverId) : undefined),
       };
-      await ops[action]?.();
+      if (Object.hasOwn(ops, action)) await ops[action]();
       return true;
     });
     sh(Q.GET_CONTEXT, () => this.buildQuickCaptureContext());
