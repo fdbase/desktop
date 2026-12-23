@@ -499,12 +499,26 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
     client.set_local_capabilities(caps).await;
     client.set_allowed_roots(roots.clone()).await;
 
+    // No dispatch handler registered -> fails closed with -32003 (DISPATCHER_UNAVAILABLE)
     let d1 = serde_json::to_string(&NodeRpcFrame::request(
         serde_json::json!("1"),
         METHOD_RUN_DISPATCH,
         serde_json::json!({"run_id": "slot-1", "engine": "pi", "cwd": dir.path().to_string_lossy()}),
     ))
     .unwrap();
+    assert_eq!(
+        client.handle_raw_frame(&d1).await.unwrap().error.unwrap().code,
+        -32003
+    );
+
+    // Register a handler -> dispatches cleanly, then duplicate (-32016) & slots exhausted (-32017)
+    client
+        .set_dispatch_handler(Arc::new(|_params, _ev_tx, cancel| {
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+            })
+        }))
+        .await;
     assert!(client.handle_raw_frame(&d1).await.unwrap().error.is_none());
     // Duplicate run_id -> -32016
     assert_eq!(
@@ -761,4 +775,203 @@ async fn permission_request_timeout_cleans_up_pending_and_disconnect_wakes_waite
     shutdown.cancel();
     let _ = server_task.await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ws_task).await;
+}
+
+#[tokio::test]
+async fn seal35_security_utf8_truncation_ws_scheme_env_flags_and_discovery_unity() {
+    use edge_core::compute_node::{build_compute_node_ws_url, truncate_utf8_bytes};
+    use edge_core::discovery::{LOCAL_CLI_AGENT_SPECS, get_cli_agent_spec};
+    use edge_core::harness::acp_stdio::ACP_ENGINE_SPECS;
+
+    // 1. UTF-8 300-byte multi-byte truncation straddling byte 200 must NEVER panic
+    let cjk_body = "错".repeat(100); // 300 UTF-8 bytes (each char is 3 bytes; byte 200 splits char #66)
+    assert_eq!(cjk_body.len(), 300);
+    let truncated = truncate_utf8_bytes(&cjk_body, 200);
+    assert!(truncated.len() <= 200);
+    assert_eq!(truncated.len(), 198);
+    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+    // 2. ws:// non-loopback scheme must be rejected (Finding #7)
+    assert!(build_compute_node_ws_url("ws://remote.example.com:8080", "n1", false).is_err());
+    assert!(build_compute_node_ws_url("http://remote.example.com:8080", "n1", false).is_err());
+    assert!(build_compute_node_ws_url("ws://127.0.0.1:8080", "n1", false).is_ok());
+    assert!(build_compute_node_ws_url("wss://remote.example.com", "n1", false).is_ok());
+    assert!(build_compute_node_ws_url("ws://remote.example.com", "n1", true).is_ok());
+
+    // 3. Discovery vs ACP engine allowlist unity (Finding #14)
+    let dir = tempdir().unwrap();
+    let caps = LocalCapabilities {
+        local_files: true,
+        browser_automation: false,
+        local_cli_agents: true,
+        local_model_bridge: true,
+    };
+    let roots = vec![dir.path().to_path_buf()];
+    for spec in ACP_ENGINE_SPECS {
+        assert!(
+            get_cli_agent_spec(spec.engine).is_some(),
+            "ACP engine '{}' missing from LOCAL_CLI_AGENT_SPECS",
+            spec.engine
+        );
+        let validated = validate_run_dispatch_params(
+            &serde_json::json!({
+                "run_id": format!("r-{}", spec.engine),
+                "conversation_id": "conv-42",
+                "space_id": "space-9",
+                "engine": spec.engine,
+                "cwd": dir.path().to_string_lossy(),
+            }),
+            caps,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(validated.conversation_id.as_deref(), Some("conv-42"));
+        assert_eq!(validated.space_id.as_deref(), Some("space-9"));
+    }
+    assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "omp"));
+    assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "cline"));
+    assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "codex-acp"));
+    assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "claude-agent-acp"));
+
+    // 4. Expanded forbidden env keys & dangerous permission-bypass CLI flags (Finding #5)
+    for bad_env in [
+        "LD_AUDIT",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "RUBYOPT",
+        "PERL5OPT",
+        "ZDOTDIR",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "SSL_CERT_FILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+    ] {
+        let res = validate_run_dispatch_params(
+            &serde_json::json!({
+                "run_id": "r-env",
+                "engine": "pi",
+                "cwd": dir.path().to_string_lossy(),
+                "env": { bad_env: "evil" }
+            }),
+            caps,
+            &roots,
+        );
+        assert!(res.is_err(), "expected env key '{bad_env}' to be rejected");
+    }
+
+    for bad_args in [
+        vec!["--dangerously-skip-permissions"],
+        vec!["--yolo"],
+        vec!["--permission-mode", "bypassPermissions"],
+        vec!["--permission-mode=bypassPermissions"],
+        vec!["--sandbox=danger-full-access"],
+    ] {
+        let res = validate_run_dispatch_params(
+            &serde_json::json!({
+                "run_id": "r-arg",
+                "engine": "claude",
+                "cwd": dir.path().to_string_lossy(),
+                "args": bad_args,
+            }),
+            caps,
+            &roots,
+        );
+        assert!(res.is_err(), "expected dangerous args {bad_args:?} to be rejected");
+    }
+}
+
+#[tokio::test]
+async fn seal35_heartbeat_401_offboards_and_utf8_error_body_never_panics() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use std::sync::atomic::AtomicBool;
+
+    let cjk_err = "错误".repeat(80); // 480 bytes UTF-8
+    let app = Router::new().route(
+        "/api/v1/compute-nodes/heartbeat",
+        post(move || {
+            let body = cjk_err.clone();
+            async move { (StatusCode::UNAUTHORIZED, body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = ComputeNodeConfig::default_for_server(format!("http://{addr}"), "server");
+    cfg.heartbeat_interval_ms = 50;
+    cfg.initial_backoff_ms = 50;
+    let client = ComputeNodeClient::new(cfg, "fdbnode_revoked".into()).unwrap();
+
+    let offboarded = Arc::new(AtomicBool::new(false));
+    let ob_flag = offboarded.clone();
+    client
+        .set_offboard_handler(Arc::new(move |code, _| {
+            if code == WS_CLOSE_CODE_AUTH_REVOKED {
+                ob_flag.store(true, Ordering::SeqCst);
+            }
+        }))
+        .await;
+
+    let shutdown = CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.clone().run_heartbeat_loop(shutdown),
+    )
+    .await
+    .expect("heartbeat loop must exit immediately on 401 offboard");
+
+    assert!(offboarded.load(Ordering::SeqCst));
+    assert!(client.status_snapshot().await.last_error.is_some());
+    srv.abort();
+}
+
+#[tokio::test]
+async fn seal35_task_executor_raii_slot_guard_releases_on_future_drop() {
+    use edge_core::task_executor::{LocalTaskExecutor, LocalTaskRequest, LocalOllamaChatInput, OllamaChatMessage};
+
+    // Slow mock Ollama server that stalls for 5s so we can drop the future mid-await.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/api/chat",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ollama_url = format!("http://{addr}");
+    let exec = Arc::new(LocalTaskExecutor::new(&[], 1, Some(&ollama_url)).unwrap());
+    let req = LocalTaskRequest::LocalOllamaChat {
+        task_id: Some("drop-test".into()),
+        timeout_ms: Some(5_000),
+        payload: LocalOllamaChatInput {
+            model: "qwen".into(),
+            messages: vec![OllamaChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            endpoint_url: Some(format!("http://{addr}/api/chat")),
+            options: None,
+            keep_alive: None,
+        },
+    };
+
+    // Start execute() and immediately cancel/drop the future after 80ms
+    let res = tokio::time::timeout(Duration::from_millis(80), exec.execute(req)).await;
+    assert!(res.is_err(), "expected outer timeout to drop execute() future");
+    assert_eq!(
+        exec.active_slots(),
+        0,
+        "RAII Drop guard must release active_slots to 0 when future is dropped"
+    );
+    srv.abort();
 }

@@ -288,3 +288,82 @@ async fn pcm_ring_buffer_concurrent_stress_and_audio_engine_idle_lifecycle() {
     let _rx = engine.subscribe_levels();
     assert!(engine.spool().list("srv1").unwrap().is_empty());
 }
+
+#[test]
+fn seal35_wav_recovery_parses_extra_riff_chunks_and_spool_enforces_total_cap() {
+    use edge_audio::capture::CaptureMode;
+    use edge_audio::recorder::recover_unfinalized_wav;
+    use edge_audio::spool::{MeetingAudioSpool, SaveSpooledAudioParams};
+    use std::fs;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Construct a WAV file with an extra 12-byte JUNK chunk BEFORE the data chunk
+    //    (so `data` starts at offset 56, NOT hardcoded offset 36/40!)
+    let wav_path = dir.path().join("with-junk.wav");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"RIFF");
+    raw.extend_from_slice(&0u32.to_le_bytes()); // unfinalized RIFF size = 0
+    raw.extend_from_slice(b"WAVE");
+    // fmt  chunk (16 bytes payload)
+    raw.extend_from_slice(b"fmt ");
+    raw.extend_from_slice(&16u32.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    raw.extend_from_slice(&1u16.to_le_bytes()); // mono
+    raw.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    raw.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    raw.extend_from_slice(&2u16.to_le_bytes()); // block align
+    raw.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    // Extra JUNK chunk (12 bytes payload)
+    raw.extend_from_slice(b"JUNK");
+    raw.extend_from_slice(&12u32.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 12]);
+    // data chunk at offset 56 (size at offset 60, payload at offset 64)
+    raw.extend_from_slice(b"data");
+    raw.extend_from_slice(&0u32.to_le_bytes()); // unfinalized data size = 0
+    let pcm_bytes = vec![0x11u8; 320]; // 160 samples
+    raw.extend_from_slice(&pcm_bytes);
+    fs::write(&wav_path, &raw).unwrap();
+
+    let recovered_data_bytes = recover_unfinalized_wav(&wav_path).unwrap();
+    assert_eq!(recovered_data_bytes, 320);
+
+    let patched = fs::read(&wav_path).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(patched[4..8].try_into().unwrap()) as usize,
+        patched.len() - 8
+    );
+    assert_eq!(
+        u32::from_le_bytes(patched[60..64].try_into().unwrap()),
+        320
+    );
+    // JUNK chunk at offset 36..56 must NOT have been corrupted!
+    assert_eq!(&patched[36..40], b"JUNK");
+
+    // 2. MeetingAudioSpool enforces total cap across multiple recordings
+    let spool = MeetingAudioSpool::open_with_limits(dir.path().join("spool"), 2048, 3000).unwrap();
+    let payload = vec![0x42u8; 1800];
+    let first = spool
+        .save_bytes(SaveSpooledAudioParams {
+            server_id: "srv-cap",
+            title: "Rec 1",
+            space_slug: None,
+            mime_type: "audio/wav",
+            bytes: &payload,
+            duration_ms: Some(100),
+            capture_mode: CaptureMode::Mic,
+        })
+        .unwrap();
+    assert_eq!(first.size_bytes, 1800);
+    // Second 1800-byte save exceeds 3000-byte total cap -> must fail
+    let second = spool.save_bytes(SaveSpooledAudioParams {
+        server_id: "srv-cap",
+        title: "Rec 2",
+        space_slug: None,
+        mime_type: "audio/wav",
+        bytes: &payload,
+        duration_ms: Some(100),
+        capture_mode: CaptureMode::Mic,
+    });
+    assert!(second.is_err(), "total spool size cap must reject second recording");
+}

@@ -12,6 +12,7 @@ pub mod spool;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,7 @@ struct ActiveCaptureSession {
     capture_mode: CaptureMode,
     wav_path: PathBuf,
     encode_flac: bool,
+    tcc_suspected: Arc<AtomicBool>,
     mic_stream: MicCaptureStream,
     #[cfg(target_os = "macos")]
     _macos_tap: Option<cidre::core_audio::TapGuard>,
@@ -168,7 +170,7 @@ impl AudioEngine {
                 session_id: Some(sess.session_id.clone()),
                 capture_mode: Some(sess.capture_mode),
                 wav_path: Some(sess.wav_path.to_string_lossy().to_string()),
-                tcc_permission_suspected: false,
+                tcc_permission_suspected: sess.tcc_suspected.load(Ordering::Relaxed),
             },
             None => CaptureStatusSnapshot {
                 active: false,
@@ -230,6 +232,8 @@ impl AudioEngine {
             LevelAggregator::new(Duration::from_millis(DEFAULT_LEVEL_EMIT_INTERVAL_MS));
         let level_tx = self.level_tx.clone();
         let sid_worker = session_id.clone();
+        let tcc_suspected = Arc::new(AtomicBool::new(false));
+        let tcc_worker = tcc_suspected.clone();
 
         let worker = tokio::spawn(async move {
             let mut raw_buf = Vec::with_capacity(4096);
@@ -256,12 +260,13 @@ impl AudioEngine {
 
                 let (consecutive_silent_ms, tcc_permission_suspected) =
                     silence_detector.observe(&mono_buf, src_rate);
+                tcc_worker.store(tcc_permission_suspected, Ordering::Relaxed);
 
-                let mono_16k = resampler.process(&mono_buf).unwrap_or_default();
+                let mono_16k = resampler.process(&mono_buf)?;
                 f32_to_i16_into(&mono_16k, &mut pcm_i16_buf);
                 let speech_detected = vad.process_16k_i16(&pcm_i16_buf);
                 if !pcm_i16_buf.is_empty() {
-                    let _ = wav_writer.write_i16_samples(&pcm_i16_buf);
+                    wav_writer.write_i16_samples(&pcm_i16_buf)?;
                 }
 
                 // Aggregate RMS/peak/VAD frames to ~20 Hz (50ms) before broadcasting over IPC SSE.
@@ -290,6 +295,7 @@ impl AudioEngine {
             }
 
             let tcc_flag = silence_detector.is_tcc_suspected();
+            tcc_worker.store(tcc_flag, Ordering::Relaxed);
             let (final_path, dur_ms, size) = wav_writer.finalize()?;
             Ok((final_path, dur_ms, size, tcc_flag))
         });
@@ -307,6 +313,7 @@ impl AudioEngine {
             capture_mode: req.capture_mode,
             wav_path,
             encode_flac: req.encode_flac,
+            tcc_suspected,
             mic_stream,
             #[cfg(target_os = "macos")]
             _macos_tap: macos_tap,

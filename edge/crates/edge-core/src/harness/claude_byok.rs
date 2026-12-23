@@ -6,16 +6,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 
-use crate::discovery::build_sanitized_env;
+use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessProtocol,
     LocalHarnessSession, ManagedProcess, PermissionDecision, PermissionOption, RunLifecycleState,
-    RunRaceStateMachine, read_ndjson_lines, sanitize_extra_args, spawn_stderr_collector,
-    spawn_stdin_json_writer,
+    RunRaceStateMachine, read_ndjson_lines_to_channel, sanitize_cli_option_value,
+    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
 
 /// Enforces ADR-08 Claude Code compliance rules before spawning any child process.
@@ -24,13 +26,11 @@ pub fn build_claude_byok_env(
     allow_personal_cli_opt_in: bool,
 ) -> EdgeResult<(HashMap<String, String>, &'static str)> {
     let mut env = build_sanitized_env(&["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"]);
-    for (k, v) in extra_env {
-        let up = k.to_ascii_uppercase();
-        if up == "CLAUDE_CODE_OAUTH_TOKEN" || up == "ANTHROPIC_OAUTH_TOKEN" {
-            continue;
-        }
-        env.insert(k.clone(), v.clone());
-    }
+    apply_sanitized_extra_env(
+        &mut env,
+        extra_env,
+        &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"],
+    );
     let has_api_key = env
         .get("ANTHROPIC_API_KEY")
         .is_some_and(|v| !v.trim().is_empty());
@@ -64,12 +64,17 @@ impl ClaudeByokAdapter {
         ];
         if let Some(ref model) = ctx.request.model {
             args.push("--model".to_string());
-            args.push(model.clone());
+            args.push(sanitize_cli_option_value("model", model)?);
         }
-        if let Some(ref sid) = ctx.request.external_session_id {
-            args.push("--resume".to_string());
-            args.push(sid.clone());
-        }
+        let initial_sid = match ctx.request.external_session_id {
+            Some(ref sid) => {
+                let clean = sanitize_cli_option_value("external_session_id", sid)?;
+                args.push("--resume".to_string());
+                args.push(clean.clone());
+                Some(clean)
+            }
+            None => None,
+        };
         args.extend(sanitize_extra_args(&ctx.request.args)?);
 
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
@@ -77,7 +82,8 @@ impl ClaudeByokAdapter {
 
         let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)?;
         let pid = spawned.process.pid();
-        let stdin_tx = spawn_stdin_json_writer(spawned.stdin);
+        let done_token = CancellationToken::new();
+        let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
         let stderr_buf = spawn_stderr_collector(spawned.stderr);
         let ctrl_seq = Arc::new(AtomicU64::new(0));
 
@@ -88,8 +94,14 @@ impl ClaudeByokAdapter {
             let sm = state_machine.clone();
             let stdin = stdin_tx.clone();
             let seq = ctrl_seq.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                while let Some((prompt, mode)) = steer_rx.recv().await {
+                loop {
+                    let maybe_item = tokio::select! {
+                        _ = done.cancelled() => None,
+                        item = steer_rx.recv() => item,
+                    };
+                    let Some((prompt, mode)) = maybe_item else { break };
                     let dispatch_now = sm
                         .lock()
                         .await
@@ -121,8 +133,13 @@ impl ClaudeByokAdapter {
             let sm = state_machine.clone();
             let stdin = stdin_tx.clone();
             let seq = ctrl_seq.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                if let Some(reason) = cancel_rx.recv().await
+                let maybe_reason = tokio::select! {
+                    _ = done.cancelled() => None,
+                    r = cancel_rx.recv() => r,
+                };
+                if let Some(reason) = maybe_reason
                     && sm.lock().await.begin_cancel(&reason)
                 {
                     let id = format!("ctrl-{}", seq.fetch_add(1, Ordering::Relaxed) + 1);
@@ -148,41 +165,67 @@ impl ClaudeByokAdapter {
         let run_id = ctx.request.run_id.clone();
         let server_id = ctx.request.server_id.clone();
         let conversation_id = ctx.request.conversation_id.clone();
-        let initial_sid = ctx.request.external_session_id.clone();
         let sm_loop = state_machine.clone();
         let proc_loop = spawned.process.clone();
         let event_tx = ctx.event_tx.clone();
         let stdin_reader = stdin_tx.clone();
         let seq_reader = ctrl_seq.clone();
+        let timeout_ms = ctx.request.timeout_ms;
+        let kill_grace = ctx.kill_grace;
+        let done_for_loop = done_token;
 
         let exit_handle = tokio::spawn(async move {
             let mut session_id = initial_sid;
             let mut accumulated_text = String::new();
             let mut saw_stream_delta = false;
             let stdout = spawned.stdout;
-
-            let emit = |sm: &mut RunRaceStateMachine,
-                        payload: LocalHarnessEventPayload,
-                        tx: &mpsc::Sender<LocalHarnessEvent>| {
-                let seq = sm.next_seq();
-                let _ = tx.try_send(LocalHarnessEvent::new(
-                    run_id.clone(),
-                    server_id.clone(),
-                    conversation_id.clone(),
-                    seq,
-                    payload,
-                ));
-            };
+            let mut broke_on_turn_end = false;
 
             let (line_tx, mut line_rx) = mpsc::channel::<String>(256);
             let reader_task = tokio::spawn(async move {
-                read_ndjson_lines(stdout, |line| {
-                    let _ = line_tx.try_send(line);
-                })
-                .await;
+                read_ndjson_lines_to_channel(stdout, line_tx).await;
             });
 
-            while let Some(line) = line_rx.recv().await {
+            let timeout_sleep = tokio::time::sleep(
+                timeout_ms
+                    .map(|ms| Duration::from_millis(ms.max(50)))
+                    .unwrap_or_else(|| Duration::from_secs(86_400 * 365)),
+            );
+            tokio::pin!(timeout_sleep);
+            let has_timeout = timeout_ms.is_some();
+
+            loop {
+                let maybe_line = tokio::select! {
+                    line = line_rx.recv() => line,
+                    _ = &mut timeout_sleep, if has_timeout => {
+                        let ms = timeout_ms.unwrap_or(0);
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if sm.mark_failed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Error {
+                                        code: "TIMEOUT".into(),
+                                        message: format!("claude harness run timed out after {ms}ms"),
+                                        recoverable: Some(false),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
+                        }
+                        broke_on_turn_end = true;
+                        break;
+                    }
+                };
+                let Some(line) = maybe_line else { break };
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
@@ -203,15 +246,19 @@ impl ClaudeByokAdapter {
                                     if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
                                         saw_stream_delta = true;
                                         accumulated_text.push_str(text);
-                                        let mut sm = sm_loop.lock().await;
-                                        emit(
-                                            &mut sm,
-                                            LocalHarnessEventPayload::TextDelta {
-                                                text: text.to_string(),
-                                                message_id: None,
-                                            },
-                                            &event_tx,
-                                        );
+                                        let seq = sm_loop.lock().await.next_seq();
+                                        let _ = event_tx
+                                            .send(LocalHarnessEvent::new(
+                                                run_id.clone(),
+                                                server_id.clone(),
+                                                conversation_id.clone(),
+                                                seq,
+                                                LocalHarnessEventPayload::TextDelta {
+                                                    text: text.to_string(),
+                                                    message_id: None,
+                                                },
+                                            ))
+                                            .await;
                                     }
                                 }
                                 Some("thinking_delta") => {
@@ -220,15 +267,19 @@ impl ClaudeByokAdapter {
                                         .or_else(|| delta.get("text"))
                                         .and_then(|v| v.as_str())
                                     {
-                                        let mut sm = sm_loop.lock().await;
-                                        emit(
-                                            &mut sm,
-                                            LocalHarnessEventPayload::ThinkingDelta {
-                                                text: thinking.to_string(),
-                                                message_id: None,
-                                            },
-                                            &event_tx,
-                                        );
+                                        let seq = sm_loop.lock().await.next_seq();
+                                        let _ = event_tx
+                                            .send(LocalHarnessEvent::new(
+                                                run_id.clone(),
+                                                server_id.clone(),
+                                                conversation_id.clone(),
+                                                seq,
+                                                LocalHarnessEventPayload::ThinkingDelta {
+                                                    text: thinking.to_string(),
+                                                    message_id: None,
+                                                },
+                                            ))
+                                            .await;
                                     }
                                 }
                                 _ => {}
@@ -245,15 +296,19 @@ impl ClaudeByokAdapter {
                                 if btype == "text" && !saw_stream_delta {
                                     if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
                                         accumulated_text.push_str(t);
-                                        let mut sm = sm_loop.lock().await;
-                                        emit(
-                                            &mut sm,
-                                            LocalHarnessEventPayload::TextDelta {
-                                                text: t.to_string(),
-                                                message_id: None,
-                                            },
-                                            &event_tx,
-                                        );
+                                        let seq = sm_loop.lock().await.next_seq();
+                                        let _ = event_tx
+                                            .send(LocalHarnessEvent::new(
+                                                run_id.clone(),
+                                                server_id.clone(),
+                                                conversation_id.clone(),
+                                                seq,
+                                                LocalHarnessEventPayload::TextDelta {
+                                                    text: t.to_string(),
+                                                    message_id: None,
+                                                },
+                                            ))
+                                            .await;
                                     }
                                 } else if btype == "tool_use" {
                                     let tool_call_id = b
@@ -271,17 +326,21 @@ impl ClaudeByokAdapter {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("tool")
                                         .to_string();
-                                    let mut sm = sm_loop.lock().await;
-                                    emit(
-                                        &mut sm,
-                                        LocalHarnessEventPayload::ToolCall {
-                                            tool_call_id,
-                                            tool_name,
-                                            input: b.get("input").cloned(),
-                                            status: Some("running".to_string()),
-                                        },
-                                        &event_tx,
-                                    );
+                                    let seq = sm_loop.lock().await.next_seq();
+                                    let _ = event_tx
+                                        .send(LocalHarnessEvent::new(
+                                            run_id.clone(),
+                                            server_id.clone(),
+                                            conversation_id.clone(),
+                                            seq,
+                                            LocalHarnessEventPayload::ToolCall {
+                                                tool_call_id,
+                                                tool_name,
+                                                input: b.get("input").cloned(),
+                                                status: Some("running".to_string()),
+                                            },
+                                        ))
+                                        .await;
                                 }
                             }
                         }
@@ -298,17 +357,21 @@ impl ClaudeByokAdapter {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("claude-tool")
                                         .to_string();
-                                    let mut sm = sm_loop.lock().await;
-                                    emit(
-                                        &mut sm,
-                                        LocalHarnessEventPayload::ToolResult {
-                                            tool_call_id,
-                                            tool_name: None,
-                                            output: b.get("content").cloned(),
-                                            is_error: b.get("is_error").and_then(|v| v.as_bool()),
-                                        },
-                                        &event_tx,
-                                    );
+                                    let seq = sm_loop.lock().await.next_seq();
+                                    let _ = event_tx
+                                        .send(LocalHarnessEvent::new(
+                                            run_id.clone(),
+                                            server_id.clone(),
+                                            conversation_id.clone(),
+                                            seq,
+                                            LocalHarnessEventPayload::ToolResult {
+                                                tool_call_id,
+                                                tool_name: None,
+                                                output: b.get("content").cloned(),
+                                                is_error: b.get("is_error").and_then(|v| v.as_bool()),
+                                            },
+                                        ))
+                                        .await;
                                 }
                             }
                         }
@@ -338,106 +401,135 @@ impl ClaudeByokAdapter {
                             let rid_clone = request_id.clone();
                             let orig_clone = original_input.clone();
                             let reply_tx = stdin_reader.clone();
-                            let mut sm = sm_loop.lock().await;
-                            let registered = sm.register_permission(
-                                request_id.clone(),
-                                Box::new(move |dec: PermissionDecision| {
-                                    let inner = if dec.behavior == "allow" {
-                                        serde_json::json!({
-                                            "behavior": "allow",
-                                            "updatedInput": dec.updated_input.unwrap_or(orig_clone),
-                                        })
-                                    } else {
-                                        serde_json::json!({
-                                            "behavior": "deny",
-                                            "message": dec.reason.unwrap_or_else(|| "Denied by user".into()),
-                                        })
-                                    };
-                                    let _ = reply_tx.try_send(serde_json::json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": rid_clone,
-                                            "response": inner,
-                                        }
-                                    }));
-                                }),
-                            );
-                            if registered {
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::PermissionRequest {
-                                        request_id,
-                                        tool_name: tool_name.clone(),
-                                        title: Some(tool_name),
-                                        description: None,
-                                        input: Some(original_input),
-                                        options: vec![
-                                            PermissionOption {
-                                                option_id: "allow".into(),
-                                                label: "Allow".into(),
-                                                kind: Some("allow_once".into()),
-                                            },
-                                            PermissionOption {
-                                                option_id: "deny".into(),
-                                                label: "Deny".into(),
-                                                kind: Some("reject_once".into()),
-                                            },
-                                        ],
-                                        raw_kind: Some("can_use_tool".into()),
-                                    },
-                                    &event_tx,
+                            let maybe_ev = {
+                                let mut sm = sm_loop.lock().await;
+                                let registered = sm.register_permission(
+                                    request_id.clone(),
+                                    Box::new(move |dec: PermissionDecision| {
+                                        let inner = if dec.behavior == "allow" {
+                                            serde_json::json!({
+                                                "behavior": "allow",
+                                                "updatedInput": dec.updated_input.unwrap_or(orig_clone),
+                                            })
+                                        } else {
+                                            serde_json::json!({
+                                                "behavior": "deny",
+                                                "message": dec.reason.unwrap_or_else(|| "Denied by user".into()),
+                                            })
+                                        };
+                                        let payload = serde_json::json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "subtype": "success",
+                                                "request_id": rid_clone,
+                                                "response": inner,
+                                            }
+                                        });
+                                        tokio::spawn(async move {
+                                            let _ = reply_tx.send(payload).await;
+                                        });
+                                    }),
                                 );
+                                if registered {
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::PermissionRequest {
+                                            request_id,
+                                            tool_name: tool_name.clone(),
+                                            title: Some(tool_name),
+                                            description: None,
+                                            input: Some(original_input),
+                                            options: vec![
+                                                PermissionOption {
+                                                    option_id: "allow".into(),
+                                                    label: "Allow".into(),
+                                                    kind: Some("allow_once".into()),
+                                                },
+                                                PermissionOption {
+                                                    option_id: "deny".into(),
+                                                    label: "Deny".into(),
+                                                    kind: Some("reject_once".into()),
+                                                },
+                                            ],
+                                            raw_kind: Some("can_use_tool".into()),
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(ev) = maybe_ev {
+                                let _ = event_tx.send(ev).await;
                             }
                         }
                     }
                     "result" => {
                         let is_error = obj.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let mut sm = sm_loop.lock().await;
-                        if is_error {
-                            if sm.mark_failed() {
-                                let msg = obj
-                                    .get("result")
-                                    .or_else(|| obj.get("error"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Claude run failed")
-                                    .to_string();
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::Error {
-                                        code: "CLAUDE_RESULT_ERROR".into(),
-                                        message: msg,
-                                        recoverable: Some(false),
-                                    },
-                                    &event_tx,
-                                );
-                            }
-                        } else if sm.mark_completed() {
-                            if accumulated_text.is_empty()
-                                && let Some(res_text) = obj.get("result").and_then(|v| v.as_str())
-                            {
-                                accumulated_text = res_text.to_string();
-                            }
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::Done {
-                                    stop_reason: obj
-                                        .get("subtype")
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if is_error {
+                                if sm.mark_failed() {
+                                    let msg = obj
+                                        .get("result")
+                                        .or_else(|| obj.get("error"))
                                         .and_then(|v| v.as_str())
-                                        .map(ToString::to_string)
-                                        .or_else(|| Some("success".into())),
-                                    external_session_id: session_id.clone(),
-                                    content: if accumulated_text.is_empty() {
-                                        None
-                                    } else {
-                                        Some(accumulated_text.clone())
+                                        .unwrap_or("Claude run failed")
+                                        .to_string();
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Error {
+                                            code: "CLAUDE_RESULT_ERROR".into(),
+                                            message: msg,
+                                            recoverable: Some(false),
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else if sm.mark_completed() {
+                                if accumulated_text.is_empty()
+                                    && let Some(res_text) = obj.get("result").and_then(|v| v.as_str())
+                                {
+                                    accumulated_text = res_text.to_string();
+                                }
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Done {
+                                        stop_reason: obj
+                                            .get("subtype")
+                                            .and_then(|v| v.as_str())
+                                            .map(ToString::to_string)
+                                            .or_else(|| Some("success".into())),
+                                        external_session_id: session_id.clone(),
+                                        content: if accumulated_text.is_empty() {
+                                            None
+                                        } else {
+                                            Some(accumulated_text.clone())
+                                        },
+                                        usage: None,
+                                        billing_mode: Some(effective_billing.to_string()),
                                     },
-                                    usage: None,
-                                    billing_mode: Some(effective_billing.to_string()),
-                                },
-                                &event_tx,
-                            );
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
                         }
+                        broke_on_turn_end = true;
                         break;
                     }
                     "error" => {
@@ -447,70 +539,117 @@ impl ClaudeByokAdapter {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Claude CLI error")
                             .to_string();
-                        let mut sm = sm_loop.lock().await;
-                        if sm.mark_failed() {
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::Error {
-                                    code: "CLAUDE_ERROR".into(),
-                                    message: msg,
-                                    recoverable: Some(false),
-                                },
-                                &event_tx,
-                            );
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if sm.mark_failed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Error {
+                                        code: "CLAUDE_ERROR".into(),
+                                        message: msg,
+                                        recoverable: Some(false),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
                         }
                     }
                     _ => {}
                 }
             }
 
-            let _ = reader_task.await;
-            let status = proc_loop.wait().await;
-            let mut sm = sm_loop.lock().await;
-            if !sm.is_terminal() {
-                if sm.state() == RunLifecycleState::Cancelling {
-                    sm.mark_cancelled();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("cancelled".into()),
-                            external_session_id: session_id,
-                            content: None,
-                            usage: None,
-                            billing_mode: Some(effective_billing.to_string()),
-                        },
-                        &event_tx,
-                    );
-                } else if status.as_ref().is_ok_and(|s| s.success()) {
-                    sm.mark_completed();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("end_turn".into()),
-                            external_session_id: session_id,
-                            content: if accumulated_text.is_empty() {
-                                None
-                            } else {
-                                Some(accumulated_text)
-                            },
-                            usage: None,
-                            billing_mode: Some(effective_billing.to_string()),
-                        },
-                        &event_tx,
-                    );
-                } else {
-                    sm.mark_failed();
-                    let detail = stderr_buf.lock().await.trim().to_string();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Error {
-                            code: "PROCESS_EXIT".into(),
-                            message: format!("claude exited unexpectedly: {detail}"),
-                            recoverable: Some(false),
-                        },
-                        &event_tx,
-                    );
+            done_for_loop.cancel();
+            drop(stdin_reader);
+            drop(line_rx);
+
+            let status = if broke_on_turn_end {
+                match tokio::time::timeout(
+                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                    proc_loop.wait(),
+                )
+                .await
+                {
+                    Ok(st) => st,
+                    Err(_) => {
+                        proc_loop.kill_tree(kill_grace).await;
+                        proc_loop.wait().await
+                    }
                 }
+            } else {
+                proc_loop.wait().await
+            };
+            reader_task.abort();
+            let _ = reader_task.await;
+
+            let detail = stderr_buf.lock().await.trim().to_string();
+            let final_ev = {
+                let mut sm = sm_loop.lock().await;
+                if !sm.is_terminal() {
+                    if sm.state() == RunLifecycleState::Cancelling {
+                        sm.mark_cancelled();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("cancelled".into()),
+                                external_session_id: session_id,
+                                content: None,
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else if status.as_ref().is_ok_and(|s| s.success()) {
+                        sm.mark_completed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("end_turn".into()),
+                                external_session_id: session_id,
+                                content: if accumulated_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(accumulated_text)
+                                },
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else {
+                        sm.mark_failed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Error {
+                                code: "PROCESS_EXIT".into(),
+                                message: format!("claude exited unexpectedly: {detail}"),
+                                recoverable: Some(false),
+                            },
+                        ))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(ev) = final_ev {
+                let _ = event_tx.send(ev).await;
             }
         });
 

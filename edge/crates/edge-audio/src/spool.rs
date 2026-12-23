@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::capture::CaptureMode;
 use crate::{AudioError, AudioResult};
 
-pub const DEFAULT_AUDIO_SPOOL_MAX_BYTES: u64 = 150 * 1024 * 1024; // 150 MiB
+pub const DEFAULT_AUDIO_SPOOL_MAX_BYTES: u64 = 150 * 1024 * 1024; // 150 MiB per recording
+pub const DEFAULT_AUDIO_SPOOL_TOTAL_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB global cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +34,7 @@ pub struct SpooledAudioEntry {
 pub struct MeetingAudioSpool {
     base_dir: PathBuf,
     max_recording_bytes: u64,
+    max_total_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -48,14 +50,51 @@ pub struct SaveSpooledAudioParams<'a> {
 
 impl MeetingAudioSpool {
     pub fn open(base_dir: impl AsRef<Path>, max_recording_bytes: Option<u64>) -> AudioResult<Self> {
+        let per_rec = max_recording_bytes
+            .unwrap_or(DEFAULT_AUDIO_SPOOL_MAX_BYTES)
+            .max(1024);
+        let total = match max_recording_bytes {
+            Some(v) => v.max(1024).saturating_mul(4),
+            None => DEFAULT_AUDIO_SPOOL_TOTAL_MAX_BYTES,
+        };
+        Self::open_with_limits(base_dir, per_rec, total)
+    }
+
+    pub fn open_with_limits(
+        base_dir: impl AsRef<Path>,
+        max_recording_bytes: u64,
+        max_total_bytes: u64,
+    ) -> AudioResult<Self> {
         let base_dir = base_dir.as_ref().to_path_buf();
         ensure_private_dir(&base_dir)?;
+        let per_rec = max_recording_bytes.max(1024);
         Ok(Self {
             base_dir,
-            max_recording_bytes: max_recording_bytes
-                .unwrap_or(DEFAULT_AUDIO_SPOOL_MAX_BYTES)
-                .max(1024),
+            max_recording_bytes: per_rec,
+            max_total_bytes: max_total_bytes.max(per_rec),
         })
+    }
+
+    pub fn total_spooled_bytes(&self) -> u64 {
+        let Ok(servers) = fs::read_dir(&self.base_dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for srv in servers.flatten() {
+            if !srv.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(srv.path()) {
+                for f in files.flatten() {
+                    if let Ok(meta) = f.metadata()
+                        && meta.is_file()
+                    {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
     }
 
     pub fn sanitize_server_id(raw: &str) -> AudioResult<String> {
@@ -103,6 +142,13 @@ impl MeetingAudioSpool {
             return Err(AudioError::Spool(format!(
                 "audio recording exceeds {} byte ceiling",
                 self.max_recording_bytes
+            )));
+        }
+        let current_total = self.total_spooled_bytes();
+        if current_total.saturating_add(bytes.len() as u64) > self.max_total_bytes {
+            return Err(AudioError::Spool(format!(
+                "total audio spool size would exceed {} byte ceiling",
+                self.max_total_bytes
             )));
         }
         let safe_server = Self::sanitize_server_id(server_id)?;
@@ -218,23 +264,51 @@ fn extension_for_mime(mime: &str) -> &'static str {
 }
 
 fn ensure_private_dir(dir: &Path) -> AudioResult<()> {
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AudioError::Spool(format!(
+                        "spool directory '{}' must be a real directory",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+            }
+            Err(e) => return Err(AudioError::Io(e)),
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
     }
     Ok(())
 }
 
 fn write_private_atomic(target: &Path, bytes: &[u8]) -> AudioResult<()> {
+    use std::io::Write;
     let tmp = target.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, bytes)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    drop(f);
     fs::rename(&tmp, target)?;
     Ok(())
 }

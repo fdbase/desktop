@@ -8,14 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use crate::discovery::build_sanitized_env;
+use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
+use crate::harness::claude_byok::build_claude_byok_env;
+use crate::harness::codex_app_server::build_codex_child_env;
 use crate::harness::types::{
-    AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessMcpServerConfig,
-    LocalHarnessProtocol, LocalHarnessSession, ManagedProcess, PermissionDecision,
-    PermissionOption, RunLifecycleState, RunRaceStateMachine, read_ndjson_lines,
-    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer,
+    AdapterStartContext, LocalHarnessBillingMode, LocalHarnessEvent, LocalHarnessEventPayload,
+    LocalHarnessMcpServerConfig, LocalHarnessProtocol, LocalHarnessSession, ManagedProcess,
+    PermissionDecision, PermissionOption, RunLifecycleState, RunRaceStateMachine,
+    read_ndjson_lines_to_channel, sanitize_cli_option_value, sanitize_extra_args,
+    spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -93,25 +97,42 @@ impl AcpStdioAdapter {
 
         let mut args: Vec<String> = spec.args.iter().map(|s| (*s).to_string()).collect();
         args.extend(sanitize_extra_args(&ctx.request.args)?);
+        let initial_ext_sid = match ctx.request.external_session_id {
+            Some(ref sid) => Some(sanitize_cli_option_value("external_session_id", sid)?),
+            None => None,
+        };
 
-        let mut env = build_sanitized_env(&[]);
-        for (k, v) in &ctx.env {
-            env.insert(k.clone(), v.clone());
-        }
+        // Enforce ADR-08 env scrubbing for codex-acp and claude-agent-acp, and block dangerous
+        // env keys across ALL ACP engines.
+        let (env, effective_billing) = match spec.engine {
+            "codex-acp" => build_codex_child_env(
+                &ctx.env,
+                ctx.home_dir.as_deref(),
+                ctx.request.billing_mode.unwrap_or(LocalHarnessBillingMode::Auto),
+            ),
+            "claude-agent-acp" => {
+                build_claude_byok_env(&ctx.env, ctx.request.allow_personal_cli_opt_in)?
+            }
+            _ => {
+                let mut e = build_sanitized_env(&[]);
+                apply_sanitized_extra_env(&mut e, &ctx.env, &[]);
+                (e, "byos_local")
+            }
+        };
 
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
         let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &env)?;
         let pid = spawned.process.pid();
-        let stdin_tx = spawn_stdin_json_writer(spawned.stdin);
+        let done_token = CancellationToken::new();
+        let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
         let stderr_buf = spawn_stderr_collector(spawned.stderr);
 
         let rpc_seq = Arc::new(AtomicU64::new(0));
         let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<EdgeResult<serde_json::Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let session_id_slot: Arc<Mutex<Option<String>>> =
-            Arc::new(Mutex::new(ctx.request.external_session_id.clone()));
+        let session_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_ext_sid));
         let queued_follow_ups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         let (steer_tx, mut steer_rx) = mpsc::channel::<(String, String)>(16);
@@ -120,8 +141,14 @@ impl AcpStdioAdapter {
         {
             let sm = state_machine.clone();
             let q = queued_follow_ups.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                while let Some((prompt, mode)) = steer_rx.recv().await {
+                loop {
+                    let maybe_item = tokio::select! {
+                        _ = done.cancelled() => None,
+                        item = steer_rx.recv() => item,
+                    };
+                    let Some((prompt, mode)) = maybe_item else { break };
                     if let Ok(true) = sm.lock().await.prepare_steer(prompt.clone(), mode) {
                         q.lock().await.push(prompt);
                     }
@@ -134,8 +161,13 @@ impl AcpStdioAdapter {
             let stdin = stdin_tx.clone();
             let sid_slot = session_id_slot.clone();
             let q = queued_follow_ups.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                if let Some(reason) = cancel_rx.recv().await {
+                let maybe_reason = tokio::select! {
+                    _ = done.cancelled() => None,
+                    r = cancel_rx.recv() => r,
+                };
+                if let Some(reason) = maybe_reason {
                     let first = sm.lock().await.begin_cancel(&reason);
                     q.lock().await.clear();
                     if first && let Some(sid) = sid_slot.lock().await.clone() {
@@ -157,7 +189,8 @@ impl AcpStdioAdapter {
         let resolved_cwd = ctx.resolved_cwd.to_string_lossy().to_string();
         let mcp_servers = format_acp_mcp_servers(&ctx.request.mcp_servers);
         let initial_prompt = ctx.request.prompt.clone();
-        let prompt_timeout = Duration::from_millis(ctx.request.timeout_ms.unwrap_or(300_000));
+        let timeout_ms = ctx.request.timeout_ms;
+        let prompt_timeout = Duration::from_millis(timeout_ms.unwrap_or(300_000).max(50));
 
         // Workflow task: initialize -> session/new -> session/prompt loop
         let pending_wf = pending_rpc.clone();
@@ -169,6 +202,7 @@ impl AcpStdioAdapter {
         let run_id_wf = run_id.clone();
         let proc_wf = spawned.process.clone();
         let kill_grace = ctx.kill_grace;
+        let (wf_done_tx, mut wf_done_rx) = oneshot::channel::<EdgeResult<()>>();
 
         let send_rpc = move |method: String, params: serde_json::Value, timeout: Duration| {
             let pending = pending_wf.clone();
@@ -178,7 +212,7 @@ impl AcpStdioAdapter {
                 let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let (tx, rx) = oneshot::channel();
                 pending.lock().await.insert(id, tx);
-                stdin
+                if stdin
                     .send(serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -186,20 +220,31 @@ impl AcpStdioAdapter {
                         "params": params,
                     }))
                     .await
-                    .map_err(|_| EdgeError::Harness {
+                    .is_err()
+                {
+                    pending.lock().await.remove(&id);
+                    return Err(EdgeError::Harness {
                         code: "PROTOCOL_ERROR",
                         message: format!("failed writing ACP RPC '{method}'"),
-                    })?;
-                tokio::time::timeout(timeout, rx)
-                    .await
-                    .map_err(|_| EdgeError::Harness {
-                        code: "PROTOCOL_ERROR",
-                        message: format!("ACP RPC '{method}' timed out"),
-                    })?
-                    .map_err(|_| EdgeError::Harness {
-                        code: "PROTOCOL_ERROR",
-                        message: format!("ACP RPC '{method}' channel dropped"),
-                    })?
+                    });
+                }
+                match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => {
+                        pending.lock().await.remove(&id);
+                        Err(EdgeError::Harness {
+                            code: "PROTOCOL_ERROR",
+                            message: format!("ACP RPC '{method}' channel dropped"),
+                        })
+                    }
+                    Err(_) => {
+                        pending.lock().await.remove(&id);
+                        Err(EdgeError::Harness {
+                            code: "PROTOCOL_ERROR",
+                            message: format!("ACP RPC '{method}' timed out"),
+                        })
+                    }
+                }
             }
         };
 
@@ -265,6 +310,7 @@ impl AcpStdioAdapter {
             if res.is_err() && !sm_wf.lock().await.is_cancelling_or_terminal() {
                 proc_wf.kill_tree(kill_grace).await;
             }
+            let _ = wf_done_tx.send(res);
         });
 
         let sm_loop = state_machine.clone();
@@ -274,33 +320,146 @@ impl AcpStdioAdapter {
         let stdin_reader = stdin_tx.clone();
         let sid_reader = session_id_slot.clone();
         let seq_reader = rpc_seq.clone();
+        let done_for_loop = done_token;
 
         let exit_handle = tokio::spawn(async move {
             let mut accumulated_text = String::new();
             let stdout = spawned.stdout;
-
-            let emit = |sm: &mut RunRaceStateMachine,
-                        payload: LocalHarnessEventPayload,
-                        tx: &mpsc::Sender<LocalHarnessEvent>| {
-                let seq = sm.next_seq();
-                let _ = tx.try_send(LocalHarnessEvent::new(
-                    run_id.clone(),
-                    server_id.clone(),
-                    conversation_id.clone(),
-                    seq,
-                    payload,
-                ));
-            };
+            let mut broke_on_turn_end = false;
 
             let (line_tx, mut line_rx) = mpsc::channel::<String>(256);
             let reader_task = tokio::spawn(async move {
-                read_ndjson_lines(stdout, |line| {
-                    let _ = line_tx.try_send(line);
-                })
-                .await;
+                read_ndjson_lines_to_channel(stdout, line_tx).await;
             });
 
-            while let Some(line) = line_rx.recv().await {
+            let timeout_sleep = tokio::time::sleep(
+                timeout_ms
+                    .map(|ms| Duration::from_millis(ms.max(50)))
+                    .unwrap_or_else(|| Duration::from_secs(86_400 * 365)),
+            );
+            tokio::pin!(timeout_sleep);
+            let has_timeout = timeout_ms.is_some();
+
+            loop {
+                let maybe_line = tokio::select! {
+                    biased;
+                    line = line_rx.recv() => line,
+                    wf_res = &mut wf_done_rx => {
+                        let sid = sid_reader.lock().await.clone();
+                        let maybe_ev = match wf_res {
+                            Ok(Ok(())) => {
+                                let mut sm = sm_loop.lock().await;
+                                if sm.state() == RunLifecycleState::Cancelling {
+                                    sm.mark_cancelled();
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Done {
+                                            stop_reason: Some("cancelled".into()),
+                                            external_session_id: sid,
+                                            content: None,
+                                            usage: None,
+                                            billing_mode: Some(effective_billing.to_string()),
+                                        },
+                                    ))
+                                } else if sm.mark_completed() {
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Done {
+                                            stop_reason: Some("end_turn".into()),
+                                            external_session_id: sid,
+                                            content: if accumulated_text.is_empty() {
+                                                None
+                                            } else {
+                                                Some(accumulated_text.clone())
+                                            },
+                                            usage: None,
+                                            billing_mode: Some(effective_billing.to_string()),
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let mut sm = sm_loop.lock().await;
+                                if sm.state() == RunLifecycleState::Cancelling {
+                                    sm.mark_cancelled();
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Done {
+                                            stop_reason: Some("cancelled".into()),
+                                            external_session_id: sid,
+                                            content: None,
+                                            usage: None,
+                                            billing_mode: Some(effective_billing.to_string()),
+                                        },
+                                    ))
+                                } else if sm.mark_failed() {
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Error {
+                                            code: "ACP_WORKFLOW_ERROR".into(),
+                                            message: err.to_string(),
+                                            recoverable: Some(false),
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
+                        }
+                        broke_on_turn_end = true;
+                        break;
+                    }
+                    _ = &mut timeout_sleep, if has_timeout => {
+                        let ms = timeout_ms.unwrap_or(0);
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if sm.mark_failed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Error {
+                                        code: "TIMEOUT".into(),
+                                        message: format!("ACP harness run timed out after {ms}ms"),
+                                        recoverable: Some(false),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
+                        }
+                        broke_on_turn_end = true;
+                        break;
+                    }
+                };
+                let Some(line) = maybe_line else { break };
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
@@ -358,15 +517,19 @@ impl AcpStdioAdapter {
                                 .and_then(|v| v.as_str())
                             {
                                 accumulated_text.push_str(text);
-                                let mut sm = sm_loop.lock().await;
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::TextDelta {
-                                        text: text.to_string(),
-                                        message_id: None,
-                                    },
-                                    &event_tx,
-                                );
+                                let seq = sm_loop.lock().await.next_seq();
+                                let _ = event_tx
+                                    .send(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::TextDelta {
+                                            text: text.to_string(),
+                                            message_id: None,
+                                        },
+                                    ))
+                                    .await;
                             }
                         }
                         "agent_thought_chunk" => {
@@ -376,15 +539,19 @@ impl AcpStdioAdapter {
                                 .or_else(|| update.get("text"))
                                 .and_then(|v| v.as_str())
                             {
-                                let mut sm = sm_loop.lock().await;
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::ThinkingDelta {
-                                        text: text.to_string(),
-                                        message_id: None,
-                                    },
-                                    &event_tx,
-                                );
+                                let seq = sm_loop.lock().await.next_seq();
+                                let _ = event_tx
+                                    .send(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::ThinkingDelta {
+                                            text: text.to_string(),
+                                            message_id: None,
+                                        },
+                                    ))
+                                    .await;
                             }
                         }
                         "tool_call" => {
@@ -405,20 +572,24 @@ impl AcpStdioAdapter {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("tool")
                                 .to_string();
-                            let mut sm = sm_loop.lock().await;
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::ToolCall {
-                                    tool_call_id,
-                                    tool_name,
-                                    input: update
-                                        .get("rawInput")
-                                        .or_else(|| update.get("input"))
-                                        .cloned(),
-                                    status: Some("running".to_string()),
-                                },
-                                &event_tx,
-                            );
+                            let seq = sm_loop.lock().await.next_seq();
+                            let _ = event_tx
+                                .send(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::ToolCall {
+                                        tool_call_id,
+                                        tool_name,
+                                        input: update
+                                            .get("rawInput")
+                                            .or_else(|| update.get("input"))
+                                            .cloned(),
+                                        status: Some("running".to_string()),
+                                    },
+                                ))
+                                .await;
                         }
                         "tool_call_update" => {
                             let status = update.get("status").and_then(|v| v.as_str());
@@ -433,21 +604,25 @@ impl AcpStdioAdapter {
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string);
                             if matches!(status, Some("completed" | "failed" | "error")) {
-                                let mut sm = sm_loop.lock().await;
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::ToolResult {
-                                        tool_call_id,
-                                        tool_name,
-                                        output: update
-                                            .get("rawOutput")
-                                            .or_else(|| update.get("content"))
-                                            .or_else(|| update.get("output"))
-                                            .cloned(),
-                                        is_error: Some(matches!(status, Some("failed" | "error"))),
-                                    },
-                                    &event_tx,
-                                );
+                                let seq = sm_loop.lock().await.next_seq();
+                                let _ = event_tx
+                                    .send(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::ToolResult {
+                                            tool_call_id,
+                                            tool_name,
+                                            output: update
+                                                .get("rawOutput")
+                                                .or_else(|| update.get("content"))
+                                                .or_else(|| update.get("output"))
+                                                .cloned(),
+                                            is_error: Some(matches!(status, Some("failed" | "error"))),
+                                        },
+                                    ))
+                                    .await;
                             }
                         }
                         _ => {}
@@ -497,49 +672,62 @@ impl AcpStdioAdapter {
                     let reply_id = rpc_id.clone();
                     let reply_tx = stdin_reader.clone();
                     let opts_clone = options.clone();
-                    let mut sm = sm_loop.lock().await;
-                    let registered = sm.register_permission(
-                        req_id_str.clone(),
-                        Box::new(move |dec: PermissionDecision| {
-                            let outcome = if dec.behavior == "allow" {
-                                let selected = dec
-                                    .option_id
-                                    .or_else(|| {
-                                        opts_clone
-                                            .iter()
-                                            .find(|o| {
-                                                o.kind
-                                                    .as_deref()
-                                                    .is_some_and(|k| k.starts_with("allow"))
-                                            })
-                                            .map(|o| o.option_id.clone())
-                                    })
-                                    .unwrap_or_else(|| "allow_once".to_string());
-                                serde_json::json!({ "outcome": "selected", "optionId": selected })
-                            } else {
-                                serde_json::json!({ "outcome": "cancelled" })
-                            };
-                            let _ = reply_tx.try_send(serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": reply_id,
-                                "result": { "outcome": outcome },
-                            }));
-                        }),
-                    );
-                    if registered {
-                        emit(
-                            &mut sm,
-                            LocalHarnessEventPayload::PermissionRequest {
-                                request_id: req_id_str,
-                                tool_name: tool_name.clone(),
-                                title: Some(tool_name),
-                                description: None,
-                                input: params.get("toolCall").cloned(),
-                                options,
-                                raw_kind: Some("session/request_permission".into()),
-                            },
-                            &event_tx,
+                    let maybe_ev = {
+                        let mut sm = sm_loop.lock().await;
+                        let registered = sm.register_permission(
+                            req_id_str.clone(),
+                            Box::new(move |dec: PermissionDecision| {
+                                let outcome = if dec.behavior == "allow" {
+                                    let selected = dec
+                                        .option_id
+                                        .or_else(|| {
+                                            opts_clone
+                                                .iter()
+                                                .find(|o| {
+                                                    o.kind
+                                                        .as_deref()
+                                                        .is_some_and(|k| k.starts_with("allow"))
+                                                })
+                                                .map(|o| o.option_id.clone())
+                                        })
+                                        .unwrap_or_else(|| "allow_once".to_string());
+                                    serde_json::json!({ "outcome": "selected", "optionId": selected })
+                                } else {
+                                    serde_json::json!({ "outcome": "cancelled" })
+                                };
+                                let payload = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": reply_id,
+                                    "result": { "outcome": outcome },
+                                });
+                                tokio::spawn(async move {
+                                    let _ = reply_tx.send(payload).await;
+                                });
+                            }),
                         );
+                        if registered {
+                            let seq = sm.next_seq();
+                            Some(LocalHarnessEvent::new(
+                                run_id.clone(),
+                                server_id.clone(),
+                                conversation_id.clone(),
+                                seq,
+                                LocalHarnessEventPayload::PermissionRequest {
+                                    request_id: req_id_str,
+                                    tool_name: tool_name.clone(),
+                                    title: Some(tool_name),
+                                    description: None,
+                                    input: params.get("toolCall").cloned(),
+                                    options,
+                                    raw_kind: Some("session/request_permission".into()),
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ev) = maybe_ev {
+                        let _ = event_tx.send(ev).await;
                     }
                 } else if let Some(rpc_id) = id_val {
                     let _ = stdin_reader
@@ -552,55 +740,93 @@ impl AcpStdioAdapter {
                 }
             }
 
-            let _ = reader_task.await;
+            done_for_loop.cancel();
+            drop(stdin_reader);
+            drop(line_rx);
+            workflow_task.abort();
             let _ = workflow_task.await;
-            let status = proc_loop.wait().await;
-            let mut sm = sm_loop.lock().await;
-            if !sm.is_terminal() {
-                let sid = sid_reader.lock().await.clone();
-                if sm.state() == RunLifecycleState::Cancelling {
-                    sm.mark_cancelled();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("cancelled".into()),
-                            external_session_id: sid,
-                            content: None,
-                            usage: None,
-                            billing_mode: Some("byos_local".into()),
-                        },
-                        &event_tx,
-                    );
-                } else if status.as_ref().is_ok_and(|s| s.success()) {
-                    sm.mark_completed();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("end_turn".into()),
-                            external_session_id: sid,
-                            content: if accumulated_text.is_empty() {
-                                None
-                            } else {
-                                Some(accumulated_text)
-                            },
-                            usage: None,
-                            billing_mode: Some("byos_local".into()),
-                        },
-                        &event_tx,
-                    );
-                } else {
-                    sm.mark_failed();
-                    let detail = stderr_buf.lock().await.trim().to_string();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Error {
-                            code: "PROCESS_EXIT".into(),
-                            message: format!("ACP process exited unexpectedly: {detail}"),
-                            recoverable: Some(false),
-                        },
-                        &event_tx,
-                    );
+
+            let status = if broke_on_turn_end {
+                match tokio::time::timeout(
+                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                    proc_loop.wait(),
+                )
+                .await
+                {
+                    Ok(st) => st,
+                    Err(_) => {
+                        proc_loop.kill_tree(kill_grace).await;
+                        proc_loop.wait().await
+                    }
                 }
+            } else {
+                proc_loop.wait().await
+            };
+            reader_task.abort();
+            let _ = reader_task.await;
+
+            let detail = stderr_buf.lock().await.trim().to_string();
+            let sid = sid_reader.lock().await.clone();
+            let final_ev = {
+                let mut sm = sm_loop.lock().await;
+                if !sm.is_terminal() {
+                    if sm.state() == RunLifecycleState::Cancelling {
+                        sm.mark_cancelled();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("cancelled".into()),
+                                external_session_id: sid,
+                                content: None,
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else if status.as_ref().is_ok_and(|s| s.success()) {
+                        sm.mark_completed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("end_turn".into()),
+                                external_session_id: sid,
+                                content: if accumulated_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(accumulated_text)
+                                },
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else {
+                        sm.mark_failed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Error {
+                                code: "PROCESS_EXIT".into(),
+                                message: format!("ACP process exited unexpectedly: {detail}"),
+                                recoverable: Some(false),
+                            },
+                        ))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(ev) = final_ev {
+                let _ = event_tx.send(ev).await;
             }
         });
 

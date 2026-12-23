@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use crate::discovery::build_sanitized_env;
+use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessBillingMode, LocalHarnessEvent, LocalHarnessEventPayload,
     LocalHarnessProtocol, LocalHarnessSession, ManagedProcess, PermissionDecision,
-    PermissionOption, RunLifecycleState, RunRaceStateMachine, read_ndjson_lines,
-    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer,
+    PermissionOption, RunLifecycleState, RunRaceStateMachine, read_ndjson_lines_to_channel,
+    sanitize_cli_option_value, sanitize_extra_args, spawn_stderr_collector,
+    spawn_stdin_json_writer_with_shutdown,
 };
 
 /// Non-secret existence check for `~/.codex/auth.json` (NEVER reads file contents).
@@ -42,13 +44,7 @@ pub fn build_codex_child_env(
         &[]
     };
     let mut env = build_sanitized_env(scrub);
-    for (k, v) in extra_env {
-        let up = k.to_ascii_uppercase();
-        if use_subscription && (up == "OPENAI_API_KEY" || up == "CODEX_API_KEY") {
-            continue;
-        }
-        env.insert(k.clone(), v.clone());
-    }
+    apply_sanitized_extra_env(&mut env, extra_env, scrub);
     (env, if use_subscription { "byos_local" } else { "byok_api" })
 }
 
@@ -64,6 +60,15 @@ impl CodexAppServerAdapter {
             ctx.request.billing_mode.unwrap_or(LocalHarnessBillingMode::Auto),
         );
 
+        let model = match ctx.request.model {
+            Some(ref m) => Some(sanitize_cli_option_value("model", m)?),
+            None => None,
+        };
+        let initial_ext_sid = match ctx.request.external_session_id {
+            Some(ref sid) => Some(sanitize_cli_option_value("external_session_id", sid)?),
+            None => None,
+        };
+
         let mut args = vec![
             "app-server".to_string(),
             "--listen".to_string(),
@@ -76,14 +81,14 @@ impl CodexAppServerAdapter {
 
         let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)?;
         let pid = spawned.process.pid();
-        let stdin_tx = spawn_stdin_json_writer(spawned.stdin);
+        let done_token = CancellationToken::new();
+        let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
         let stderr_buf = spawn_stderr_collector(spawned.stderr);
 
         let rpc_seq = Arc::new(AtomicU64::new(0));
         let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<EdgeResult<serde_json::Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let thread_id_slot: Arc<Mutex<Option<String>>> =
-            Arc::new(Mutex::new(ctx.request.external_session_id.clone()));
+        let thread_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_ext_sid));
         let turn_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let (steer_tx, mut steer_rx) = mpsc::channel::<(String, String)>(16);
@@ -96,8 +101,14 @@ impl CodexAppServerAdapter {
             let seq = rpc_seq.clone();
             let tid = thread_id_slot.clone();
             let turn = turn_id_slot.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                while let Some((prompt, mode)) = steer_rx.recv().await {
+                loop {
+                    let maybe_item = tokio::select! {
+                        _ = done.cancelled() => None,
+                        item = steer_rx.recv() => item,
+                    };
+                    let Some((prompt, mode)) = maybe_item else { break };
                     let dispatch_now = sm
                         .lock()
                         .await
@@ -133,8 +144,13 @@ impl CodexAppServerAdapter {
             let seq = rpc_seq.clone();
             let tid = thread_id_slot.clone();
             let turn = turn_id_slot.clone();
+            let done = done_token.clone();
             tokio::spawn(async move {
-                if let Some(reason) = cancel_rx.recv().await {
+                let maybe_reason = tokio::select! {
+                    _ = done.cancelled() => None,
+                    r = cancel_rx.recv() => r,
+                };
+                if let Some(reason) = maybe_reason {
                     let first = sm.lock().await.begin_cancel(&reason);
                     if first
                         && let (Some(t), Some(tu)) =
@@ -158,8 +174,8 @@ impl CodexAppServerAdapter {
         let server_id = ctx.request.server_id.clone();
         let conversation_id = ctx.request.conversation_id.clone();
         let resolved_cwd = ctx.resolved_cwd.to_string_lossy().to_string();
-        let model = ctx.request.model.clone();
         let prompt = ctx.request.prompt.clone();
+        let timeout_ms = ctx.request.timeout_ms;
 
         let sm_loop = state_machine.clone();
         let proc_loop = spawned.process.clone();
@@ -189,7 +205,7 @@ impl CodexAppServerAdapter {
                 let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let (tx, rx) = oneshot::channel();
                 pending.lock().await.insert(id, tx);
-                stdin
+                if stdin
                     .send(serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -197,20 +213,31 @@ impl CodexAppServerAdapter {
                         "params": params,
                     }))
                     .await
-                    .map_err(|_| EdgeError::Harness {
+                    .is_err()
+                {
+                    pending.lock().await.remove(&id);
+                    return Err(EdgeError::Harness {
                         code: "PROTOCOL_ERROR",
                         message: format!("failed writing Codex RPC '{method}'"),
-                    })?;
-                tokio::time::timeout(Duration::from_secs(15), rx)
-                    .await
-                    .map_err(|_| EdgeError::Harness {
-                        code: "PROTOCOL_ERROR",
-                        message: format!("Codex RPC '{method}' timed out"),
-                    })?
-                    .map_err(|_| EdgeError::Harness {
-                        code: "PROTOCOL_ERROR",
-                        message: format!("Codex RPC '{method}' channel dropped"),
-                    })?
+                    });
+                }
+                match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => {
+                        pending.lock().await.remove(&id);
+                        Err(EdgeError::Harness {
+                            code: "PROTOCOL_ERROR",
+                            message: format!("Codex RPC '{method}' channel dropped"),
+                        })
+                    }
+                    Err(_) => {
+                        pending.lock().await.remove(&id);
+                        Err(EdgeError::Harness {
+                            code: "PROTOCOL_ERROR",
+                            message: format!("Codex RPC '{method}' timed out"),
+                        })
+                    }
+                }
             }
         };
 
@@ -278,33 +305,58 @@ impl CodexAppServerAdapter {
             }
         });
 
+        let done_for_loop = done_token;
         let exit_handle = tokio::spawn(async move {
             let mut accumulated_text = String::new();
             let mut saw_delta = false;
             let stdout = spawned.stdout;
-
-            let emit = |sm: &mut RunRaceStateMachine,
-                        payload: LocalHarnessEventPayload,
-                        tx: &mpsc::Sender<LocalHarnessEvent>| {
-                let seq = sm.next_seq();
-                let _ = tx.try_send(LocalHarnessEvent::new(
-                    run_id.clone(),
-                    server_id.clone(),
-                    conversation_id.clone(),
-                    seq,
-                    payload,
-                ));
-            };
+            let mut broke_on_turn_end = false;
 
             let (line_tx, mut line_rx) = mpsc::channel::<String>(256);
             let reader_task = tokio::spawn(async move {
-                read_ndjson_lines(stdout, |line| {
-                    let _ = line_tx.try_send(line);
-                })
-                .await;
+                read_ndjson_lines_to_channel(stdout, line_tx).await;
             });
 
-            while let Some(line) = line_rx.recv().await {
+            let timeout_sleep = tokio::time::sleep(
+                timeout_ms
+                    .map(|ms| Duration::from_millis(ms.max(50)))
+                    .unwrap_or_else(|| Duration::from_secs(86_400 * 365)),
+            );
+            tokio::pin!(timeout_sleep);
+            let has_timeout = timeout_ms.is_some();
+
+            loop {
+                let maybe_line = tokio::select! {
+                    line = line_rx.recv() => line,
+                    _ = &mut timeout_sleep, if has_timeout => {
+                        let ms = timeout_ms.unwrap_or(0);
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if sm.mark_failed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Error {
+                                        code: "TIMEOUT".into(),
+                                        message: format!("codex harness run timed out after {ms}ms"),
+                                        recoverable: Some(false),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
+                        }
+                        broke_on_turn_end = true;
+                        break;
+                    }
+                };
+                let Some(line) = maybe_line else { break };
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
@@ -366,59 +418,72 @@ impl CodexAppServerAdapter {
                         .to_string();
                         let reply_id = rpc_id.clone();
                         let reply_tx = stdin_reader.clone();
-                        let mut sm = sm_loop.lock().await;
-                        let registered = sm.register_permission(
-                            req_id_str.clone(),
-                            Box::new(move |dec: PermissionDecision| {
-                                let codex_dec = if dec.behavior == "allow" {
-                                    if dec.scope.as_deref() == Some("session") {
-                                        "acceptForSession"
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            let registered = sm.register_permission(
+                                req_id_str.clone(),
+                                Box::new(move |dec: PermissionDecision| {
+                                    let codex_dec = if dec.behavior == "allow" {
+                                        if dec.scope.as_deref() == Some("session") {
+                                            "acceptForSession"
+                                        } else {
+                                            "accept"
+                                        }
                                     } else {
-                                        "accept"
-                                    }
-                                } else {
-                                    "decline"
-                                };
-                                let _ = reply_tx.try_send(serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": reply_id,
-                                    "result": { "decision": codex_dec },
-                                }));
-                            }),
-                        );
-                        if registered {
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::PermissionRequest {
-                                    request_id: req_id_str,
-                                    tool_name: tool_name.clone(),
-                                    title: Some(tool_name),
-                                    description: params
-                                        .get("reason")
-                                        .and_then(|v| v.as_str())
-                                        .map(ToString::to_string),
-                                    input: Some(serde_json::Value::Object(params)),
-                                    options: vec![
-                                        PermissionOption {
-                                            option_id: "accept".into(),
-                                            label: "Allow once".into(),
-                                            kind: Some("allow_once".into()),
-                                        },
-                                        PermissionOption {
-                                            option_id: "acceptForSession".into(),
-                                            label: "Allow for session".into(),
-                                            kind: Some("allow_always".into()),
-                                        },
-                                        PermissionOption {
-                                            option_id: "decline".into(),
-                                            label: "Deny".into(),
-                                            kind: Some("reject_once".into()),
-                                        },
-                                    ],
-                                    raw_kind: Some(method.to_string()),
-                                },
-                                &event_tx,
+                                        "decline"
+                                    };
+                                    let payload = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": reply_id,
+                                        "result": { "decision": codex_dec },
+                                    });
+                                    tokio::spawn(async move {
+                                        let _ = reply_tx.send(payload).await;
+                                    });
+                                }),
                             );
+                            if registered {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::PermissionRequest {
+                                        request_id: req_id_str,
+                                        tool_name: tool_name.clone(),
+                                        title: Some(tool_name),
+                                        description: params
+                                            .get("reason")
+                                            .and_then(|v| v.as_str())
+                                            .map(ToString::to_string),
+                                        input: Some(serde_json::Value::Object(params)),
+                                        options: vec![
+                                            PermissionOption {
+                                                option_id: "accept".into(),
+                                                label: "Allow once".into(),
+                                                kind: Some("allow_once".into()),
+                                            },
+                                            PermissionOption {
+                                                option_id: "acceptForSession".into(),
+                                                label: "Allow for session".into(),
+                                                kind: Some("allow_always".into()),
+                                            },
+                                            PermissionOption {
+                                                option_id: "decline".into(),
+                                                label: "Deny".into(),
+                                                kind: Some("reject_once".into()),
+                                            },
+                                        ],
+                                        raw_kind: Some(method.to_string()),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
                         }
                     } else {
                         let _ = stdin_reader
@@ -442,18 +507,22 @@ impl CodexAppServerAdapter {
                         {
                             saw_delta = true;
                             accumulated_text.push_str(delta);
-                            let mut sm = sm_loop.lock().await;
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::TextDelta {
-                                    text: delta.to_string(),
-                                    message_id: params
-                                        .get("itemId")
-                                        .and_then(|v| v.as_str())
-                                        .map(ToString::to_string),
-                                },
-                                &event_tx,
-                            );
+                            let seq = sm_loop.lock().await.next_seq();
+                            let _ = event_tx
+                                .send(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::TextDelta {
+                                        text: delta.to_string(),
+                                        message_id: params
+                                            .get("itemId")
+                                            .and_then(|v| v.as_str())
+                                            .map(ToString::to_string),
+                                    },
+                                ))
+                                .await;
                         }
                     }
                     "item/reasoning/textDelta"
@@ -464,15 +533,19 @@ impl CodexAppServerAdapter {
                             .or_else(|| params.get("text"))
                             .and_then(|v| v.as_str())
                         {
-                            let mut sm = sm_loop.lock().await;
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::ThinkingDelta {
-                                    text: delta.to_string(),
-                                    message_id: None,
-                                },
-                                &event_tx,
-                            );
+                            let seq = sm_loop.lock().await.next_seq();
+                            let _ = event_tx
+                                .send(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::ThinkingDelta {
+                                        text: delta.to_string(),
+                                        message_id: None,
+                                    },
+                                ))
+                                .await;
                         }
                     }
                     "item/started" => {
@@ -498,17 +571,21 @@ impl CodexAppServerAdapter {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(item_type)
                                     .to_string();
-                                let mut sm = sm_loop.lock().await;
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::ToolCall {
-                                        tool_call_id,
-                                        tool_name,
-                                        input: Some(serde_json::Value::Object(item.clone())),
-                                        status: Some("running".to_string()),
-                                    },
-                                    &event_tx,
-                                );
+                                let seq = sm_loop.lock().await.next_seq();
+                                let _ = event_tx
+                                    .send(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::ToolCall {
+                                            tool_call_id,
+                                            tool_name,
+                                            input: Some(serde_json::Value::Object(item.clone())),
+                                            status: Some("running".to_string()),
+                                        },
+                                    ))
+                                    .await;
                             }
                         }
                     }
@@ -520,15 +597,19 @@ impl CodexAppServerAdapter {
                                     && let Some(text) = item.get("text").and_then(|v| v.as_str())
                                 {
                                     accumulated_text.push_str(text);
-                                    let mut sm = sm_loop.lock().await;
-                                    emit(
-                                        &mut sm,
-                                        LocalHarnessEventPayload::TextDelta {
-                                            text: text.to_string(),
-                                            message_id: None,
-                                        },
-                                        &event_tx,
-                                    );
+                                    let seq = sm_loop.lock().await.next_seq();
+                                    let _ = event_tx
+                                        .send(LocalHarnessEvent::new(
+                                            run_id.clone(),
+                                            server_id.clone(),
+                                            conversation_id.clone(),
+                                            seq,
+                                            LocalHarnessEventPayload::TextDelta {
+                                                text: text.to_string(),
+                                                message_id: None,
+                                            },
+                                        ))
+                                        .await;
                                 }
                             } else if matches!(
                                 item_type,
@@ -550,21 +631,25 @@ impl CodexAppServerAdapter {
                                 let status = item.get("status").and_then(|v| v.as_str());
                                 let is_error = matches!(status, Some("failed" | "declined"))
                                     || exit_code != 0;
-                                let mut sm = sm_loop.lock().await;
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::ToolResult {
-                                        tool_call_id,
-                                        tool_name: Some(tool_name),
-                                        output: item
-                                            .get("aggregatedOutput")
-                                            .or_else(|| item.get("result"))
-                                            .or_else(|| item.get("output"))
-                                            .cloned(),
-                                        is_error: Some(is_error),
-                                    },
-                                    &event_tx,
-                                );
+                                let seq = sm_loop.lock().await.next_seq();
+                                let _ = event_tx
+                                    .send(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::ToolResult {
+                                            tool_call_id,
+                                            tool_name: Some(tool_name),
+                                            output: item
+                                                .get("aggregatedOutput")
+                                                .or_else(|| item.get("result"))
+                                                .or_else(|| item.get("output"))
+                                                .cloned(),
+                                            is_error: Some(is_error),
+                                        },
+                                    ))
+                                    .await;
                             }
                         }
                     }
@@ -585,37 +670,53 @@ impl CodexAppServerAdapter {
                             .or_else(|| params.get("status"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("completed");
-                        let mut sm = sm_loop.lock().await;
-                        if status == "failed" {
-                            if sm.mark_failed() {
-                                emit(
-                                    &mut sm,
-                                    LocalHarnessEventPayload::Error {
-                                        code: "CODEX_TURN_FAILED".into(),
-                                        message: "Codex turn failed".into(),
-                                        recoverable: Some(false),
+                        let tid = tid_reader.lock().await.clone();
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if status == "failed" {
+                                if sm.mark_failed() {
+                                    let seq = sm.next_seq();
+                                    Some(LocalHarnessEvent::new(
+                                        run_id.clone(),
+                                        server_id.clone(),
+                                        conversation_id.clone(),
+                                        seq,
+                                        LocalHarnessEventPayload::Error {
+                                            code: "CODEX_TURN_FAILED".into(),
+                                            message: "Codex turn failed".into(),
+                                            recoverable: Some(false),
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else if sm.mark_completed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Done {
+                                        stop_reason: Some(status.to_string()),
+                                        external_session_id: tid,
+                                        content: if accumulated_text.is_empty() {
+                                            None
+                                        } else {
+                                            Some(accumulated_text.clone())
+                                        },
+                                        usage: None,
+                                        billing_mode: Some(effective_billing.to_string()),
                                     },
-                                    &event_tx,
-                                );
+                                ))
+                            } else {
+                                None
                             }
-                        } else if sm.mark_completed() {
-                            let tid = tid_reader.lock().await.clone();
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::Done {
-                                    stop_reason: Some(status.to_string()),
-                                    external_session_id: tid,
-                                    content: if accumulated_text.is_empty() {
-                                        None
-                                    } else {
-                                        Some(accumulated_text.clone())
-                                    },
-                                    usage: None,
-                                    billing_mode: Some(effective_billing.to_string()),
-                                },
-                                &event_tx,
-                            );
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
                         }
+                        broke_on_turn_end = true;
                         break;
                     }
                     "turn/failed" | "error" => {
@@ -626,72 +727,120 @@ impl CodexAppServerAdapter {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Codex app-server error")
                             .to_string();
-                        let mut sm = sm_loop.lock().await;
-                        if sm.mark_failed() {
-                            emit(
-                                &mut sm,
-                                LocalHarnessEventPayload::Error {
-                                    code: "CODEX_ERROR".into(),
-                                    message: msg,
-                                    recoverable: Some(false),
-                                },
-                                &event_tx,
-                            );
+                        let maybe_ev = {
+                            let mut sm = sm_loop.lock().await;
+                            if sm.mark_failed() {
+                                let seq = sm.next_seq();
+                                Some(LocalHarnessEvent::new(
+                                    run_id.clone(),
+                                    server_id.clone(),
+                                    conversation_id.clone(),
+                                    seq,
+                                    LocalHarnessEventPayload::Error {
+                                        code: "CODEX_ERROR".into(),
+                                        message: msg,
+                                        recoverable: Some(false),
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = maybe_ev {
+                            let _ = event_tx.send(ev).await;
                         }
                     }
                     _ => {}
                 }
             }
 
-            let _ = reader_task.await;
+            done_for_loop.cancel();
+            drop(stdin_reader);
+            drop(line_rx);
+            handshake_task.abort();
             let _ = handshake_task.await;
-            let status = proc_loop.wait().await;
-            let mut sm = sm_loop.lock().await;
-            if !sm.is_terminal() {
-                let tid = tid_reader.lock().await.clone();
-                if sm.state() == RunLifecycleState::Cancelling {
-                    sm.mark_cancelled();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("cancelled".into()),
-                            external_session_id: tid,
-                            content: None,
-                            usage: None,
-                            billing_mode: Some(effective_billing.to_string()),
-                        },
-                        &event_tx,
-                    );
-                } else if status.as_ref().is_ok_and(|s| s.success()) {
-                    sm.mark_completed();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Done {
-                            stop_reason: Some("completed".into()),
-                            external_session_id: tid,
-                            content: if accumulated_text.is_empty() {
-                                None
-                            } else {
-                                Some(accumulated_text)
-                            },
-                            usage: None,
-                            billing_mode: Some(effective_billing.to_string()),
-                        },
-                        &event_tx,
-                    );
-                } else {
-                    sm.mark_failed();
-                    let detail = stderr_buf.lock().await.trim().to_string();
-                    emit(
-                        &mut sm,
-                        LocalHarnessEventPayload::Error {
-                            code: "PROCESS_EXIT".into(),
-                            message: format!("codex exited unexpectedly: {detail}"),
-                            recoverable: Some(false),
-                        },
-                        &event_tx,
-                    );
+
+            let status = if broke_on_turn_end {
+                match tokio::time::timeout(
+                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                    proc_loop.wait(),
+                )
+                .await
+                {
+                    Ok(st) => st,
+                    Err(_) => {
+                        proc_loop.kill_tree(kill_grace).await;
+                        proc_loop.wait().await
+                    }
                 }
+            } else {
+                proc_loop.wait().await
+            };
+            reader_task.abort();
+            let _ = reader_task.await;
+
+            let detail = stderr_buf.lock().await.trim().to_string();
+            let tid = tid_reader.lock().await.clone();
+            let final_ev = {
+                let mut sm = sm_loop.lock().await;
+                if !sm.is_terminal() {
+                    if sm.state() == RunLifecycleState::Cancelling {
+                        sm.mark_cancelled();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("cancelled".into()),
+                                external_session_id: tid,
+                                content: None,
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else if status.as_ref().is_ok_and(|s| s.success()) {
+                        sm.mark_completed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Done {
+                                stop_reason: Some("completed".into()),
+                                external_session_id: tid,
+                                content: if accumulated_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(accumulated_text)
+                                },
+                                usage: None,
+                                billing_mode: Some(effective_billing.to_string()),
+                            },
+                        ))
+                    } else {
+                        sm.mark_failed();
+                        let seq = sm.next_seq();
+                        Some(LocalHarnessEvent::new(
+                            run_id.clone(),
+                            server_id.clone(),
+                            conversation_id.clone(),
+                            seq,
+                            LocalHarnessEventPayload::Error {
+                                code: "PROCESS_EXIT".into(),
+                                message: format!("codex exited unexpectedly: {detail}"),
+                                recoverable: Some(false),
+                            },
+                        ))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(ev) = final_ev {
+                let _ = event_tx.send(ev).await;
             }
         });
 

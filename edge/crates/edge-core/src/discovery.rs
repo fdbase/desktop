@@ -68,6 +68,90 @@ const SCRUBBED_PROBE_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_OAUTH_TOKEN",
 ];
 
+/// Canonical deny-list of dangerous environment variable keys that must never be injected into
+/// spawned local CLI harness child processes (covers dynamic linker hijacking, interpreter
+/// startup hooks, shell/git command injection, TLS/proxy hijacking, and ADR-08 / DB secrets).
+pub const FORBIDDEN_HARNESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FORCE_FLAT_NAMESPACE",
+    "DYLD_FRAMEWORK_PATH",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "ELECTRON_RUN_AS_NODE",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "RUBYOPT",
+    "PERL5OPT",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "ENV",
+    "IFS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "DATABASE_URL",
+    "FDBASE_DATABASE_URL",
+    "FDBASE_DATABASE_DIRECT_URL",
+    "FDBASE_MASTER_KEY",
+];
+
+/// Returns true if `key` is forbidden for caller-supplied harness environment overrides.
+pub fn is_forbidden_env_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'=')
+    {
+        return true;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    FORBIDDEN_HARNESS_ENV_KEYS.contains(&up.as_str())
+        || up.starts_with("BASH_FUNC_")
+        || up.starts_with("LD_")
+        || up.starts_with("DYLD_")
+}
+
+/// Safely overlays caller-provided `extra_env` onto a sanitized base environment, dropping any
+/// forbidden keys, `extra_scrub` keys, or control-character/oversized values.
+pub fn apply_sanitized_extra_env(
+    base: &mut HashMap<String, String>,
+    extra_env: &HashMap<String, String>,
+    extra_scrub: &[&str],
+) {
+    let extra_upper: HashSet<String> = extra_scrub
+        .iter()
+        .map(|k| k.to_ascii_uppercase())
+        .collect();
+    for (k, v) in extra_env {
+        if is_forbidden_env_key(k) {
+            continue;
+        }
+        let up = k.to_ascii_uppercase();
+        if extra_upper.contains(&up) {
+            continue;
+        }
+        if v.len() > 4096 || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        base.insert(k.clone(), v.clone());
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalCliAgentSpec {
     pub id: &'static str,
@@ -198,6 +282,54 @@ pub const LOCAL_CLI_AGENT_SPECS: &[LocalCliAgentSpec] = &[
         auth_env_presence_vars: &["GEMINI_API_KEY"],
         capabilities: &["streaming", "acp", "mcp", "byos_local"],
         byok_only_compliance: false,
+    },
+    LocalCliAgentSpec {
+        id: "omp",
+        display_name: "Oh My Pi",
+        binary: "omp",
+        protocol: "acp-stdio",
+        version_args: &["--version"],
+        auth_status_args: &[],
+        auth_marker_rel_paths: &[".omp/auth.json", ".omp/settings.json"],
+        auth_env_presence_vars: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+        capabilities: &["streaming", "acp", "mcp", "byok"],
+        byok_only_compliance: false,
+    },
+    LocalCliAgentSpec {
+        id: "cline",
+        display_name: "Cline CLI",
+        binary: "cline",
+        protocol: "acp-stdio",
+        version_args: &["--version"],
+        auth_status_args: &[],
+        auth_marker_rel_paths: &[".cline/config.json"],
+        auth_env_presence_vars: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+        capabilities: &["streaming", "acp", "mcp", "byok"],
+        byok_only_compliance: false,
+    },
+    LocalCliAgentSpec {
+        id: "codex-acp",
+        display_name: "Codex ACP Bridge",
+        binary: "codex-acp",
+        protocol: "acp-stdio",
+        version_args: &["--version"],
+        auth_status_args: &[],
+        auth_marker_rel_paths: &[".codex/auth.json"],
+        auth_env_presence_vars: &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        capabilities: &["streaming", "acp", "mcp", "byos_local"],
+        byok_only_compliance: false,
+    },
+    LocalCliAgentSpec {
+        id: "claude-agent-acp",
+        display_name: "Claude Agent ACP",
+        binary: "claude-agent-acp",
+        protocol: "acp-stdio",
+        version_args: &["--version"],
+        auth_status_args: &[],
+        auth_marker_rel_paths: &[],
+        auth_env_presence_vars: &["ANTHROPIC_API_KEY"],
+        capabilities: &["streaming", "acp", "mcp", "byok_api_key_only"],
+        byok_only_compliance: true,
     },
 ];
 

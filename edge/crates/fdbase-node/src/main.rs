@@ -164,7 +164,9 @@ fn token_store_key(slug: &str) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     ensure_ring_crypto_provider();
+    // Route all diagnostic logs to stderr so stdout stays pure JSON for machine consumers.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -402,9 +404,22 @@ async fn main() -> Result<()> {
 
             let ws_client = client.clone();
             let ws_tok = shutdown.token();
+            let ws_shutdown = shutdown.clone();
+            let ws_err_slot: Arc<tokio::sync::Mutex<Option<String>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            let ws_err_capture = ws_err_slot.clone();
             let ws_task = tokio::spawn(async move {
-                if let Err(err) = ws_client.run_ws_loop(ws_tok).await {
-                    warn!(%err, "Reverse WS loop terminated with error");
+                match ws_client.run_ws_loop(ws_tok).await {
+                    Ok(()) => {
+                        if !ws_shutdown.token().is_cancelled() {
+                            ws_shutdown.trigger(edge_core::lifecycle::ShutdownReason::Manual);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "Reverse WS loop terminated with fatal error");
+                        *ws_err_capture.lock().await = Some(err.to_string());
+                        ws_shutdown.trigger(edge_core::lifecycle::ShutdownReason::Manual);
+                    }
                 }
             });
 
@@ -416,6 +431,9 @@ async fn main() -> Result<()> {
                     let _ = ws_task.await;
                 })
                 .await;
+            if let Some(fatal_err) = ws_err_slot.lock().await.take() {
+                anyhow::bail!("Reverse WS loop failed: {fatal_err}");
+            }
             Ok(())
         }
     }

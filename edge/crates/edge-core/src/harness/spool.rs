@@ -2,7 +2,7 @@
 //! for structural/terminal events) and 32 MiB append-only `TransientRunSpool` NDJSON persistence
 //! (aligned with `desktop/src/harness/spool.ts`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +18,9 @@ use crate::harness::types::{LocalHarnessEvent, LocalHarnessEventPayload};
 
 pub const DEFAULT_COALESCE_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_COALESCE_MAX_BYTES: usize = 8 * 1024; // 8 KiB
-pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB per run
+pub const DEFAULT_SPOOL_GLOBAL_MAX_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB global cap
+pub const MAX_ACK_TOMBSTONES: usize = 4096;
 
 struct PendingDelta {
     is_thinking: bool,
@@ -186,25 +188,107 @@ pub struct PendingSpoolEntry {
     pub size_bytes: u64,
 }
 
-/// 32 MiB append-only transient NDJSON run spool (`<spool_dir>/<server_id>/<run_id>.ndjson`).
-/// Zero embedded DB; tombstone-protected against delayed appends after server ACK.
+struct BoundedTombstones {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedTombstones {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: String) {
+        if self.set.contains(&key) {
+            return;
+        }
+        if self.order.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.set.remove(key)
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
+/// 32 MiB per-run / 128 MiB global append-only transient NDJSON run spool
+/// (`<spool_dir>/<server_id>/<run_id>.ndjson`).
+/// Zero embedded DB; bounded tombstone protection against delayed appends after server ACK.
 pub struct TransientRunSpool {
     spool_dir: PathBuf,
     max_bytes: u64,
+    global_max_bytes: u64,
     lock: Mutex<()>,
-    acknowledged: Mutex<HashSet<String>>,
+    acknowledged: Mutex<BoundedTombstones>,
 }
 
 impl TransientRunSpool {
     pub fn new(spool_dir: impl AsRef<Path>, max_bytes: Option<u64>) -> EdgeResult<Arc<Self>> {
+        let per_run = max_bytes.unwrap_or(DEFAULT_SPOOL_MAX_BYTES).max(1024);
+        let global = match max_bytes {
+            Some(v) => v.max(1024).saturating_mul(4),
+            None => DEFAULT_SPOOL_GLOBAL_MAX_BYTES,
+        };
+        Self::new_with_limits(spool_dir, per_run, global)
+    }
+
+    pub fn new_with_limits(
+        spool_dir: impl AsRef<Path>,
+        max_bytes: u64,
+        global_max_bytes: u64,
+    ) -> EdgeResult<Arc<Self>> {
         let dir = spool_dir.as_ref().to_path_buf();
         ensure_private_dir(&dir)?;
+        let per_run = max_bytes.max(1024);
+        let global = global_max_bytes.max(per_run);
         Ok(Arc::new(Self {
             spool_dir: dir,
-            max_bytes: max_bytes.unwrap_or(DEFAULT_SPOOL_MAX_BYTES).max(1024),
+            max_bytes: per_run,
+            global_max_bytes: global,
             lock: Mutex::new(()),
-            acknowledged: Mutex::new(HashSet::new()),
+            acknowledged: Mutex::new(BoundedTombstones::new(MAX_ACK_TOMBSTONES)),
         }))
+    }
+
+    fn total_spool_bytes_sync(&self) -> u64 {
+        let Ok(servers) = fs::read_dir(&self.spool_dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for srv in servers.flatten() {
+            if !srv.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(srv.path()) {
+                for f in files.flatten() {
+                    if f.file_name().to_string_lossy().ends_with(".ndjson")
+                        && let Ok(meta) = f.metadata()
+                        && meta.is_file()
+                    {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
     }
 
     pub fn spool_path(&self, server_id: &str, run_id: &str) -> EdgeResult<PathBuf> {
@@ -276,6 +360,16 @@ impl TransientRunSpool {
                 ),
             });
         }
+        let global_total = self.total_spool_bytes_sync();
+        if global_total.saturating_add(payload.len() as u64) > self.global_max_bytes {
+            return Err(EdgeError::Harness {
+                code: "SPOOL_LIMIT_EXCEEDED",
+                message: format!(
+                    "global transient spool exceeded {} byte disk ceiling",
+                    self.global_max_bytes
+                ),
+            });
+        }
         append_private_bytes(&path, &payload).await?;
         Ok(next_size)
     }
@@ -289,10 +383,15 @@ impl TransientRunSpool {
         if !path.exists() {
             return Ok((Vec::new(), SpoolRunMetadata::default()));
         }
-        let raw = tokio::fs::read_to_string(&path).await?;
+        // Read raw bytes so a torn trailing UTF-8 sequence from a hard crash never breaks
+        // recovery of all preceding valid NDJSON lines.
+        let raw_bytes = tokio::fs::read(&path).await?;
         let mut events = Vec::new();
         let mut meta = SpoolRunMetadata::default();
-        for line in raw.lines() {
+        for line_bytes in raw_bytes.split(|&b| b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line_bytes) else {
+                continue;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;

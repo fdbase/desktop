@@ -11,7 +11,7 @@
 //! 4. Streams live `edge-audio` RMS/dBFS/VAD/TCC-silence telemetry over `/v1/events` SSE.
 
 use std::collections::HashMap;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use edge_core::discovery::default_edge_data_dir;
 use edge_core::ipc::{
     EdgeEvent, IPC_PROTOCOL_VERSION, IpcAppState, IpcEndpoint, IpcHandshake,
     ServerBackedWatchUploader, build_ipc_router, load_persisted_bindings, load_persisted_servers,
-    serve_ipc,
+    serve_ipc_with_ready,
 };
 #[cfg(unix)]
 use edge_core::ipc::resolve_default_unix_socket_path;
@@ -263,20 +263,26 @@ async fn main() -> Result<()> {
         (IpcEndpoint::NamedPipe(pipe.clone()), pipe)
     };
 
-    // Emit single-line JSON readiness announcement on stdout for the desktop shell launcher.
-    println!(
-        "{}",
-        serde_json::json!({
-            "ready": true,
-            "ipc": ipc_display,
-            "protocol_version": IPC_PROTOCOL_VERSION,
-            "app_version": handshake.app_version,
-            "sidecar_version": env!("CARGO_PKG_VERSION"),
-        })
-    );
-
-    info!(ipc = %ipc_display, "fdbase-edge sidecar ready");
-    if let Err(err) = serve_ipc(endpoint, app, shutdown.clone()).await {
+    // Emit single-line JSON readiness announcement on stdout strictly AFTER the IPC listener
+    // has bound and set 0600 permissions (eliminating startup readiness-before-bind races).
+    let ready_ipc = ipc_display.clone();
+    let ready_app_ver = handshake.app_version.clone();
+    let serve_res = serve_ipc_with_ready(endpoint, app, shutdown.clone(), move || {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ready": true,
+                "ipc": ready_ipc,
+                "protocol_version": IPC_PROTOCOL_VERSION,
+                "app_version": ready_app_ver,
+                "sidecar_version": env!("CARGO_PKG_VERSION"),
+            })
+        );
+        let _ = std::io::stdout().flush();
+        info!(ipc = %ready_ipc, "fdbase-edge sidecar ready");
+    })
+    .await;
+    if let Err(ref err) = serve_res {
         warn!(%err, "IPC server exited with error");
     }
 
@@ -304,6 +310,7 @@ async fn main() -> Result<()> {
         .await;
 
     info!(reason = ?shutdown.reason(), "fdbase-edge exited cleanly");
+    serve_res?;
     Ok(())
 }
 

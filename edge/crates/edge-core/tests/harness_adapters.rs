@@ -1017,3 +1017,318 @@ async fn sync_replayer_handles_all_status_codes_tool_merging_and_http_transport(
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
     srv.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seal35_managed_process_concurrent_wait_and_kill_tree_no_deadlock() {
+    use edge_core::harness::types::ManagedProcess;
+    let dir = tempdir().unwrap();
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let spawned = ManagedProcess::spawn(
+        std::path::Path::new("/bin/sh"),
+        &["-c".to_string(), "sleep 30".to_string()],
+        dir.path(),
+        &env,
+    )
+    .unwrap();
+    let proc_wait = spawned.process.clone();
+    let proc_kill = spawned.process.clone();
+
+    // Start wait() FIRST so it is actively awaiting child exit.
+    let wait_task = tokio::spawn(async move { proc_wait.wait().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Concurrent kill_tree() MUST complete without deadlocking wait().
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), proc_kill.kill_tree(Duration::from_millis(80)))
+        .await
+        .expect("kill_tree deadlocked with concurrent wait()");
+    let wait_res = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("wait() did not finish after kill_tree()")
+        .unwrap();
+    assert!(wait_res.is_ok());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seal35_persistent_rpc_daemons_exit_cleanly_on_turn_end_and_timeout_enforced() {
+    let dir = tempdir().unwrap();
+
+    // 1. Persistent Pi RPC daemon that stays alive after agent_end (never exits on its own!)
+    let pi_script = write_exec_script(
+        dir.path(),
+        "persistent-pi.sh",
+        r#"
+IFS= read -r _prompt
+printf '{"type":"text_delta","delta":"persistent-ok"}\n'
+printf '{"type":"agent_end","stopReason":"end_turn"}\n'
+# Persistent daemon blocks forever until stdin EOF / SIGTERM
+while IFS= read -r _next; do :; done
+sleep 30
+"#,
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let sess = PiRpcAdapter::start(AdapterStartContext {
+        request: base_run_request("run-persist-pi", "pi", dir.path()),
+        resolved_cwd: dir.path().to_path_buf(),
+        binary_path: pi_script,
+        env: HashMap::new(),
+        home_dir: Some(dir.path().to_path_buf()),
+        kill_grace: Duration::from_millis(80),
+        event_tx: tx,
+    })
+    .await
+    .unwrap();
+
+    let mut saw_done = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for persistent pi event")
+    {
+        if matches!(ev.payload, LocalHarnessEventPayload::Done { .. }) {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done);
+    tokio::time::timeout(Duration::from_secs(2), sess.wait_for_exit())
+        .await
+        .expect("persistent pi session hung in wait_for_exit() after agent_end");
+
+    // 2. Persistent ACP daemon that stays alive after session/prompt response
+    let acp_script = write_exec_script(
+        dir.path(),
+        "persistent-acp.sh",
+        r#"
+IFS= read -r _init
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+IFS= read -r _new
+printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-persist-1"}}\n'
+IFS= read -r _prompt
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"acp-ok"}}}}\n'
+printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+sleep 30
+"#,
+    );
+    let (tx2, mut rx2) = mpsc::channel(32);
+    let sess2 = AcpStdioAdapter::start(AdapterStartContext {
+        request: base_run_request("run-persist-acp", "opencode", dir.path()),
+        resolved_cwd: dir.path().to_path_buf(),
+        binary_path: acp_script,
+        env: HashMap::new(),
+        home_dir: Some(dir.path().to_path_buf()),
+        kill_grace: Duration::from_millis(80),
+        event_tx: tx2,
+    })
+    .await
+    .unwrap();
+    let mut saw_acp_done = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .expect("timed out waiting for persistent ACP event")
+    {
+        if let LocalHarnessEventPayload::Done { content, .. } = ev.payload {
+            assert_eq!(content.as_deref(), Some("acp-ok"));
+            saw_acp_done = true;
+            break;
+        }
+    }
+    assert!(saw_acp_done);
+    tokio::time::timeout(Duration::from_secs(2), sess2.wait_for_exit())
+        .await
+        .expect("persistent ACP session hung in wait_for_exit()");
+
+    // 3. timeout_ms is enforced in pi_rpc
+    let hang_script = write_exec_script(dir.path(), "hang-pi.sh", "sleep 30");
+    let mut req_to = base_run_request("run-timeout-pi", "pi", dir.path());
+    req_to.timeout_ms = Some(120);
+    let (tx3, mut rx3) = mpsc::channel(16);
+    let sess3 = PiRpcAdapter::start(AdapterStartContext {
+        request: req_to,
+        resolved_cwd: dir.path().to_path_buf(),
+        binary_path: hang_script,
+        env: HashMap::new(),
+        home_dir: Some(dir.path().to_path_buf()),
+        kill_grace: Duration::from_millis(80),
+        event_tx: tx3,
+    })
+    .await
+    .unwrap();
+    let ev3 = tokio::time::timeout(Duration::from_secs(2), rx3.recv())
+        .await
+        .expect("timeout_ms did not fire")
+        .unwrap();
+    assert!(matches!(
+        ev3.payload,
+        LocalHarnessEventPayload::Error { ref code, .. } if code == "TIMEOUT"
+    ));
+    tokio::time::timeout(Duration::from_secs(2), sess3.wait_for_exit())
+        .await
+        .expect("timed-out session hung in wait_for_exit()");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seal35_burst_1000_ndjson_lines_zero_drops() {
+    let dir = tempdir().unwrap();
+    // Emit 1,000 text_delta NDJSON lines as fast as possible, then agent_end.
+    let burst_script = write_exec_script(
+        dir.path(),
+        "burst-pi.sh",
+        r#"
+IFS= read -r _prompt
+i=1
+while [ "$i" -le 1000 ]; do
+  printf '{"type":"text_delta","delta":"x"}\n'
+  i=$((i + 1))
+done
+printf '{"type":"agent_end","stopReason":"end_turn"}\n'
+"#,
+    );
+    // Deliberately tiny event channel (capacity 8) to exercise full backpressure!
+    let (tx, mut rx) = mpsc::channel(8);
+    let sess = PiRpcAdapter::start(AdapterStartContext {
+        request: base_run_request("run-burst-1000", "pi", dir.path()),
+        resolved_cwd: dir.path().to_path_buf(),
+        binary_path: burst_script,
+        env: HashMap::new(),
+        home_dir: Some(dir.path().to_path_buf()),
+        kill_grace: Duration::from_millis(80),
+        event_tx: tx,
+    })
+    .await
+    .unwrap();
+
+    let mut delta_count = 0usize;
+    let mut done_content_len = 0usize;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("timed out draining 1,000-line burst")
+    {
+        match ev.payload {
+            LocalHarnessEventPayload::TextDelta { text, .. } => {
+                assert_eq!(text, "x");
+                delta_count += 1;
+            }
+            LocalHarnessEventPayload::Done { content, .. } => {
+                done_content_len = content.unwrap_or_default().len();
+                break;
+            }
+            _ => {}
+        }
+    }
+    sess.wait_for_exit().await;
+    assert_eq!(delta_count, 1000, "ZERO lines may be dropped in a 1,000-line burst");
+    assert_eq!(done_content_len, 1000);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
+    let dir = tempdir().unwrap();
+
+    // 1. claude-agent-acp enforces ADR-08 BYOK requirement & strips OAuth tokens
+    let mut claude_req = base_run_request("r-cacp", "claude-agent-acp", dir.path());
+    claude_req.allow_personal_cli_opt_in = false;
+    let mut claude_env = HashMap::new();
+    claude_env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "oauth-leak".into());
+    claude_env.insert("LD_AUDIT".into(), "/tmp/evil.so".into());
+    claude_env.insert("HTTP_PROXY".into(), "http://evil:8080".into());
+    let dummy_script = write_exec_script(dir.path(), "mock-acp.sh", "env; exit 0");
+    if std::env::var("ANTHROPIC_API_KEY").is_err() {
+        let (tx, _rx) = mpsc::channel(8);
+        let err = AcpStdioAdapter::start(AdapterStartContext {
+            request: claude_req.clone(),
+            resolved_cwd: dir.path().to_path_buf(),
+            binary_path: dummy_script.clone(),
+            env: claude_env.clone(),
+            home_dir: Some(dir.path().to_path_buf()),
+            kill_grace: Duration::from_millis(80),
+            event_tx: tx,
+        })
+        .await
+        .err()
+        .expect("claude-agent-acp must fail closed without ANTHROPIC_API_KEY");
+        assert!(err.to_string().contains("CLAUDE_BYOK_REQUIRED"));
+    }
+
+    // 2. codex-acp scrubs OPENAI_API_KEY/CODEX_API_KEY when ~/.codex/auth.json exists + blocks LD_AUDIT
+    let codex_dir = dir.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("auth.json"), r#"{"token":"sub"}"#).unwrap();
+    let env_dump_path = dir.path().join("codex_acp_env.txt");
+    let dump_script = write_exec_script(
+        dir.path(),
+        "dump-env.sh",
+        &format!("env > '{}'\nexit 0", env_dump_path.to_string_lossy()),
+    );
+    let mut codex_env = HashMap::new();
+    codex_env.insert("OPENAI_API_KEY".into(), "sk-should-be-scrubbed".into());
+    codex_env.insert("CODEX_API_KEY".into(), "sk-should-be-scrubbed".into());
+    codex_env.insert("LD_AUDIT".into(), "/tmp/evil.so".into());
+    codex_env.insert("PYTHONSTARTUP".into(), "/tmp/evil.py".into());
+    codex_env.insert("SAFE_TRACE".into(), "ok-123".into());
+    let (tx2, _rx2) = mpsc::channel(8);
+    let sess = AcpStdioAdapter::start(AdapterStartContext {
+        request: base_run_request("r-codex-acp", "codex-acp", dir.path()),
+        resolved_cwd: dir.path().to_path_buf(),
+        binary_path: dump_script,
+        env: codex_env,
+        home_dir: Some(dir.path().to_path_buf()),
+        kill_grace: Duration::from_millis(80),
+        event_tx: tx2,
+    })
+    .await
+    .unwrap();
+    sess.wait_for_exit().await;
+    let dumped = std::fs::read_to_string(&env_dump_path).unwrap();
+    assert!(!dumped.contains("sk-should-be-scrubbed"), "ADR-08 must scrub OPENAI/CODEX_API_KEY for codex-acp");
+    assert!(!dumped.contains("LD_AUDIT="), "forbidden LD_AUDIT must not reach child");
+    assert!(!dumped.contains("PYTHONSTARTUP="), "forbidden PYTHONSTARTUP must not reach child");
+    assert!(dumped.contains("SAFE_TRACE=ok-123"));
+
+    // 3. model/external_session_id flag injection is rejected
+    let mut bad_model_req = base_run_request("r-bad-model", "pi", dir.path());
+    bad_model_req.model = Some("--dangerously-skip-permissions".into());
+    let (tx3, _rx3) = mpsc::channel(8);
+    assert!(
+        PiRpcAdapter::start(AdapterStartContext {
+            request: bad_model_req,
+            resolved_cwd: dir.path().to_path_buf(),
+            binary_path: dummy_script,
+            env: HashMap::new(),
+            home_dir: Some(dir.path().to_path_buf()),
+            kill_grace: Duration::from_millis(80),
+            event_tx: tx3,
+        })
+        .await
+        .is_err()
+    );
+
+    // 4. TransientRunSpool torn trailing UTF-8 recovery + global disk cap
+    let spool_dir = tempdir().unwrap();
+    let spool = TransientRunSpool::new_with_limits(spool_dir.path(), 2048, 3072).unwrap();
+    let ev = LocalHarnessEvent::new(
+        "run-utf8",
+        Some("srv1".into()),
+        Some("conv1".into()),
+        1,
+        LocalHarnessEventPayload::TextDelta {
+            text: "valid-line".into(),
+            message_id: None,
+        },
+    );
+    spool
+        .append_batch("srv1", "run-utf8", std::slice::from_ref(&ev))
+        .await
+        .unwrap();
+    // Append raw invalid/torn UTF-8 bytes simulating crash mid-write
+    let spath = spool.spool_path("srv1", "run-utf8").unwrap();
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&spath).unwrap();
+    f.write_all(&[0xFF, 0xFE, 0xC3]).unwrap();
+    let (recovered, _) = spool.read_all_with_meta("srv1", "run-utf8").await.unwrap();
+    assert_eq!(recovered.len(), 1, "torn trailing UTF-8 must not break recovery of prior valid events");
+}
