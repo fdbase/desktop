@@ -1695,21 +1695,283 @@ kbd {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--tone-ink-muted);
+}
+
+.section-radar-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--tone-success);
+  flex-shrink: 0;
 }
 
 .section-hint {
   font-size: 12px;
-  color: var(--ink-faint);
+  color: var(--tone-ink-faint);
   font-variant-numeric: tabular-nums;
 }
 
 .list-surface {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface-card);
-  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--tone-border);
+  border-radius: var(--tone-radius-xl);
+  corner-shape: var(--tone-corner-shape);
+  background: var(--tone-bg-card);
   overflow: hidden;
+  transition: border-color 180ms var(--ease-out);
+}
+
+/* Humanized Instance Cards (Tone UI v1.3 Hardware Silhouette + Visual Telemetry Specs) */
+.local-instance-card {
+  appearance: none;
+  width: 100%;
+  height: auto;
+  border: 0;
+  border-bottom: 1px solid var(--tone-border);
+  border-radius: 0;
+  background: transparent;
+  padding: 13px 15px;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  text-align: left;
+  color: var(--tone-ink);
+  cursor: pointer;
+  animation: launcher-item-enter 220ms var(--spring-snappy) both;
+  animation-delay: calc(var(--item-idx, 0) * 28ms);
+  transition: background-color 160ms var(--ease-out), transform 220ms var(--spring-press);
+}
+
+.local-instance-card:last-child {
+  border-bottom: 0;
+}
+
+.local-instance-card:hover {
+  background: var(--tone-bg-subtle);
+  border-color: var(--tone-border);
+}
+
+.local-instance-card:active {
+  transform: scale(0.992);
+}
+
+.local-instance-card:focus-visible {
+  outline: 2px solid var(--tone-ring);
+  outline-offset: -2px;
+}
+
+.list-surface:has(.local-instance-card:hover) {
+  border-color: var(--tone-border-strong);
+}
+
+.instance-glyph {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--tone-radius-md);
+  corner-shape: var(--tone-corner-shape);
+  border: 1px solid var(--tone-border);
+  background: var(--tone-bg-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+
+.local-instance-card:hover .instance-glyph,
+.server-item:hover .instance-glyph {
+  border-color: var(--tone-border-strong);
+  background: var(--tone-bg-card);
+}
+
+.instance-monolith-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.instance-monolith-svg .monolith-body {
+  fill: var(--tone-bg-card);
+  stroke: var(--tone-ink-secondary);
+  transition: stroke 180ms var(--ease-out);
+}
+
+.instance-monolith-svg .monolith-groove {
+  stroke: var(--tone-ink-muted);
+  transition: stroke 180ms var(--ease-out);
+}
+
+.instance-monolith-svg .monolith-led {
+  fill: var(--tone-ink-faint);
+  transition: fill 200ms var(--ease-out), transform 220ms var(--spring-snappy);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.instance-glyph[data-status="ok"] .monolith-led {
+  fill: var(--tone-success);
+}
+
+.instance-glyph[data-status="err"] .monolith-led {
+  fill: var(--tone-danger);
+}
+
+.local-instance-card:hover .instance-monolith-svg .monolith-body,
+.server-item:hover .instance-monolith-svg .monolith-body {
+  stroke: var(--tone-ink);
+}
+
+.local-instance-card:hover .instance-monolith-svg .monolith-led,
+.server-item:hover .instance-monolith-svg .monolith-led {
+  fill: var(--tone-accent-solid);
+  transform: scale(1.12);
+}
+
+.instance-glyph-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--tone-radius-pill);
+  border: 2px solid var(--tone-bg-card);
+  background: var(--tone-ink-faint);
+}
+
+.instance-glyph-badge.is-ok {
+  background: var(--tone-success);
+}
+
+.instance-glyph-badge.is-err {
+  background: var(--tone-danger);
+}
+
+.instance-glyph-badge.is-pinned {
+  top: auto;
+  bottom: -4px;
+  right: -4px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--tone-bg-card);
+  background: var(--tone-bg-subtle);
+  color: var(--tone-ink-secondary);
+}
+
+.instance-glyph-badge.is-pinned svg {
+  width: 10px;
+  height: 10px;
+  display: block;
+}
+
+.instance-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.instance-specs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 11px;
+  min-width: 0;
+}
+
+.instance-spec {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--tone-ink-muted);
+}
+
+.instance-spec.is-endpoint .instance-spec-text {
+  font-family: var(--tone-font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+
+.instance-spec.is-version .instance-spec-text {
+  font-family: var(--tone-font-mono);
+  color: var(--tone-ink-faint);
+}
+
+.instance-spec-icon {
+  width: 12px;
+  height: 12px;
+  color: var(--tone-ink-faint);
+  flex-shrink: 0;
+}
+
+.signal-bars-svg {
+  width: 13px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.signal-bars-svg .signal-bar {
+  fill: var(--tone-border-strong);
+}
+
+.instance-spec[data-signal="fast"] .signal-bar.is-lit {
+  fill: var(--tone-success);
+}
+
+.instance-spec[data-signal="fast"] .instance-spec-text {
+  color: var(--tone-ink-secondary);
+}
+
+.instance-spec[data-signal="mid"] .signal-bar.is-lit {
+  fill: var(--tone-warning);
+}
+
+.instance-spec[data-signal="slow"] .signal-bar.is-lit {
+  fill: var(--tone-danger);
+}
+
+.instance-spec[data-signal="offline"] .instance-spec-text {
+  color: var(--tone-danger-ink);
+}
+
+.instance-enter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: var(--tone-radius-md);
+  corner-shape: var(--tone-corner-shape);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tone-ink-secondary);
+  background: transparent;
+  transition: color 160ms var(--ease-out), background-color 160ms var(--ease-out);
+}
+
+.instance-enter-arrow {
+  width: 13px;
+  height: 13px;
+  color: var(--tone-ink-muted);
+  transition: transform 180ms var(--spring-snappy), color 160ms var(--ease-out);
+}
+
+.local-instance-card:hover .instance-enter {
+  color: var(--tone-ink);
+  background: var(--tone-bg-card);
+}
+
+.local-instance-card:hover .instance-enter-arrow {
+  color: var(--tone-ink);
+  transform: translateX(3px);
 }
 
 @keyframes launcher-view-enter {
@@ -1767,13 +2029,13 @@ kbd {
   height: auto;
   padding: 2px 4px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--tone-radius-md);
   background: transparent;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
   text-align: left;
   transition: transform 230ms var(--spring-press), opacity 140ms var(--ease-out);
 }
