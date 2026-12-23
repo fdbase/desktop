@@ -85,24 +85,27 @@ export class DesktopOidcLoopbackManager {
     return flowPromise;
   }
 
-  async handleDeepLinkCallback(rawOrigin: string, rawCode: string): Promise<OidcLoginResult> {
+  private activeFlow(): PendingOidcFlow | null {
     const flow = this.pending;
-    if (!flow || flow.settled || Date.now() > flow.expiresAt) return { ok: false, errorCode: "OIDC_TIMEOUT" };
+    return flow && !flow.settled && Date.now() <= flow.expiresAt ? flow : null;
+  }
+
+  async handleDeepLinkCallback(rawOrigin: string, rawCode: string): Promise<OidcLoginResult> {
+    const flow = this.activeFlow();
+    if (!flow) return { ok: false, errorCode: "OIDC_TIMEOUT" };
     let cbOrigin: string;
     try { cbOrigin = normalizeServerOrigin(rawOrigin); } catch { return { ok: false, errorCode: "INVALID_URL" }; }
     if (cbOrigin !== flow.origin) return { ok: false, errorCode: "ORIGIN_MISMATCH" };
     const code = rawCode.trim();
-    if (!code) return { ok: false, errorCode: "INVALID_INPUT" };
-    return this.executeExchange(flow, code);
+    return code ? this.executeExchange(flow, code) : { ok: false, errorCode: "INVALID_INPUT" };
   }
 
   async redeemManualCode(serverId: string, rawCode: string): Promise<OidcLoginResult> {
-    const flow = this.pending;
-    if (!flow || flow.settled || Date.now() > flow.expiresAt) return { ok: false, errorCode: "OIDC_TIMEOUT" };
+    const flow = this.activeFlow();
+    if (!flow) return { ok: false, errorCode: "OIDC_TIMEOUT" };
     if (flow.serverId !== serverId) return { ok: false, errorCode: "ORIGIN_MISMATCH" };
     const code = rawCode.trim();
-    if (!code) return { ok: false, errorCode: "INVALID_INPUT" };
-    return this.executeExchange(flow, code);
+    return code ? this.executeExchange(flow, code) : { ok: false, errorCode: "INVALID_INPUT" };
   }
 
   cancelAll(reason = "cancelled"): void {
@@ -112,20 +115,22 @@ export class DesktopOidcLoopbackManager {
   private async handleLoopbackHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const acceptLang = typeof req.headers["accept-language"] === "string" ? req.headers["accept-language"] : undefined;
     const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+    const sendHtml = (status: number, ok: boolean, kind?: OidcLoopbackErrorKind, extra?: Record<string, string>, cb?: () => void) => {
+      res.writeHead(status, extra ? { ...headers, ...extra } : headers);
+      res.end(renderLoopbackHtml(ok, acceptLang, kind), cb);
+    };
     const flow = this.pending;
-    if (!flow || flow.settled) { res.writeHead(410, headers); res.end(renderLoopbackHtml(false, acceptLang, "expired")); return; }
+    if (!flow || flow.settled) return sendHtml(410, false, "expired");
     const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${flow.port}`);
     if (reqUrl.pathname !== "/cb") { res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("Not Found"); return; }
     const code = reqUrl.searchParams.get("code")?.trim() ?? "";
     const rawOrigin = reqUrl.searchParams.get("origin")?.trim() ?? "";
-    if (!code || !rawOrigin) { res.writeHead(400, headers); res.end(renderLoopbackHtml(false, acceptLang, "missing_params")); return; }
+    if (!code || !rawOrigin) return sendHtml(400, false, "missing_params");
     let parsedOrigin: string;
-    try { parsedOrigin = normalizeServerOrigin(rawOrigin); }
-    catch { res.writeHead(400, headers); res.end(renderLoopbackHtml(false, acceptLang, "invalid_origin")); return; }
-    if (parsedOrigin !== flow.origin) { res.writeHead(403, headers); res.end(renderLoopbackHtml(false, acceptLang, "origin_mismatch")); return; }
+    try { parsedOrigin = normalizeServerOrigin(rawOrigin); } catch { return sendHtml(400, false, "invalid_origin"); }
+    if (parsedOrigin !== flow.origin) return sendHtml(403, false, "origin_mismatch");
     const result = await this.executeExchange(flow, code, true);
-    res.writeHead(result.ok ? 200 : 400, { ...headers, Connection: "close" });
-    res.end(renderLoopbackHtml(result.ok, acceptLang, result.ok ? undefined : "exchange_failed"), () => { this.finishPending(result); });
+    sendHtml(result.ok ? 200 : 400, result.ok, result.ok ? undefined : "exchange_failed", { Connection: "close" }, () => { this.finishPending(result); });
   }
 
   private async executeExchange(flow: PendingOidcFlow, code: string, deferFinish = false): Promise<OidcLoginResult> {

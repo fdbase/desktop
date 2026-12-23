@@ -3,13 +3,8 @@
  * spotlight window (`fdb-app://shell/quick-capture.html`).
  */
 import type {
-  ContextBridgeLike,
-  IpcRendererLike,
-  QuickCaptureClipboardIPC,
-  QuickCaptureContextIPC,
-  QuickCaptureMode,
-  QuickCaptureSubmitInput,
-  QuickCaptureSubmitResult,
+  ContextBridgeLike, IpcRendererLike, QuickCaptureClipboardIPC, QuickCaptureContextIPC,
+  QuickCaptureMode, QuickCaptureSubmitInput, QuickCaptureSubmitResult,
 } from "./ipc-types.js";
 
 export interface FDBaseQuickCaptureBridge {
@@ -49,37 +44,30 @@ function sanitizeSubmitInput(raw: unknown): QuickCaptureSubmitInput {
   };
 }
 
-export function createQuickCapturePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseQuickCaptureBridge {
+export function createQuickCapturePreloadBridge(ipc: IpcRendererLike): FDBaseQuickCaptureBridge {
+  const C = QUICK_CAPTURE_IPC_CHANNELS;
   return Object.freeze({
-    getContext: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.GET_CONTEXT) as Promise<QuickCaptureContextIPC>,
-    readClipboard: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.READ_CLIPBOARD) as Promise<QuickCaptureClipboardIPC>,
+    getContext: () => ipc.invoke(C.GET_CONTEXT) as Promise<QuickCaptureContextIPC>,
+    readClipboard: () => ipc.invoke(C.READ_CLIPBOARD) as Promise<QuickCaptureClipboardIPC>,
     submit: (input: QuickCaptureSubmitInput) => {
-      try {
-        return ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.SUBMIT, sanitizeSubmitInput(input)) as Promise<QuickCaptureSubmitResult>;
-      } catch (err) {
-        return Promise.reject(err);
-      }
+      try { return ipc.invoke(C.SUBMIT, sanitizeSubmitInput(input)) as Promise<QuickCaptureSubmitResult>; }
+      catch (err) { return Promise.reject(err); }
     },
-    hide: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.HIDE) as Promise<boolean>,
+    hide: () => ipc.invoke(C.HIDE) as Promise<boolean>,
     onOpen: (listener: (ctx: QuickCaptureContextIPC) => void) => {
       if (typeof listener !== "function") return () => {};
       const wrapped = (_e: unknown, payload: unknown) => {
-        if (payload && typeof payload === "object" && "serverName" in payload) {
-          listener(payload as QuickCaptureContextIPC);
-        }
+        if (payload && typeof payload === "object" && "serverName" in payload) listener(payload as QuickCaptureContextIPC);
       };
-      ipcRenderer.on(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, wrapped);
-      return () => ipcRenderer.removeListener(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, wrapped);
+      ipc.on(C.EVENT_OPEN, wrapped);
+      return () => ipc.removeListener(C.EVENT_OPEN, wrapped);
     },
   });
 }
 
-export function exposeQuickCaptureBridge(
-  contextBridge: ContextBridgeLike,
-  ipcRenderer: IpcRendererLike,
-): FDBaseQuickCaptureBridge {
-  const bridge = createQuickCapturePreloadBridge(ipcRenderer);
-  contextBridge.exposeInMainWorld("fdbaseQuickCapture", bridge);
+export function exposeQuickCaptureBridge(cb: ContextBridgeLike, ipc: IpcRendererLike): FDBaseQuickCaptureBridge {
+  const bridge = createQuickCapturePreloadBridge(ipc);
+  cb.exposeInMainWorld("fdbaseQuickCapture", bridge);
   return bridge;
 }
 

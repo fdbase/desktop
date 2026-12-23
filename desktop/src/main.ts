@@ -53,12 +53,16 @@ export const DEFAULT_MAX_ACTIVE_SERVER_VIEWS = 2;
 const TOP_CHROME_HEIGHT = 36;
 const QUICK_CAPTURE_ACCELERATOR = "Alt+Space";
 const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
+const SHELL_SPA_ROUTES = new Set(["/", "/confirm-pair", "/offline", "/preferences"]);
 const ALLOWED_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write", "media"]);
 const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".json": "application/json; charset=utf-8" };
-
+const CLEAR_UPDATE_ERR = { errorCode: undefined, rawDetail: undefined, error: undefined } as const;
+const senderUrl = (ev: IpcMainInvokeEventLike): string => ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "";
+const unboundStatus = (serverId: string): NodeBindingStatus => ({ bound: false, serverId, wsState: "disconnected" });
 export const resolveWindowBackgroundColor = (dark = false): string => (dark ? TONE_WINDOW_BG_DARK : TONE_WINDOW_BG_LIGHT);
 export const serverPartitionForId = (serverId: string): string => `persist:fdbase-srv-${serverId}`;
 const ipcErr = (code: DesktopErrorCode, rawDetail?: string): Error => Object.assign(new Error(rawDetail ? `[${code}] ${rawDetail}` : `[${code}]`), { code });
+const runCleanup = (fns: (() => void)[]): void => { for (const fn of fns) fn(); fns.length = 0; };
 
 export function parseSemVer(raw: string): { major: number; minor: number; patch: number; pre: string[] } | null {
   const m = raw.trim().replace(/^v/i, "").split("+", 1)[0]?.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
@@ -279,42 +283,54 @@ export class FDBaseDesktopApp {
     } catch (err) { log.error("Failed to start fdbase-edge sidecar:", err); }
   }
 
+  private get runningEdge(): EdgeSupervisor | null { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor : null; }
+  private requireEdge(code: DesktopErrorCode = "EDGE_UNAVAILABLE"): EdgeSupervisor {
+    const edge = this.runningEdge;
+    if (!edge) throw ipcErr(code);
+    return edge;
+  }
+  private liveWc(view: WebContentsView | null | undefined): WebContentsLike | undefined {
+    const wc = view?.webContents as WebContentsLike | undefined;
+    return wc && !wc.isDestroyed?.() ? wc : undefined;
+  }
+  private activeServerWc(): WebContentsLike | undefined {
+    const active = this.getActiveServer();
+    return active ? this.liveWc(this.serverViews.get(active.id)) : undefined;
+  }
+  private sendTo(view: WebContentsView | null | undefined, channel: string, payload: unknown): void { this.liveWc(view)?.send(channel, payload); }
+  private partitionFetch(serverId: string): (input: string, init?: RequestInit) => Promise<Response> {
+    const part = this.electron.session?.fromPartition(serverPartitionForId(serverId));
+    return part?.fetch?.bind(part) ?? globalThis.fetch;
+  }
+  private isZhLocale(): boolean { return (this.electron.app.getLocale?.() ?? "").toLowerCase().startsWith("zh"); }
+  private serverTitle(s: ServerSummary): string { return s.alias || s.name; }
+  private removeChildViewSafe(win: BaseWindow, view: WebContentsView): void { try { win.contentView.removeChildView(view); } catch { /* ignore */ } }
+
   private async syncStateToEdge(): Promise<void> {
-    if (!this.edgeSupervisor?.isRunning) return;
+    const edge = this.runningEdge;
+    if (!edge) return;
     const tasks: Promise<unknown>[] = this.state.servers.map((srv) =>
-      this.edgeSupervisor!.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }).catch(() => {}),
+      edge.addServer({ id: srv.id, name: srv.name, url: srv.url, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }).catch(() => {}),
     );
-    tasks.push(this.edgeSupervisor.setLocalCapabilities(this.state.capabilities).catch(() => {}));
-    if (this.state.allowedRoots.length > 0) tasks.push(this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {}));
+    tasks.push(edge.setLocalCapabilities(this.state.capabilities).catch(() => {}));
+    if (this.state.allowedRoots.length > 0) tasks.push(edge.setAllowedRoots(this.state.allowedRoots).catch(() => {}));
     await Promise.all(tasks);
   }
 
   private bindEdgeEvents(): void {
     if (!this.edgeSupervisor) return;
-    for (const u of this.unsubEdge) u();
+    runCleanup(this.unsubEdge);
     this.unsubEdge = [
-      this.edgeSupervisor.onAudioLevel((frame: RecordingLevelFrame) => {
-        const active = this.getActiveServer();
-        const wc = active ? (this.serverViews.get(active.id)?.webContents as WebContentsLike | undefined) : undefined;
-        if (wc && !wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_RECORDING_LEVEL, frame);
-      }),
-      this.edgeSupervisor.onLocalRunEvent((ev: LocalRunEvent) => {
-        const active = this.getActiveServer();
-        const wc = active ? (this.serverViews.get(active.id)?.webContents as WebContentsLike | undefined) : undefined;
-        if (wc && !wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_LOCAL_RUN_EVENT, ev);
-      }),
+      this.edgeSupervisor.onAudioLevel((frame: RecordingLevelFrame) => this.activeServerWc()?.send(REMOTE_IPC_CHANNELS.EVENT_RECORDING_LEVEL, frame)),
+      this.edgeSupervisor.onLocalRunEvent((ev: LocalRunEvent) => this.activeServerWc()?.send(REMOTE_IPC_CHANNELS.EVENT_LOCAL_RUN_EVENT, ev)),
       this.edgeSupervisor.onEvent((ev: EdgeEventMessage) => {
         if (ev.kind === "compute_node_state" && ev.payload && typeof ev.payload === "object") {
           this.computeSnapshot = { ...this.computeSnapshot, ...(ev.payload as Partial<ComputeNodeSnapshot>) };
           this.trayController.update(this.buildTrayState());
           this.pushChromeState();
-          for (const view of this.serverViews.values()) {
-            const wc = view.webContents as WebContentsLike;
-            if (!wc.isDestroyed?.()) wc.send(REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE, this.computeSnapshot);
-          }
+          for (const view of this.serverViews.values()) this.sendTo(view, REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE, this.computeSnapshot);
         } else if ((ev.kind === "audio_recording_state" || ev.kind === "recording_state") && ev.payload && typeof ev.payload === "object") {
-          const active = Boolean((ev.payload as { active?: boolean }).active);
-          if (active) this.isRecordingActive = true;
+          if ((ev.payload as { active?: boolean }).active) this.isRecordingActive = true;
           else this.handleRecordingStopped();
         }
       }),
@@ -327,11 +343,12 @@ export class FDBaseDesktopApp {
 
   private setUpdateState(patch: Partial<DesktopUpdateState>): void {
     this.updateState = { ...this.updateState, ...patch, currentVersion: this.electron.app.getVersion(), autoUpdateEnabled: this.state.preferences.autoUpdateEnabled !== false, offlineMode: this.isOfflineUpdateMode() };
-    for (const v of [this.shellView, this.chromeView, ...this.serverViews.values()]) {
-      const wc = v?.webContents as WebContentsLike | undefined;
-      if (wc && !wc.isDestroyed?.()) wc.send(SHELL_IPC_CHANNELS.EVENT_UPDATE_STATE, this.updateState);
-    }
+    for (const v of [this.shellView, this.chromeView, ...this.serverViews.values()]) this.sendTo(v, SHELL_IPC_CHANNELS.EVENT_UPDATE_STATE, this.updateState);
     this.trayController.update(this.buildTrayState());
+  }
+
+  private setUpdateError(err?: unknown): void {
+    this.setUpdateState({ status: "error", errorCode: "UPDATE_FAILED", rawDetail: err instanceof Error ? err.message : String(err ?? ""), error: undefined });
   }
 
   private bindAutoUpdaterEvents(): void {
@@ -343,15 +360,15 @@ export class FDBaseDesktopApp {
     const notesText = (raw: unknown): string | undefined =>
       typeof raw === "string" ? raw.trim() || undefined : Array.isArray(raw) ? raw.map((x: any) => x?.note || "").filter(Boolean).join("\n") || undefined : undefined;
     const bind = (ev: string, fn: (...a: any[]) => void) => { au.on!(ev, fn); this.unsubUpdater.push(() => au.removeListener?.(ev, fn)); };
-    bind("checking-for-update", () => this.setUpdateState({ status: "checking", errorCode: undefined, rawDetail: undefined, error: undefined, lastCheckedAt: new Date().toISOString() }));
+    bind("checking-for-update", () => this.setUpdateState({ status: "checking", ...CLEAR_UPDATE_ERR, lastCheckedAt: new Date().toISOString() }));
     bind("update-available", (i?: { version?: string; releaseDate?: string; releaseNotes?: unknown }) =>
-      this.setUpdateState({ status: "available", availableVersion: i?.version, releaseDate: i?.releaseDate, releaseNotes: notesText(i?.releaseNotes), errorCode: undefined, rawDetail: undefined, error: undefined }));
-    bind("update-not-available", () => this.setUpdateState({ status: "not_available", availableVersion: undefined, progressPercent: undefined, errorCode: undefined, rawDetail: undefined, error: undefined }));
+      this.setUpdateState({ status: "available", availableVersion: i?.version, releaseDate: i?.releaseDate, releaseNotes: notesText(i?.releaseNotes), ...CLEAR_UPDATE_ERR }));
+    bind("update-not-available", () => this.setUpdateState({ status: "not_available", availableVersion: undefined, progressPercent: undefined, ...CLEAR_UPDATE_ERR }));
     bind("download-progress", (p?: { percent?: number; bytesPerSecond?: number; transferred?: number; total?: number }) =>
       this.setUpdateState({ status: "downloading", progressPercent: Math.round((p?.percent ?? 0) * 10) / 10, bytesPerSecond: p?.bytesPerSecond, transferredBytes: p?.transferred, totalBytes: p?.total }));
     bind("update-downloaded", (i?: { version?: string; releaseDate?: string; releaseNotes?: unknown }) =>
-      this.setUpdateState({ status: "downloaded", availableVersion: i?.version ?? this.updateState.availableVersion, releaseDate: i?.releaseDate ?? this.updateState.releaseDate, releaseNotes: notesText(i?.releaseNotes) ?? this.updateState.releaseNotes, progressPercent: 100, errorCode: undefined, rawDetail: undefined, error: undefined }));
-    bind("error", (err?: unknown) => this.setUpdateState({ status: "error", errorCode: "UPDATE_FAILED", rawDetail: err instanceof Error ? err.message : String(err ?? ""), error: undefined }));
+      this.setUpdateState({ status: "downloaded", availableVersion: i?.version ?? this.updateState.availableVersion, releaseDate: i?.releaseDate ?? this.updateState.releaseDate, releaseNotes: notesText(i?.releaseNotes) ?? this.updateState.releaseNotes, progressPercent: 100, ...CLEAR_UPDATE_ERR }));
+    bind("error", (err?: unknown) => this.setUpdateError(err));
   }
 
   applyUpdateFeedUrl(overrideUrl?: string, sourceHint?: "server" | "custom"): void {
@@ -367,32 +384,39 @@ export class FDBaseDesktopApp {
       this.autoUpdater?.setFeedURL?.({ provider: "generic", url });
       this.appliedFeedUrl = url;
     }
-    if (this.updateState.feedUrl !== url || this.updateState.feedSource !== feedSource) {
-      this.setUpdateState({ feedUrl: url, feedSource });
-    }
+    if (this.updateState.feedUrl !== url || this.updateState.feedSource !== feedSource) this.setUpdateState({ feedUrl: url, feedSource });
+  }
+
+  private withEdgeOr<T>(fn: (edge: EdgeSupervisor) => Promise<T>, fallback: T): Promise<T> { return this.runningEdge ? fn(this.runningEdge) : Promise.resolve(fallback); }
+  private uiThemeMeta() {
+    return { themeSource: this.state.preferences.themeSource ?? "system", shouldUseDarkColors: Boolean(this.electron.nativeTheme?.shouldUseDarkColors), locale: this.electron.app.getLocale?.() ?? "en" };
+  }
+  private async listWatchFoldersSafe(serverId?: unknown) {
+    const folders = await this.withEdgeOr(async (e) => (await e.listWatchFolders()).folders, []);
+    return typeof serverId === "string" && serverId.trim() ? folders.filter((f) => f.serverId === serverId.trim()) : folders;
+  }
+
+  private async runUpdateAction(patch: Partial<DesktopUpdateState>, run: () => Promise<unknown> | undefined): Promise<DesktopUpdateState> {
+    if (this.isUpdateDisabled()) { this.setUpdateState({ status: "disabled", ...CLEAR_UPDATE_ERR }); return this.getUpdateState(); }
+    this.setUpdateState({ ...patch, ...CLEAR_UPDATE_ERR });
+    try { await run(); } catch (err) { this.setUpdateError(err); }
+    return this.getUpdateState();
   }
 
   async checkForUpdates(opts?: UpdateCheckOptions): Promise<DesktopUpdateState> {
-    if (this.isUpdateDisabled()) { this.setUpdateState({ status: "disabled", errorCode: undefined, rawDetail: undefined, error: undefined }); return this.getUpdateState(); }
-    this.applyUpdateFeedUrl(opts?.feedUrl);
-    this.setUpdateState({ status: "checking", errorCode: undefined, rawDetail: undefined, error: undefined, lastCheckedAt: new Date().toISOString() });
-    try { await (this.autoUpdater?.checkForUpdates?.() ?? this.autoUpdater?.checkForUpdatesAndNotify?.()); }
-    catch (err) { this.setUpdateState({ status: "error", errorCode: "UPDATE_FAILED", rawDetail: err instanceof Error ? err.message : String(err), error: undefined }); }
-    return this.getUpdateState();
+    if (!this.isUpdateDisabled()) this.applyUpdateFeedUrl(opts?.feedUrl);
+    return this.runUpdateAction({ status: "checking", lastCheckedAt: new Date().toISOString() }, () => this.autoUpdater?.checkForUpdates?.() ?? this.autoUpdater?.checkForUpdatesAndNotify?.());
   }
 
   async downloadUpdate(): Promise<DesktopUpdateState> {
-    if (this.isUpdateDisabled()) { this.setUpdateState({ status: "disabled", errorCode: undefined, rawDetail: undefined, error: undefined }); return this.getUpdateState(); }
-    if (this.updateState.status === "downloaded") return this.getUpdateState();
-    this.setUpdateState({ status: "downloading", errorCode: undefined, rawDetail: undefined, error: undefined, progressPercent: this.updateState.progressPercent ?? 0 });
-    try { await this.autoUpdater?.downloadUpdate?.(); }
-    catch (err) { this.setUpdateState({ status: "error", errorCode: "UPDATE_FAILED", rawDetail: err instanceof Error ? err.message : String(err), error: undefined }); }
-    return this.getUpdateState();
+    if (!this.isUpdateDisabled() && this.updateState.status === "downloaded") return this.getUpdateState();
+    return this.runUpdateAction({ status: "downloading", progressPercent: this.updateState.progressPercent ?? 0 }, () => this.autoUpdater?.downloadUpdate?.());
   }
 
   private async isMeetingRecordingActive(): Promise<boolean> {
-    if (this.edgeSupervisor?.isRunning && typeof this.edgeSupervisor.getAudioStatus === "function") {
-      try { this.isRecordingActive = Boolean((await this.edgeSupervisor.getAudioStatus())?.active); return this.isRecordingActive; }
+    const edge = this.runningEdge;
+    if (edge && typeof edge.getAudioStatus === "function") {
+      try { this.isRecordingActive = Boolean((await edge.getAudioStatus())?.active); return this.isRecordingActive; }
       catch { /* fallback to cached flag */ }
     }
     return this.isRecordingActive;
@@ -416,19 +440,13 @@ export class FDBaseDesktopApp {
     return { ok: true };
   }
 
-  async quitCleanly(): Promise<void> {
-    this.isQuitting = true;
-    await this.shutdown();
-    this.electron.app.quit();
-  }
+  async quitCleanly(): Promise<void> { this.isQuitting = true; await this.shutdown(); this.electron.app.quit(); }
 
   async shutdown(): Promise<void> {
     this.oidcManager.cancelAll("Application shutting down");
     this.electron.globalShortcut?.unregister(QUICK_CAPTURE_ACCELERATOR);
-    for (const u of this.unsubEdge) u();
-    this.unsubEdge = [];
-    for (const u of this.unsubUpdater) u();
-    this.unsubUpdater = [];
+    runCleanup(this.unsubEdge);
+    runCleanup(this.unsubUpdater);
     this.trayController.destroy();
     if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) this.quickCaptureWindow.destroy();
     this.quickCaptureWindow = null;
@@ -439,20 +457,12 @@ export class FDBaseDesktopApp {
   async exchangeWebSessionTicket(serverId: string, desktopBearerToken: string): Promise<boolean> {
     const srv = this.state.servers.find((s) => s.id === serverId);
     if (!srv) return false;
-    const part = this.electron.session?.fromPartition(serverPartitionForId(srv.id));
-    const fetcher = part?.fetch?.bind(part) ?? globalThis.fetch;
-    const mintRes = await fetcher(`${srv.url}/api/v1/auth/web-ticket`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${desktopBearerToken}`, Accept: "application/json" },
-    });
+    const fetcher = this.partitionFetch(srv.id);
+    const mintRes = await fetcher(`${srv.url}/api/v1/auth/web-ticket`, { method: "POST", headers: { Authorization: `Bearer ${desktopBearerToken}`, Accept: "application/json" } });
     if (!mintRes.ok) return false;
     const { ticket } = (await mintRes.json()) as { ticket?: string };
     if (!ticket) return false;
-    const exRes = await fetcher(`${srv.url}/api/v1/auth/web-ticket/exchange`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: srv.url },
-      body: JSON.stringify({ ticket }),
-    });
+    const exRes = await fetcher(`${srv.url}/api/v1/auth/web-ticket/exchange`, { method: "POST", headers: { "Content-Type": "application/json", Origin: srv.url }, body: JSON.stringify({ ticket }) });
     return exRes.ok;
   }
 
@@ -485,27 +495,22 @@ export class FDBaseDesktopApp {
     wc.on("will-redirect", guard);
   }
 
-  private ensureShellView(): WebContentsView {
-    if (this.shellView && !(this.shellView.webContents as WebContentsLike).isDestroyed?.()) return this.shellView;
+  private createShellView(pathname: string): WebContentsView {
     const preload = this.opts.shellPreloadPath ?? path.join(moduleDir(), "preload-shell.cjs");
     const view = new this.electron.WebContentsView({ webPreferences: buildSecureWebPreferences(preload, "fdbase-shell") });
     const wc = view.webContents as WebContentsLike;
     this.hardenWebContents(wc, isShellAppOrigin);
-    void wc.loadURL(`${SHELL_APP_ORIGIN}/`);
-    this.shellView = view;
+    void wc.loadURL(`${SHELL_APP_ORIGIN}${pathname}`);
     return view;
+  }
+
+  private ensureShellView(): WebContentsView {
+    return this.liveWc(this.shellView) ? this.shellView! : (this.shellView = this.createShellView("/"));
   }
 
   private ensureChromeView(): WebContentsView | null {
     if (this.state.preferences.showTopChrome === false) return null;
-    if (this.chromeView && !(this.chromeView.webContents as WebContentsLike).isDestroyed?.()) return this.chromeView;
-    const preload = this.opts.shellPreloadPath ?? path.join(moduleDir(), "preload-shell.cjs");
-    const view = new this.electron.WebContentsView({ webPreferences: buildSecureWebPreferences(preload, "fdbase-shell") });
-    const wc = view.webContents as WebContentsLike;
-    this.hardenWebContents(wc, isShellAppOrigin);
-    void wc.loadURL(`${SHELL_APP_ORIGIN}/chrome.html`);
-    this.chromeView = view;
-    return view;
+    return this.liveWc(this.chromeView) ? this.chromeView! : (this.chromeView = this.createShellView("/chrome.html"));
   }
 
   private attachPartitionTlsPinning(server: ServerSummary): void {
@@ -530,7 +535,7 @@ export class FDBaseDesktopApp {
     const wc = view.webContents as WebContentsLike;
     if (typeof wc.id === "number") this.wcToServerId.delete(wc.id);
     if (this.activeAttachedView === view && this.baseWindow && !this.baseWindow.isDestroyed()) {
-      try { this.baseWindow.contentView.removeChildView(view); } catch { /* ignore */ }
+      this.removeChildViewSafe(this.baseWindow, view);
       this.activeAttachedView = null;
     }
     try { wc.close?.(); } catch { /* ignore */ }
@@ -545,14 +550,10 @@ export class FDBaseDesktopApp {
 
   private ensureServerView(server: ServerSummary): WebContentsView {
     const existing = this.serverViews.get(server.id);
-    if (existing && !(existing.webContents as WebContentsLike).isDestroyed?.()) {
-      this.touchServerView(server.id, existing);
-      return existing;
-    }
+    if (this.liveWc(existing)) { this.touchServerView(server.id, existing!); return existing!; }
     if (existing) this.disposeServerView(server.id, existing);
     const partition = serverPartitionForId(server.id);
-    const part = this.electron.session?.fromPartition(partition);
-    part?.setPermissionRequestHandler?.((_wc, perm, cb, details) => {
+    this.electron.session?.fromPartition(partition)?.setPermissionRequestHandler?.((_wc, perm, cb, details) => {
       cb((!details?.requestingUrl || isAllowedNavigation(details.requestingUrl, server.url)) && ALLOWED_PERMISSIONS.has(perm));
     });
     this.attachPartitionTlsPinning(server);
@@ -565,7 +566,7 @@ export class FDBaseDesktopApp {
     this.hardenWebContents(wc, (u) => isAllowedNavigation(u, server.url));
     wc.on("did-fail-load", (_e: unknown, code: number, desc: string, _u: string, main: boolean) => {
       if (main && code !== -3) {
-        this.offlineState = { serverId: server.id, serverName: server.alias || server.name, serverUrl: server.url, errorCode: code, errorDescription: desc, failedAt: new Date().toISOString() };
+        this.offlineState = { serverId: server.id, serverName: this.serverTitle(server), serverUrl: server.url, errorCode: code, errorDescription: desc, failedAt: new Date().toISOString() };
         this.openShellRoute("/offline");
       }
     });
@@ -580,12 +581,10 @@ export class FDBaseDesktopApp {
 
   private attachView(view: WebContentsView, mode: "shell" | "server"): void {
     const win = this.ensureBaseWindow();
-    if (this.activeAttachedView && this.activeAttachedView !== view) {
-      try { win.contentView.removeChildView(this.activeAttachedView); } catch { /* ignore */ }
-    }
+    if (this.activeAttachedView && this.activeAttachedView !== view) this.removeChildViewSafe(win, this.activeAttachedView);
     const chrome = mode === "server" ? this.ensureChromeView() : null;
     if (chrome) { try { win.contentView.addChildView(chrome); } catch { /* ignore */ } }
-    else if (this.chromeView) { try { win.contentView.removeChildView(this.chromeView); } catch { /* ignore */ } }
+    else if (this.chromeView) this.removeChildViewSafe(win, this.chromeView);
     if (this.activeAttachedView !== view) { win.contentView.addChildView(view); this.activeAttachedView = view; }
     this.activeViewMode = mode;
     this.syncViewBounds();
@@ -606,15 +605,22 @@ export class FDBaseDesktopApp {
     const view = this.ensureServerView(server);
     this.attachView(view, "server");
     this.evictOverflowServerViews(server.id);
-    this.baseWindow?.setTitle(server.alias || server.name);
+    this.baseWindow?.setTitle(this.serverTitle(server));
     this.applyUpdateFeedUrl();
     this.trayController.update(this.buildTrayState());
+  }
+
+  private async activateActiveServer(): Promise<boolean> {
+    const active = this.getActiveServer();
+    if (!active) return false;
+    await this.activateServerView(active);
+    return true;
   }
 
   private openShellRoute(route: ShellRoutePath, tab?: string): void {
     const view = this.ensureShellView();
     this.attachView(view, "shell");
-    (view.webContents as WebContentsLike).send(SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}) });
+    this.sendTo(view, SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}) });
   }
 
   private async navigateActiveServer(routePath: string): Promise<void> {
@@ -673,15 +679,7 @@ export class FDBaseDesktopApp {
   private buildQuickCaptureContext(): QuickCaptureContextIPC {
     const active = this.getActiveServer();
     const clip = this.readClipboard();
-    return {
-      serverName: active ? active.alias || active.name : "FDBase",
-      serverOrigin: active?.url ?? "",
-      themeSource: this.state.preferences.themeSource ?? "system",
-      shouldUseDarkColors: Boolean(this.electron.nativeTheme?.shouldUseDarkColors),
-      locale: this.electron.app.getLocale?.() ?? "en",
-      hasClipboardText: Boolean(clip.text),
-      hasClipboardImage: Boolean(clip.imageDataUrl),
-    };
+    return { serverName: active ? this.serverTitle(active) : "FDBase", serverOrigin: active?.url ?? "", ...this.uiThemeMeta(), hasClipboardText: Boolean(clip.text), hasClipboardImage: Boolean(clip.imageDataUrl) };
   }
 
   async openQuickCapture(): Promise<boolean> {
@@ -704,10 +702,7 @@ export class FDBaseDesktopApp {
   }
 
   async toggleQuickCapture(): Promise<boolean> {
-    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed() && this.quickCaptureWindow.isVisible()) {
-      this.quickCaptureWindow.hide();
-      return false;
-    }
+    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed() && this.quickCaptureWindow.isVisible()) { this.quickCaptureWindow.hide(); return false; }
     return this.openQuickCapture();
   }
 
@@ -715,12 +710,9 @@ export class FDBaseDesktopApp {
     const active = this.getActiveServer();
     if (!active) return { ok: false, errorCode: "NO_ACTIVE_SERVER" };
     if (input.mode === "note") {
-      const part = this.electron.session?.fromPartition(serverPartitionForId(active.id));
-      const fetcher = part?.fetch?.bind(part) ?? globalThis.fetch;
       try {
-        const res = await fetcher(`${active.url}/api/v1/spaces/${encodeURIComponent(input.spaceSlug || "personal")}/notes`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Origin: active.url },
+        const res = await this.partitionFetch(active.id)(`${active.url}/api/v1/spaces/${encodeURIComponent(input.spaceSlug || "personal")}/notes`, {
+          method: "POST", headers: { "Content-Type": "application/json", Origin: active.url },
           body: JSON.stringify({ title: input.title || input.text.slice(0, 60), content: input.text }),
         });
         if (res.ok) { this.quickCaptureWindow?.hide(); return { ok: true, code: "SAVED" }; }
@@ -738,7 +730,7 @@ export class FDBaseDesktopApp {
     const handler = (request: Request): Response => {
       if (!isShellAppOrigin(request.url)) return new Response("Forbidden", { status: 403 });
       const p = new URL(request.url).pathname;
-      const rel = p === "/" || p === "/confirm-pair" || p === "/offline" || p === "/preferences" ? "index.html" : p.replace(/^\/+/, "");
+      const rel = SHELL_SPA_ROUTES.has(p) ? "index.html" : p.replace(/^\/+/, "");
       if (rel.includes("..") || rel.includes("\\")) return new Response("Forbidden", { status: 403 });
       const filePath = path.resolve(launcherDir, rel);
       if (!filePath.startsWith(`${launcherDir}${path.sep}`)) return new Response("Forbidden", { status: 403 });
@@ -752,25 +744,23 @@ export class FDBaseDesktopApp {
   // --- IPC Registration ---
 
   private assertShellSender(ev: IpcMainInvokeEventLike): void {
-    if (!isShellAppOrigin(ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "")) throw new Error("IPC restricted to fdb-app://shell");
+    if (!isShellAppOrigin(senderUrl(ev))) throw new Error("IPC restricted to fdb-app://shell");
   }
 
   private resolveRemoteServer(ev: IpcMainInvokeEventLike): ServerSummary {
     const srvId = typeof ev.sender?.id === "number" ? this.wcToServerId.get(ev.sender.id) : this.state.activeServerId;
     const srv = this.state.servers.find((s) => s.id === srvId);
-    const url = ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "";
-    if (!srv || !isAllowedNavigation(url, srv.url)) throw new Error("IPC caller origin mismatch");
+    if (!srv || !isAllowedNavigation(senderUrl(ev), srv.url)) throw new Error("IPC caller origin mismatch");
     return srv;
   }
 
   private assertTrustedSender(ev: IpcMainInvokeEventLike): "shell" | ServerSummary {
-    return isShellAppOrigin(ev.senderFrame?.url ?? ev.sender?.getURL?.() ?? "") ? "shell" : this.resolveRemoteServer(ev);
+    return isShellAppOrigin(senderUrl(ev)) ? "shell" : this.resolveRemoteServer(ev);
   }
 
   private async confirmRemoteAction(title: string, message: string): Promise<boolean> {
     if (!this.electron.dialog?.showMessageBox) return false;
-    const res = await this.electron.dialog.showMessageBox({ type: "warning", buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, title, message });
-    return res.response === 0;
+    return (await this.electron.dialog.showMessageBox({ type: "warning", buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, title, message })).response === 0;
   }
 
   private registerIpcHandlers(): void {
@@ -782,7 +772,7 @@ export class FDBaseDesktopApp {
 
     sr(R.GET_APP_INFO, (): DesktopAppInfo => {
       const a = this.getActiveServer();
-      return { version: this.electron.app.getVersion(), platform: process.platform, arch: process.arch, shellMode: "thin-rust-edge-shell", hostname: os.hostname(), deviceId: this.state.deviceId, serverId: a?.id ?? null, serverAlias: a ? a.alias || a.name : null, serverOrigin: a?.url ?? null, trustLevel: a?.trustLevel ?? "standard", hasTopChrome: this.state.preferences.showTopChrome !== false, edgeSidecarVersion: this.edgeSupervisor?.sidecarVersion };
+      return { version: this.electron.app.getVersion(), platform: process.platform, arch: process.arch, shellMode: "thin-rust-edge-shell", hostname: os.hostname(), deviceId: this.state.deviceId, serverId: a?.id ?? null, serverAlias: a ? this.serverTitle(a) : null, serverOrigin: a?.url ?? null, trustLevel: a?.trustLevel ?? "standard", hasTopChrome: this.state.preferences.showTopChrome !== false, edgeSidecarVersion: this.edgeSupervisor?.sidecarVersion };
     });
     sr(R.GET_ACTIVE_SERVER, () => this.getActiveServer());
     sr(R.OPEN_SERVER_LAUNCHER, () => { this.openShellRoute("/"); return true; });
@@ -790,14 +780,13 @@ export class FDBaseDesktopApp {
     sr(R.OPEN_EXTERNAL, async (_c, u) => { if (!isSafeExternalUrl(String(u))) return false; await this.electron.shell.openExternal(String(u)); return true; });
     sr(R.GET_UPDATE_STATE, () => this.getUpdateState());
     sr(R.UPDATE_CHECK, (caller, o) => {
-      const rawFeed = (o as UpdateCheckOptions | undefined)?.feedUrl;
-      const norm = normalizeUpdateFeedUrl(rawFeed);
+      const norm = normalizeUpdateFeedUrl((o as UpdateCheckOptions | undefined)?.feedUrl);
       const safeFeed = norm && (caller === "shell" || isAllowedNavigation(norm, caller.url)) ? norm : undefined;
       return this.checkForUpdates(safeFeed ? { feedUrl: safeFeed } : undefined);
     });
     sr(R.UPDATE_DOWNLOAD, () => this.downloadUpdate());
     sr(R.UPDATE_INSTALL, async (caller) => {
-      if (caller !== "shell" && !(await this.confirmRemoteAction("Install FDBase Update", `${caller.alias || caller.name} requested installing the downloaded desktop update.`))) {
+      if (caller !== "shell" && !(await this.confirmRemoteAction("Install FDBase Update", `${this.serverTitle(caller)} requested installing the downloaded desktop update.`))) {
         return { ok: false, reason: "USER_CANCELLED" };
       }
       return this.installDownloadedUpdate();
@@ -810,12 +799,12 @@ export class FDBaseDesktopApp {
     sh(S.SWITCH_SERVER, (id) => this.switchServer(String(id)));
     sh(S.PROBE_SERVER, (t, o) => this.probeServer(String(t), o as ProbeServerOptions | undefined));
     sh(S.INSPECT_SERVER_CERT, (o) => { if (!this.edgeSupervisor) throw ipcErr("EDGE_UNAVAILABLE"); return this.edgeSupervisor.inspectCert(String(o)); });
-    sh(S.RETURN_TO_SERVER, async () => { const a = this.getActiveServer(); if (!a) return false; await this.activateServerView(a); return true; });
+    sh(S.RETURN_TO_SERVER, () => this.activateActiveServer());
     sh(S.GET_PENDING_PAIR, () => this.pendingPair);
     sh(S.OPEN_PAIR_LINK, async (u) => { await this.handleDeepLink(String(u)); return true; });
     sh(S.CONFIRM_PAIR, async () => {
-      if (!this.pendingPair) return null;
       const p = this.pendingPair;
+      if (!p) return null;
       this.pendingPair = null;
       const srv = await this.addServer({ name: new URL(p.origin).host, url: p.origin, ...(p.fingerprint ? { pinnedCertSpkiSha256: p.fingerprint } : {}), setActive: true });
       await this.activateServerView(srv);
@@ -823,7 +812,7 @@ export class FDBaseDesktopApp {
     });
     sh(S.CANCEL_PAIR, () => { this.pendingPair = null; return true; });
     sh(S.GET_OFFLINE_STATE, () => this.offlineState);
-    sh(S.RETRY_ACTIVE_SERVER, async () => { const a = this.getActiveServer(); if (!a) return false; await this.activateServerView(a); return true; });
+    sh(S.RETRY_ACTIVE_SERVER, () => this.activateActiveServer());
     sh(S.SET_SERVER_LOCAL_CAPABILITIES, (_sid, p) => this.updateLocalCapabilities(p as LocalCapabilitiesPatch));
     sh(S.SELECT_SERVER_ALLOWED_ROOT, () => this.selectAllowedRootViaDialog());
     sh(S.REMOVE_SERVER_ALLOWED_ROOT, (_sid, d) => this.removeAllowedRoot(String(d)));
@@ -832,27 +821,23 @@ export class FDBaseDesktopApp {
     sh(S.GET_SERVERS_COMPUTE_SUMMARY, () => this.getServersComputeSummary());
     sh(S.DETECT_LOCAL_DEV_SERVERS, () => this.detectLocalDevServers());
     sh(S.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
-    sh(S.LIST_WATCH_FOLDERS, async (sid) => {
-      const folders = this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listWatchFolders()).folders : [];
-      return typeof sid === "string" && sid.trim() ? folders.filter((f) => f.serverId === sid.trim()) : folders;
-    });
+    sh(S.LIST_WATCH_FOLDERS, (sid) => this.listWatchFoldersSafe(sid));
     sh(S.ADD_WATCH_FOLDER, async (raw): Promise<AddWatchFolderShellResult> => {
       const i = raw as AddWatchFolderShellInput;
       let localDir = i.localDir;
       if (!localDir && this.electron.dialog) {
         const picked = await this.electron.dialog.showOpenDialog({ properties: ["openDirectory"] });
-        if (picked.canceled || !picked.filePaths[0]) {
-          return { canceled: true, folders: this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listWatchFolders()).folders : [] };
-        }
+        if (picked.canceled || !picked.filePaths[0]) return { canceled: true, folders: await this.listWatchFoldersSafe() };
         localDir = picked.filePaths[0];
       }
-      if (!localDir || !this.edgeSupervisor?.isRunning) return { canceled: true, folders: [] };
-      const folder = await this.edgeSupervisor.addWatchFolder({ ...i, localDir });
-      return { canceled: false, folder, folders: (await this.edgeSupervisor.listWatchFolders()).folders };
+      const edge = this.runningEdge;
+      if (!localDir || !edge) return { canceled: true, folders: [] };
+      const folder = await edge.addWatchFolder({ ...i, localDir });
+      return { canceled: false, folder, folders: (await edge.listWatchFolders()).folders };
     });
-    sh(S.REMOVE_WATCH_FOLDER, async (id) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.deleteWatchFolder(String(id))).deleted : false));
-    sh(S.SYNC_WATCH_FOLDER_NOW, (id) => { if (!this.edgeSupervisor?.isRunning) throw ipcErr("EDGE_UNAVAILABLE"); return this.edgeSupervisor.syncWatchFolder(String(id)); });
-    sh(S.TOGGLE_WATCH_FOLDER, (id, e) => { if (!this.edgeSupervisor?.isRunning) throw ipcErr("EDGE_UNAVAILABLE"); return this.edgeSupervisor.toggleWatchFolder(String(id), Boolean(e)); });
+    sh(S.REMOVE_WATCH_FOLDER, (id) => this.withEdgeOr(async (e) => (await e.deleteWatchFolder(String(id))).deleted, false));
+    sh(S.SYNC_WATCH_FOLDER_NOW, (id) => this.requireEdge().syncWatchFolder(String(id)));
+    sh(S.TOGGLE_WATCH_FOLDER, (id, e) => this.requireEdge().toggleWatchFolder(String(id), Boolean(e)));
     sh(S.GET_COMPANION_CONFIG, () => this.getCompanionConfig());
     sh(S.SET_COMPANION_POLICY, (m, l) => { this.state.companionMode = m === "locked" ? "locked" : "follow_active"; this.state.companionLockedServerId = typeof l === "string" ? l : null; this.saveState(); return this.getCompanionConfig(); });
     sh(S.SYNC_COMPANION, (sid) => this.syncCompanion({ ...(typeof sid === "string" && sid ? { serverId: sid } : {}) }));
@@ -861,20 +846,17 @@ export class FDBaseDesktopApp {
     sh(S.CLEAR_FILE_CACHE, () => this.clearFileCache());
     sh(S.SEND_TEST_NOTIFICATION, () => {
       if (!this.electron.Notification) return false;
-      const isZh = (this.electron.app.getLocale?.() ?? "").toLowerCase().startsWith("zh");
-      new this.electron.Notification({ title: "FDBase", body: isZh ? "桌面通知已正常开启。" : "Desktop notifications are active." }).show();
+      new this.electron.Notification({ title: "FDBase", body: this.isZhLocale() ? "桌面通知已正常开启。" : "Desktop notifications are active." }).show();
       return true;
     });
     sh(S.GET_DIAGNOSTICS, () => ({ generatedAt: new Date().toISOString(), appVersion: this.electron.app.getVersion(), ...(this.edgeSupervisor?.sidecarVersion ? { sidecarVersion: this.edgeSupervisor.sidecarVersion } : {}), recentEvents: [] }));
     sh(S.EXPORT_DIAGNOSTICS, async () => {
       const snap = { generatedAt: new Date().toISOString(), appVersion: this.electron.app.getVersion(), sidecarVersion: this.edgeSupervisor?.sidecarVersion, platform: process.platform, arch: process.arch, serverCount: this.state.servers.length };
-      if (this.electron.dialog?.showSaveDialog) {
-        const res = await this.electron.dialog.showSaveDialog({ defaultPath: "fdbase-diagnostics.json" });
-        if (res.canceled || !res.filePath) return { canceled: true };
-        fs.writeFileSync(res.filePath, JSON.stringify(snap, null, 2), { mode: 0o600 });
-        return { canceled: false, path: res.filePath };
-      }
-      return { canceled: true };
+      if (!this.electron.dialog?.showSaveDialog) return { canceled: true };
+      const res = await this.electron.dialog.showSaveDialog({ defaultPath: "fdbase-diagnostics.json" });
+      if (res.canceled || !res.filePath) return { canceled: true };
+      fs.writeFileSync(res.filePath, JSON.stringify(snap, null, 2), { mode: 0o600 });
+      return { canceled: false, path: res.filePath };
     });
     sh(S.GET_APP_PREFERENCES, () => ({ ...this.state.preferences }));
     sh(S.SET_APP_PREFERENCES, (p) => {
@@ -894,16 +876,14 @@ export class FDBaseDesktopApp {
     sh(S.REVEAL_PATH, (p) => { this.electron.shell.showItemInFolder?.(String(p)); return true; });
     sh(S.GET_CHROME_STATE, () => this.buildChromeState());
     sh(S.CHROME_ACTION, async (i) => {
-      const act = (i as ChromeActionInput).action;
-      const a = this.getActiveServer();
-      const wc = a ? (this.serverViews.get(a.id)?.webContents as WebContentsLike | undefined) : undefined;
-      if (act === "back") wc?.goBack?.();
-      else if (act === "forward") wc?.goForward?.();
-      else if (act === "reload") wc?.reload?.();
-      else if (act === "force-reload") wc?.reloadIgnoringCache?.();
-      else if (act === "open-launcher") this.openShellRoute("/");
-      else if (act === "open-prefs") this.openShellRoute("/preferences");
-      else if (act === "switch-server" && (i as ChromeActionInput).serverId) await this.switchServer((i as ChromeActionInput).serverId!);
+      const { action, serverId } = i as ChromeActionInput;
+      const wc = this.activeServerWc();
+      const ops: Record<ChromeActionInput["action"], () => unknown> = {
+        back: () => wc?.goBack?.(), forward: () => wc?.goForward?.(), reload: () => wc?.reload?.(), "force-reload": () => wc?.reloadIgnoringCache?.(),
+        "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"),
+        "switch-server": () => (serverId ? this.switchServer(serverId) : undefined),
+      };
+      await ops[action]?.();
       return true;
     });
     sh(Q.GET_CONTEXT, () => this.buildQuickCaptureContext());
@@ -912,15 +892,14 @@ export class FDBaseDesktopApp {
     sh(Q.HIDE, () => { this.quickCaptureWindow?.hide(); return true; });
 
     rm(R.GET_SERVER_META, (srv): ServerMetaIPC => ({
-      serverId: srv.id, serverOrigin: srv.url, serverAlias: srv.alias || srv.name,
+      serverId: srv.id, serverOrigin: srv.url, serverAlias: this.serverTitle(srv),
       ...(srv.envColor ? { envColor: srv.envColor } : {}), trustLevel: srv.trustLevel, hasPinnedCert: Boolean(srv.pinnedCertSpkiSha256),
     }));
     rm(R.START_OIDC_LOGIN, (srv, slug): Promise<OidcLoginResult> => this.oidcManager.startLogin({
       serverId: srv.id, origin: srv.url, providerSlug: String(slug),
       openExternal: (u) => this.electron.shell.openExternal(u),
       exchangeCode: async ({ serverId, origin, code, codeVerifier }) => {
-        const part = this.electron.session?.fromPartition(serverPartitionForId(serverId));
-        const res = await (part?.fetch?.bind(part) ?? globalThis.fetch)(`${origin}/api/v1/auth/oidc/desktop/exchange`, {
+        const res = await this.partitionFetch(serverId)(`${origin}/api/v1/auth/oidc/desktop/exchange`, {
           method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify({ code, code_verifier: codeVerifier }),
         });
         if (!res.ok) return { ok: false, errorCode: `HTTP_${res.status}` as DesktopErrorCode };
@@ -931,18 +910,17 @@ export class FDBaseDesktopApp {
     }));
     rm(R.REDEEM_OIDC_CODE, (srv, code) => this.oidcManager.redeemManualCode(srv.id, String(code)));
     rm(R.GET_COMPUTE_STATUS, async () => {
-      if (this.edgeSupervisor?.isRunning) {
-        const snap = await this.edgeSupervisor.getNodeStatus().catch(() => null);
-        if (snap?.computeNode && typeof snap.computeNode === "object") return { ...this.computeSnapshot, ...(snap.computeNode as Partial<ComputeNodeSnapshot>) };
-      }
-      return this.computeSnapshot;
+      const snap = await this.runningEdge?.getNodeStatus().catch(() => null);
+      return snap?.computeNode && typeof snap.computeNode === "object"
+        ? { ...this.computeSnapshot, ...(snap.computeNode as Partial<ComputeNodeSnapshot>) }
+        : this.computeSnapshot;
     });
     rm(R.SET_COMPUTE_ENABLED, (_srv, e) => this.setComputeNodeEnabled(Boolean(e)));
     rm(R.GET_LOCAL_CAPABILITIES, () => ({ ...this.state.capabilities }));
     rm(R.SET_LOCAL_CAPABILITIES, async (srv, raw) => {
       const p = (raw ?? {}) as LocalCapabilitiesPatch;
       const elevates = (Object.keys(p) as Array<keyof LocalCapabilities>).some((k) => p[k] === true && !this.state.capabilities[k]);
-      if (elevates && !(await this.confirmRemoteAction("Allow Local Capabilities", `${srv.alias || srv.name} requested enabling local workstation capabilities.`))) {
+      if (elevates && !(await this.confirmRemoteAction("Allow Local Capabilities", `${this.serverTitle(srv)} requested enabling local workstation capabilities.`))) {
         throw ipcErr("PERMISSION_DENIED", "confirmation_required");
       }
       return this.updateLocalCapabilities(p);
@@ -951,43 +929,41 @@ export class FDBaseDesktopApp {
     rm(R.SELECT_ALLOWED_ROOT, () => this.selectAllowedRootViaDialog());
     rm(R.REMOVE_ALLOWED_ROOT, (_srv, d) => this.removeAllowedRoot(String(d)));
     rm(R.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
-    rm(R.BIND_NODE_CREDENTIALS, async (srv, raw): Promise<NodeBindingStatus> => {
+    rm(R.BIND_NODE_CREDENTIALS, (srv, raw): Promise<NodeBindingStatus> => {
       const i = raw as BindNodeCredentialsInput;
-      if (!this.edgeSupervisor?.isRunning) return { bound: false, serverId: srv.id, wsState: "disconnected" };
-      return this.edgeSupervisor.bindNode({ serverId: srv.id, serverUrl: srv.url, slug: i.slug, nodeToken: i.nodeToken, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) });
+      return this.withEdgeOr((e) => e.bindNode({ serverId: srv.id, serverUrl: srv.url, slug: i.slug, nodeToken: i.nodeToken, ...(srv.pinnedCertSpkiSha256 ? { pinnedCertSpkiSha256: srv.pinnedCertSpkiSha256 } : {}) }), unboundStatus(srv.id));
     });
-    rm(R.GET_NODE_BINDING_STATUS, async (srv): Promise<NodeBindingStatus> => (this.edgeSupervisor?.isRunning ? this.edgeSupervisor.getNodeBinding(srv.id) : { bound: false, serverId: srv.id, wsState: "disconnected" }));
+    rm(R.GET_NODE_BINDING_STATUS, (srv): Promise<NodeBindingStatus> => this.withEdgeOr((e) => e.getNodeBinding(srv.id), unboundStatus(srv.id)));
     rm(R.START_LOCAL_RUN, (_srv, raw) => {
-      if (!this.edgeSupervisor?.isRunning) throw ipcErr("EDGE_UNAVAILABLE");
+      const edge = this.requireEdge();
       const i = raw as LocalRunStartInput & { workDir?: string };
       if (!i || typeof i.engine !== "string" || !RE_ENGINE_ID.test(i.engine.trim())) throw ipcErr("INVALID_INPUT", "invalid_engine");
       const workDir = typeof i.cwd === "string" ? i.cwd.trim() : typeof i.workDir === "string" ? i.workDir.trim() : "";
       if (!workDir || !this.state.allowedRoots.some((r) => isPathWithinRoot(workDir, r))) throw ipcErr("INVALID_INPUT", "cwd_outside_allowed_roots");
-      return this.edgeSupervisor.startLocalRun({ ...i, engine: i.engine.trim(), cwd: workDir });
+      return edge.startLocalRun({ ...i, engine: i.engine.trim(), cwd: workDir });
     });
-    rm(R.STEER_LOCAL_RUN, async (_srv, id, p) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.steerLocalRun(String(id), String(p))).ok : false));
-    rm(R.CANCEL_LOCAL_RUN, async (_srv, id, reason) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.cancelLocalRun(String(id), typeof reason === "string" ? reason : undefined)).ok : false));
-    rm(R.RESPOND_LOCAL_PERMISSION, async (_srv, raw) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.respondLocalPermission(raw as LocalPermissionResponseInput)).ok : false));
+    rm(R.STEER_LOCAL_RUN, (_srv, id, p) => this.withEdgeOr(async (e) => (await e.steerLocalRun(String(id), String(p))).ok, false));
+    rm(R.CANCEL_LOCAL_RUN, (_srv, id, reason) => this.withEdgeOr(async (e) => (await e.cancelLocalRun(String(id), typeof reason === "string" ? reason : undefined)).ok, false));
+    rm(R.RESPOND_LOCAL_PERMISSION, (_srv, raw) => this.withEdgeOr(async (e) => (await e.respondLocalPermission(raw as LocalPermissionResponseInput)).ok, false));
     rm(R.GET_COMPANION_STATUS, async (srv) => (await this.getCompanionConfig(srv.id)).status);
     rm(R.SYNC_COMPANION, (srv, raw) => this.syncCompanion({ serverId: srv.id, ...(raw as CompanionSyncInput) }));
     rm(R.UNSYNC_COMPANION, (_srv, targets) => this.unsyncCompanion(Array.isArray(targets) ? targets.map(String) : undefined));
     rm(R.CACHE_AND_OPEN_FILE, (srv, raw) => this.cacheAndOpenFile(srv, raw as CacheOpenFileInput));
     rm(R.GET_FILE_CACHE_STATS, () => this.getFileCacheStats());
     rm(R.CLEAR_FILE_CACHE, () => this.clearFileCache());
-    rm(R.GET_AUDIO_DEVICES, async () => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listAudioDevices()).devices : []));
+    rm(R.GET_AUDIO_DEVICES, () => this.withEdgeOr(async (e) => (await e.listAudioDevices()).devices, []));
     rm(R.START_NATIVE_RECORDING, async (srv, i) => {
-      if (!this.edgeSupervisor?.isRunning) throw ipcErr("AUDIO_UNAVAILABLE");
-      const st = await this.edgeSupervisor.startNativeRecording(srv.id, (i as NativeRecordingStartInput) ?? {});
+      const st = await this.requireEdge("AUDIO_UNAVAILABLE").startNativeRecording(srv.id, (i as NativeRecordingStartInput) ?? {});
       if (st?.active) this.isRecordingActive = true;
       return st;
     });
     rm(R.STOP_NATIVE_RECORDING, async () => {
-      if (!this.edgeSupervisor?.isRunning) throw ipcErr("AUDIO_UNAVAILABLE");
-      try { return await this.edgeSupervisor.stopNativeRecording(); } finally { this.handleRecordingStopped(); }
+      const edge = this.requireEdge("AUDIO_UNAVAILABLE");
+      try { return await edge.stopNativeRecording(); } finally { this.handleRecordingStopped(); }
     });
-    rm(R.LIST_SPOOLED_AUDIO, async (srv) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.listSpooledAudio(srv.id)).entries : []));
+    rm(R.LIST_SPOOLED_AUDIO, (srv) => this.withEdgeOr(async (e) => (await e.listSpooledAudio(srv.id)).entries, []));
     rm(R.RETRY_SPOOLED_AUDIO, async (_srv, id) => ({ ok: false, id: String(id), errorCode: "UPLOAD_FAILED" as const }));
-    rm(R.DELETE_SPOOLED_AUDIO, async (srv, id) => (this.edgeSupervisor?.isRunning ? (await this.edgeSupervisor.deleteSpooledAudio(srv.id, String(id))).deleted : false));
+    rm(R.DELETE_SPOOLED_AUDIO, (srv, id) => this.withEdgeOr(async (e) => (await e.deleteSpooledAudio(srv.id, String(id))).deleted, false));
     rm(R.NOTIFY_NATIVE, (_srv, raw) => {
       if (!this.electron.Notification || this.state.preferences.notificationsEnabled === false) return false;
       const p = raw as NotifyNativeInput;
@@ -1157,15 +1133,23 @@ export class FDBaseDesktopApp {
   private syncCompanion(input?: CompanionSyncInput) { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor.syncCompanion(input) : Promise.resolve({ ok: false, errorCode: "EDGE_UNAVAILABLE" as const, targets: [] }); }
   private unsyncCompanion(targets?: readonly string[]) { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor.unsyncCompanion(targets) : Promise.resolve({ ok: false, errorCode: "EDGE_UNAVAILABLE" as const, targets: [] }); }
   private fileCacheDir(): string { return path.join(this.userDataDir, "file-cache"); }
+  private walkFileCache(unlink: boolean): { files: number; bytes: number; cacheDir: string } {
+    const cacheDir = this.fileCacheDir(); let files = 0; let bytes = 0;
+    if (fs.existsSync(cacheDir)) {
+      for (const f of fs.readdirSync(cacheDir)) {
+        const fp = path.join(cacheDir, f); const st = fs.statSync(fp);
+        if (st.isFile()) { files++; bytes += st.size; if (unlink) fs.unlinkSync(fp); }
+      }
+    }
+    return { files, bytes, cacheDir };
+  }
   private getFileCacheStats(): FileCacheStats {
-    const cacheDir = this.fileCacheDir(); let fileCount = 0; let totalBytes = 0;
-    if (fs.existsSync(cacheDir)) for (const f of fs.readdirSync(cacheDir)) { const st = fs.statSync(path.join(cacheDir, f)); if (st.isFile()) { fileCount++; totalBytes += st.size; } }
-    return { fileCount, totalBytes, maxBytes: 512 * 1024 * 1024, cacheDir };
+    const { files, bytes, cacheDir } = this.walkFileCache(false);
+    return { fileCount: files, totalBytes: bytes, maxBytes: 512 * 1024 * 1024, cacheDir };
   }
   private clearFileCache() {
-    const cacheDir = this.fileCacheDir(); let clearedFiles = 0; let freedBytes = 0;
-    if (fs.existsSync(cacheDir)) for (const f of fs.readdirSync(cacheDir)) { const fp = path.join(cacheDir, f); const st = fs.statSync(fp); if (st.isFile()) { freedBytes += st.size; fs.unlinkSync(fp); clearedFiles++; } }
-    return { ok: true, clearedFiles, freedBytes };
+    const { files, bytes } = this.walkFileCache(true);
+    return { ok: true, clearedFiles: files, freedBytes: bytes };
   }
 
   private async cacheAndOpenFile(srv: ServerSummary, input: CacheOpenFileInput): Promise<CacheOpenFileResult> {
@@ -1182,8 +1166,7 @@ export class FDBaseDesktopApp {
     let fromCache = fs.existsSync(localPath);
     if (fromCache && expectedSha && crypto.createHash("sha256").update(fs.readFileSync(localPath)).digest("hex") !== expectedSha) { fs.unlinkSync(localPath); fromCache = false; }
     if (!fromCache) {
-      const part = this.electron.session?.fromPartition(serverPartitionForId(srv.id));
-      const res = await (part?.fetch?.bind(part) ?? globalThis.fetch)(input.url);
+      const res = await this.partitionFetch(srv.id)(input.url);
       if (!res.ok) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: `HTTP_${res.status}` };
       const buf = Buffer.from(await res.arrayBuffer());
       if (expectedSha && crypto.createHash("sha256").update(buf).digest("hex") !== expectedSha) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "sha256_mismatch" };
@@ -1197,7 +1180,7 @@ export class FDBaseDesktopApp {
   private async updateLocalCapabilities(patch: LocalCapabilitiesPatch): Promise<LocalCapabilities> {
     this.state.capabilities = { ...this.state.capabilities, ...patch };
     this.saveState();
-    if (this.edgeSupervisor?.isRunning) await this.edgeSupervisor.setLocalCapabilities(this.state.capabilities).catch(() => {});
+    await this.runningEdge?.setLocalCapabilities(this.state.capabilities).catch(() => {});
     return { ...this.state.capabilities };
   }
 
@@ -1205,44 +1188,43 @@ export class FDBaseDesktopApp {
     return { allowedRoots: [...this.state.allowedRoots], count: this.state.allowedRoots.length, failClosed: this.state.allowedRoots.length === 0 };
   }
 
+  private async saveAllowedRoots(next: string[]): Promise<AllowedRootsSnapshot> {
+    this.state.allowedRoots = next;
+    this.saveState();
+    await this.runningEdge?.setAllowedRoots(next).catch(() => {});
+    return this.allowedRootsSnapshot();
+  }
+
   private async selectAllowedRootViaDialog(): Promise<SelectAllowedRootResult> {
     if (!this.electron.dialog) return { canceled: true, snapshot: this.allowedRootsSnapshot() };
     const picked = await this.electron.dialog.showOpenDialog({ properties: ["openDirectory"] });
     if (picked.canceled || !picked.filePaths[0]) return { canceled: true, snapshot: this.allowedRootsSnapshot() };
     const dir = picked.filePaths[0];
-    if (!this.state.allowedRoots.includes(dir)) {
-      this.state.allowedRoots = [...this.state.allowedRoots, dir];
-      this.saveState();
-      if (this.edgeSupervisor?.isRunning) await this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {});
-    }
-    return { canceled: false, selectedPath: dir, snapshot: this.allowedRootsSnapshot() };
+    const snapshot = this.state.allowedRoots.includes(dir) ? this.allowedRootsSnapshot() : await this.saveAllowedRoots([...this.state.allowedRoots, dir]);
+    return { canceled: false, selectedPath: dir, snapshot };
   }
 
-  private async removeAllowedRoot(dirPath: string): Promise<AllowedRootsSnapshot> {
-    this.state.allowedRoots = this.state.allowedRoots.filter((r) => r !== dirPath);
-    this.saveState();
-    if (this.edgeSupervisor?.isRunning) await this.edgeSupervisor.setAllowedRoots(this.state.allowedRoots).catch(() => {});
-    return this.allowedRootsSnapshot();
+  private removeAllowedRoot(dirPath: string): Promise<AllowedRootsSnapshot> {
+    return this.saveAllowedRoots(this.state.allowedRoots.filter((r) => r !== dirPath));
   }
 
   private buildTrayState() { return { brandName: "FDBase", servers: this.state.servers, activeServerId: this.state.activeServerId, computeNode: this.computeSnapshot, updateState: this.updateState, locale: this.electron.app.getLocale?.() ?? "en" }; }
   private buildChromeState(): ChromeStateIPC {
     const a = this.getActiveServer();
-    const wc = a ? (this.serverViews.get(a.id)?.webContents as WebContentsLike | undefined) : undefined;
+    const wc = this.activeServerWc();
     return {
-      serverId: a?.id ?? null, serverTitle: a ? a.alias || a.name : "FDBase", serverOrigin: a?.url ?? null,
+      serverId: a?.id ?? null, serverTitle: a ? this.serverTitle(a) : "FDBase", serverOrigin: a?.url ?? null,
       ...(a?.envColor ? { envColor: a.envColor } : {}), hasPinnedCert: Boolean(a?.pinnedCertSpkiSha256),
       canGoBack: Boolean(wc?.canGoBack?.()), canGoForward: Boolean(wc?.canGoForward?.()), isLoading: Boolean(wc?.isLoading?.()),
       computeEnabled: this.computeSnapshot.enabled, wsState: this.computeSnapshot.enabled ? "connected" : "disconnected",
-      activeSlots: this.computeSnapshot.activeSlots, themeSource: this.state.preferences.themeSource ?? "system",
-      shouldUseDarkColors: Boolean(this.electron.nativeTheme?.shouldUseDarkColors), locale: this.electron.app.getLocale?.() ?? "en", platform: process.platform,
+      activeSlots: this.computeSnapshot.activeSlots, ...this.uiThemeMeta(), platform: process.platform,
     };
   }
-  private pushChromeState(): void { const wc = this.chromeView?.webContents as WebContentsLike | undefined; if (wc && !wc.isDestroyed?.()) wc.send(SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState()); }
+  private pushChromeState(): void { this.sendTo(this.chromeView, SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState()); }
 
   private installAppMenu(): void {
     if (!this.electron.Menu.setApplicationMenu) return;
-    const isZh = (this.electron.app.getLocale?.() ?? "").toLowerCase().startsWith("zh");
+    const isZh = this.isZhLocale();
     const tpl: MenuItemConstructorOptions[] = [
       {
         label: "FDBase",

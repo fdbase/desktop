@@ -8,37 +8,24 @@ export const SHELL_APP_HOST = "shell";
 export const SHELL_APP_ORIGIN = `${SHELL_APP_SCHEME}://${SHELL_APP_HOST}`;
 
 export const SECURE_WEB_PREFERENCES = Object.freeze({
-  contextIsolation: true,
-  sandbox: true,
-  nodeIntegration: false,
-  nodeIntegrationInWorker: false,
-  nodeIntegrationInSubFrames: false,
-  webSecurity: true,
-  allowRunningInsecureContent: false,
-  webviewTag: false,
-  navigateOnDragDrop: false,
+  contextIsolation: true, sandbox: true, nodeIntegration: false, nodeIntegrationInWorker: false,
+  nodeIntegrationInSubFrames: false, webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, navigateOnDragDrop: false,
 } as const);
 
-export function buildSecureWebPreferences(preloadPath?: string, partition?: string): WebPreferences {
-  return {
-    ...(preloadPath ? { preload: preloadPath } : {}),
-    ...(partition ? { partition } : {}),
-    ...SECURE_WEB_PREFERENCES,
-  };
-}
+export const buildSecureWebPreferences = (preloadPath?: string, partition?: string): WebPreferences => ({
+  ...(preloadPath ? { preload: preloadPath } : {}), ...(partition ? { partition } : {}), ...SECURE_WEB_PREFERENCES,
+});
 
 const ALLOWED_WEB_PROTOCOLS = new Set(["http:", "https:"]);
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const isCleanUrlInput = (raw: string): boolean => Boolean(raw) && raw === raw.trim() && !CONTROL_CHAR_RE.test(raw);
+const parseStrictUrl = (raw: string): URL | null => { if (!isCleanUrlInput(raw)) return null; try { return new URL(raw); } catch { return null; } };
+const isSafeWebUrlObj = (p: URL | null): p is URL => Boolean(p && ALLOWED_WEB_PROTOCOLS.has(p.protocol) && !p.username && !p.password && p.hostname);
 
 export function isShellAppOrigin(rawUrl: string): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
-  try {
-    const p = new URL(rawUrl);
-    return p.protocol === `${SHELL_APP_SCHEME}:` && p.hostname === SHELL_APP_HOST && !p.username && !p.password;
-  } catch {
-    return false;
-  }
+  const p = parseStrictUrl(rawUrl);
+  return Boolean(p && p.protocol === `${SHELL_APP_SCHEME}:` && p.hostname === SHELL_APP_HOST && !p.username && !p.password);
 }
 
 export function normalizeServerOrigin(rawServerUrl: string): string {
@@ -53,25 +40,13 @@ export function normalizeServerOrigin(rawServerUrl: string): string {
 }
 
 export function isAllowedNavigation(targetUrl: string, serverOrigin: string): boolean {
-  if (!targetUrl || !serverOrigin || targetUrl !== targetUrl.trim()) return false;
-  if (CONTROL_CHAR_RE.test(targetUrl) || CONTROL_CHAR_RE.test(serverOrigin)) return false;
-  try {
-    const expected = normalizeServerOrigin(serverOrigin);
-    const target = new URL(targetUrl);
-    return ALLOWED_WEB_PROTOCOLS.has(target.protocol) && !target.username && !target.password && target.origin === expected;
-  } catch {
-    return false;
-  }
+  const target = parseStrictUrl(targetUrl);
+  if (!isSafeWebUrlObj(target) || !serverOrigin || CONTROL_CHAR_RE.test(serverOrigin)) return false;
+  try { return target.origin === normalizeServerOrigin(serverOrigin); } catch { return false; }
 }
 
 export function isSafeExternalUrl(rawUrl: string): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
-  try {
-    const p = new URL(rawUrl);
-    return ALLOWED_WEB_PROTOCOLS.has(p.protocol) && !p.username && !p.password && Boolean(p.hostname);
-  } catch {
-    return false;
-  }
+  return isSafeWebUrlObj(parseStrictUrl(rawUrl));
 }
 
 export function normalizeSpkiFingerprint(raw: string): string {
@@ -156,36 +131,24 @@ export function parseFDBDeepLink(rawUrl: string): ParsedFDBDeepLink {
 
   const [space, provider, kind, id] = [rest.slice(0, s1), rest.slice(s1 + 1, s2), rest.slice(s2 + 1, s3), rest.slice(s3 + 1)];
   if (!RE_SPACE.test(space)) throw new FDBDeepLinkError("INVALID_SPACE", `Invalid space "${space}"`);
-  if (provider.includes("--") || (!RE_BUILTIN_PROV.test(provider) && !RE_EXT_PROV.test(provider))) {
-    throw new FDBDeepLinkError("INVALID_PROVIDER", `Invalid provider "${provider}"`);
-  }
+  if (provider.includes("--") || (!RE_BUILTIN_PROV.test(provider) && !RE_EXT_PROV.test(provider))) throw new FDBDeepLinkError("INVALID_PROVIDER", `Invalid provider "${provider}"`);
   if (!RE_KIND.test(kind)) throw new FDBDeepLinkError("INVALID_KIND", `Invalid kind "${kind}"`);
   if (!id || id.startsWith("/") || id.endsWith("/") || id.includes("#")) throw new FDBDeepLinkError("INVALID_RESOURCE_ID", "Invalid id");
   for (const seg of id.split("/")) {
     if (!seg) throw new FDBDeepLinkError("EMPTY_SEGMENT", "Empty segment");
     if (seg === "." || seg === "..") throw new FDBDeepLinkError("PATH_TRAVERSAL", "Path traversal forbidden");
     const col = seg.indexOf(":");
-    if (col >= 0 && (seg.slice(col + 1) === "." || seg.slice(col + 1) === "..")) {
-      throw new FDBDeepLinkError("PATH_TRAVERSAL", "Colon path traversal forbidden");
-    }
+    if (col >= 0 && (seg.slice(col + 1) === "." || seg.slice(col + 1) === "..")) throw new FDBDeepLinkError("PATH_TRAVERSAL", "Colon path traversal forbidden");
   }
 
   const canonicalBase = `${FDB_URI_SCHEME}${space}/${provider}/${kind}/${id}`;
   const baseRoute = `/spaces/${encodeURIComponent(space)}/resources/${encodeURIComponent(provider)}/${encodeURIComponent(kind)}/${id.split("/").map(encodeURIComponent).join("/")}`;
-  return {
-    raw: rawUrl,
-    canonicalUri: anchor ? `${canonicalBase}#${anchor}` : canonicalBase,
-    space, provider, kind, id,
-    ...(anchor ? { anchor } : {}),
-    routePath: anchor ? `${baseRoute}#${encodeURIComponent(anchor)}` : baseRoute,
-  };
+  return { raw: rawUrl, canonicalUri: anchor ? `${canonicalBase}#${anchor}` : canonicalBase, space, provider, kind, id, ...(anchor ? { anchor } : {}), routePath: anchor ? `${baseRoute}#${encodeURIComponent(anchor)}` : baseRoute };
 }
 
 function parseQueryDeepLink(rawUrl: string, prefix: string, allowedKeys: Set<string>): { origin: string; params: URLSearchParams } {
   assertRawChars(rawUrl, DISALLOWED_PAIR_CHARS, prefix);
-  if (!rawUrl.startsWith(`${prefix}?`) && !rawUrl.startsWith(`${prefix}/?`)) {
-    throw new FDBDeepLinkError("INVALID_QUERY_URI", `Expected ${prefix}?...`);
-  }
+  if (!rawUrl.startsWith(`${prefix}?`) && !rawUrl.startsWith(`${prefix}/?`)) throw new FDBDeepLinkError("INVALID_QUERY_URI", `Expected ${prefix}?...`);
   const q = rawUrl.slice(rawUrl.indexOf("?") + 1);
   if (q.includes("#")) throw new FDBDeepLinkError("INVALID_QUERY_URI", "Fragment forbidden");
   const params = new URLSearchParams(q);
@@ -196,11 +159,8 @@ function parseQueryDeepLink(rawUrl: string, prefix: string, allowedKeys: Set<str
   }
   const rawOrigin = params.get("origin");
   if (!rawOrigin) throw new FDBDeepLinkError("MISSING_ORIGIN", "Missing origin");
-  try {
-    return { origin: normalizeServerOrigin(rawOrigin), params };
-  } catch (err) {
-    throw new FDBDeepLinkError("INVALID_ORIGIN", err instanceof Error ? err.message : "Invalid origin");
-  }
+  try { return { origin: normalizeServerOrigin(rawOrigin), params }; }
+  catch (err) { throw new FDBDeepLinkError("INVALID_ORIGIN", err instanceof Error ? err.message : "Invalid origin"); }
 }
 
 export function parseFDBPairDeepLink(rawUrl: string): ParsedFDBPairDeepLink {
@@ -223,13 +183,11 @@ export function parseFDBAuthCallbackDeepLink(rawUrl: string): ParsedFDBAuthCallb
   return { raw: rawUrl, origin, code };
 }
 
+const hasPrefixRoute = (raw: string, base: string): boolean => raw === base || raw === `${base}/` || raw.startsWith(`${base}?`) || raw.startsWith(`${base}/?`);
+
 export function classifyFDBDeepLink(rawUrl: string): ClassifiedFDBDeepLink {
-  if (rawUrl === "fdb://pair" || rawUrl === "fdb://pair/" || rawUrl.startsWith("fdb://pair?") || rawUrl.startsWith("fdb://pair/?")) {
-    return { kind: "pair", pair: parseFDBPairDeepLink(rawUrl) };
-  }
-  if (rawUrl === "fdb://auth-callback" || rawUrl === "fdb://auth-callback/" || rawUrl.startsWith("fdb://auth-callback?") || rawUrl.startsWith("fdb://auth-callback/?")) {
-    return { kind: "auth-callback", authCallback: parseFDBAuthCallbackDeepLink(rawUrl) };
-  }
+  if (hasPrefixRoute(rawUrl, "fdb://pair")) return { kind: "pair", pair: parseFDBPairDeepLink(rawUrl) };
+  if (hasPrefixRoute(rawUrl, "fdb://auth-callback")) return { kind: "auth-callback", authCallback: parseFDBAuthCallbackDeepLink(rawUrl) };
   return { kind: "resource", resource: parseFDBDeepLink(rawUrl) };
 }
 
@@ -250,15 +208,9 @@ const SAFE_OPEN_EXTS = new Set([".pdf", ".txt", ".md", ".csv", ".tsv", ".png", "
 export const isSafeOpenableFilename = (name: string): boolean => SAFE_OPEN_EXTS.has(path.extname(name).toLowerCase());
 
 export function normalizeUpdateFeedUrl(raw?: string): string | undefined {
-  const t = raw?.trim();
-  if (!t || CONTROL_CHAR_RE.test(t)) return undefined;
-  try {
-    const u = new URL(t);
-    if (u.username || u.password || !u.hostname) return undefined;
-    if (u.protocol === "https:") return u.toString();
-    if (u.protocol === "http:" && LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase())) return u.toString();
-    return undefined;
-  } catch { return undefined; }
+  const u = parseStrictUrl(raw?.trim() ?? "");
+  if (!isSafeWebUrlObj(u)) return undefined;
+  return u.protocol === "https:" || LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase()) ? u.toString() : undefined;
 }
 
 export function isPathWithinRoot(targetPath: string, rootDir: string): boolean {
