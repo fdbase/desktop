@@ -20,7 +20,7 @@ interface PendingOidcFlow {
   readonly serverId: string; readonly origin: string; readonly codeVerifier: string; readonly codeChallenge: string;
   readonly port: number; readonly expiresAt: number; readonly server: http.Server; readonly timer: ReturnType<typeof setTimeout>;
   readonly exchangeCode: (input: DesktopOidcExchangeInput) => Promise<OidcLoginResult>; readonly finish: (result: OidcLoginResult) => void;
-  settled: boolean;
+  settled: boolean; exchanging?: boolean;
 }
 const DEFAULT_OIDC_TIMEOUT_MS = 5 * 60_000;
 const RE_PROVIDER_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -129,7 +129,8 @@ export class DesktopOidcLoopbackManager {
   }
 
   private async executeExchange(flow: PendingOidcFlow, code: string, deferFinish = false): Promise<OidcLoginResult> {
-    if (flow.settled) return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "already_completed" };
+    if (flow.settled || flow.exchanging) return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "already_completed" };
+    flow.exchanging = true;
     let result: OidcLoginResult;
     try { result = await flow.exchangeCode({ serverId: flow.serverId, origin: flow.origin, code, codeVerifier: flow.codeVerifier }); }
     catch (err) { result = { ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) }; }
