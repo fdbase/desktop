@@ -1050,7 +1050,13 @@
     clearActiveTimers();
     currentView = name;
     for (const el of [viewLauncher, viewPair, viewOffline, viewPreferences]) {
-      el.classList.toggle("hidden", el !== target);
+      const isTarget = el === target;
+      el.classList.toggle("hidden", !isTarget);
+      el.classList.remove("view-enter");
+      if (isTarget) {
+        void el.offsetWidth;
+        el.classList.add("view-enter");
+      }
     }
     const isPrefs = target === viewPreferences;
     shellMain.classList.toggle("prefs-mode", isPrefs);
@@ -1111,7 +1117,8 @@
       return;
     }
     probeStatus.classList.remove("hidden");
-    probeDot.className = `dot${kind ? ` ${kind}` : ""}`;
+    const pulsing = !kind ? " is-pulsing" : "";
+    probeDot.className = `dot${kind ? ` ${kind}` : ""}${pulsing}`;
     probeText.textContent = text;
   }
 
@@ -1391,6 +1398,7 @@
 
       const item = document.createElement("div");
       item.className = idx === selectedServerIdx ? "server-item is-selected" : "server-item";
+      item.style.setProperty("--item-idx", String(Math.min(idx, 5)));
 
       const row = document.createElement("div");
       row.className = "server-row";

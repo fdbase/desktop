@@ -1,5 +1,74 @@
 (() => {
   const api = window.fdbaseQuickCapture;
+
+  // Inject Tone UI snappy/pressRelease motion styles without altering quick-capture.html
+  if (!document.getElementById("qc-motion-style")) {
+    const motionStyle = document.createElement("style");
+    motionStyle.id = "qc-motion-style";
+    motionStyle.textContent = `
+      :root {
+        --spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
+        --spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
+      }
+      @keyframes qc-card-enter {
+        from {
+          opacity: 0;
+          transform: translateY(-5px) scale(0.985);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+      }
+      .qc-card.qc-enter {
+        animation: qc-card-enter 240ms var(--spring-snappy) both;
+      }
+      .qc-mode-pill,
+      .qc-btn,
+      .qc-icon-btn {
+        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 230ms var(--spring-press);
+      }
+      .qc-mode-pill:active:not(:disabled),
+      .qc-btn:active:not(:disabled),
+      .qc-icon-btn:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+      @keyframes qc-chip-enter {
+        from {
+          opacity: 0;
+          transform: translateY(3px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+      .qc-attachment:not(.hidden) {
+        animation: qc-chip-enter 200ms var(--spring-snappy) both;
+      }
+      .qc-toast {
+        transition: opacity 160ms ease, color 160ms ease;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .qc-card.qc-enter,
+        .qc-attachment:not(.hidden) {
+          animation: none !important;
+        }
+        .qc-mode-pill,
+        .qc-btn,
+        .qc-icon-btn,
+        .qc-toast {
+          transition-duration: 0.01ms !important;
+        }
+        .qc-mode-pill:active:not(:disabled),
+        .qc-btn:active:not(:disabled),
+        .qc-icon-btn:active:not(:disabled) {
+          transform: none !important;
+        }
+      }
+    `;
+    document.head.appendChild(motionStyle);
+  }
   const dialogEl = document.querySelector(".qc-card");
   const modesContainer = document.querySelector(".qc-modes");
   const modeButtons = Array.from(document.querySelectorAll(".qc-mode-pill"));
@@ -214,6 +283,13 @@
     applyLocale();
   }
 
+  function replayCardEntrance() {
+    if (!dialogEl) return;
+    dialogEl.classList.remove("qc-enter");
+    void dialogEl.offsetWidth;
+    dialogEl.classList.add("qc-enter");
+  }
+
   function focusInput() {
     window.requestAnimationFrame(() => {
       inputEl.focus();
@@ -394,6 +470,7 @@
       api.onOpen((ctx) => {
         clearToast();
         applyContext(ctx);
+        replayCardEntrance();
         focusInput();
       });
     }
@@ -402,18 +479,22 @@
         .getContext()
         .then((ctx) => {
           applyContext(ctx);
+          replayCardEntrance();
           focusInput();
         })
         .catch(() => {
           applyLocale();
+          replayCardEntrance();
           focusInput();
         });
     } else {
       applyLocale();
+      replayCardEntrance();
       focusInput();
     }
   } else {
     applyLocale();
+    replayCardEntrance();
     focusInput();
   }
 })();

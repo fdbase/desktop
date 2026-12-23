@@ -30,6 +30,9 @@
   --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05);
   --shadow-float: 0 8px 24px rgba(9, 9, 11, 0.1), 0 1px 3px rgba(9, 9, 11, 0.06);
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
+  --spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
+  --spring-fluid: linear(0, 0.0251, 0.087, 0.17, 0.2626, 0.3572, 0.4486, 0.5337, 0.6107, 0.6789, 0.7381, 0.7888, 0.8315, 0.8671, 0.8964, 0.9203, 0.9395, 0.9548, 0.9668, 0.9761, 0.9833, 0.9888, 0.9928, 0.9958, 1);
   --topbar-h: 38px;
 }
 
@@ -298,7 +301,8 @@ button {
   cursor: pointer;
   -webkit-app-region: no-drag;
   transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out),
-    color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+    color 140ms var(--ease-out), opacity 140ms var(--ease-out),
+    transform 230ms var(--spring-press);
 }
 
 button:hover:not(:disabled) {
@@ -308,6 +312,7 @@ button:hover:not(:disabled) {
 
 button:active:not(:disabled) {
   background: var(--surface-active);
+  transform: scale(0.985);
 }
 
 button:disabled {
@@ -418,6 +423,21 @@ kbd {
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--ink-faint);
+  transition: background-color 160ms var(--ease-out), opacity 160ms var(--ease-out);
+}
+
+@keyframes launcher-pulse-calm {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.dot.is-pulsing {
+  animation: launcher-pulse-calm 2.2s ease-in-out infinite;
 }
 
 .dot.ok,
@@ -452,6 +472,8 @@ kbd {
   font-weight: 500;
   line-height: 1;
   flex-shrink: 0;
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out);
 }
 
 .badge.active {
@@ -515,7 +537,7 @@ kbd {
   border-radius: 50%;
   background: var(--switch-thumb);
   box-shadow: var(--shadow-sm);
-  transition: transform 150ms var(--ease-out);
+  transition: transform 240ms var(--spring-snappy);
   pointer-events: none;
 }
 
@@ -758,9 +780,37 @@ kbd {
   overflow: hidden;
 }
 
+@keyframes launcher-view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.view-enter {
+  animation: launcher-view-enter 200ms var(--spring-snappy) both;
+}
+
+@keyframes launcher-item-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .server-item {
   border-bottom: 1px solid var(--border);
-  transition: background-color 120ms var(--ease-out);
+  transition: background-color 140ms var(--ease-out);
+  animation: launcher-item-enter 210ms var(--spring-snappy) both;
+  animation-delay: calc(var(--item-idx, 0) * 24ms);
 }
 
 .server-item:last-child {
@@ -793,6 +843,12 @@ kbd {
   justify-content: center;
   gap: 2px;
   text-align: left;
+  transition: transform 230ms var(--spring-press), opacity 140ms var(--ease-out);
+}
+
+.server-main-btn:active:not(:disabled) {
+  background: transparent;
+  transform: scale(0.994);
 }
 
 .server-main-btn:hover:not(:disabled) {
@@ -1521,7 +1577,7 @@ details.fold-section summary::-webkit-details-marker {
   pointer-events: auto;
   opacity: 0;
   transform: translateY(8px);
-  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+  transition: opacity 180ms var(--ease-out), transform 240ms var(--spring-snappy);
 }
 
 .toast.visible {
@@ -1586,5 +1642,12 @@ details.fold-section summary::-webkit-details-marker {
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  button:active:not(:disabled),
+  .server-main-btn:active:not(:disabled) {
+    transform: none !important;
   }
 }
