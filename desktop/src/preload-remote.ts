@@ -113,6 +113,7 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   EVENT_TASK_EXECUTOR_STATE: "fdbase:event:executor-state",
   EVENT_LOCAL_RUN: "fdbase:event:local-run",
   EVENT_LOCAL_RUN_SYNC_STATUS: "fdbase:event:local-run-sync-status",
+  EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state",
 } as const);
 
 export interface FDBaseRemoteDesktopBridge {
@@ -150,6 +151,9 @@ export interface FDBaseRemoteDesktopBridge {
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;
+  readonly onTopChromeChange: (
+    listener: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void,
+  ) => () => void;
 }
 
 export function createRemotePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseRemoteDesktopBridge {
@@ -398,6 +402,23 @@ export function createRemotePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseR
       ipcRenderer.on(REMOTE_IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE, wrapped);
       return () => {
         ipcRenderer.removeListener(REMOTE_IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE, wrapped);
+      };
+    },
+    onTopChromeChange: (
+      listener: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void,
+    ) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === "object" && "hasTopChrome" in payload) {
+          const obj = payload as { hasTopChrome?: unknown; isFullScreen?: unknown };
+          listener({
+            hasTopChrome: Boolean(obj.hasTopChrome),
+            isFullScreen: Boolean(obj.isFullScreen),
+          });
+        }
+      };
+      ipcRenderer.on(REMOTE_IPC_CHANNELS.EVENT_TOP_CHROME_STATE, wrapped);
+      return () => {
+        ipcRenderer.removeListener(REMOTE_IPC_CHANNELS.EVENT_TOP_CHROME_STATE, wrapped);
       };
     },
   });

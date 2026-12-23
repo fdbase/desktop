@@ -68,6 +68,7 @@ export const IPC_CHANNELS = Object.freeze({
   EVENT_TASK_EXECUTOR_STATE: REMOTE_IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE,
   EVENT_LOCAL_RUN: REMOTE_IPC_CHANNELS.EVENT_LOCAL_RUN,
   EVENT_LOCAL_RUN_SYNC_STATUS: REMOTE_IPC_CHANNELS.EVENT_LOCAL_RUN_SYNC_STATUS,
+  EVENT_TOP_CHROME_STATE: REMOTE_IPC_CHANNELS.EVENT_TOP_CHROME_STATE,
 } as const);
 
 export interface DesktopAppInfo {
@@ -81,6 +82,8 @@ export interface DesktopAppInfo {
   readonly serverOrigin: string | null;
   readonly serverAlias: string | null;
   readonly trustLevel: ServerTrustLevel;
+  readonly hasTopChrome?: boolean;
+  readonly isFullScreen?: boolean;
 }
 
 export interface FDBaseDesktopBridge {
@@ -121,6 +124,9 @@ export interface FDBaseDesktopBridge {
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;
+  readonly onTopChromeChange: (
+    listener: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void,
+  ) => () => void;
 }
 
 /**

@@ -2200,6 +2200,20 @@ export class FDBaseDesktopApp {
       });
     }
 
+    if (this.activeViewMode === "server" && this.activeAttachedView) {
+      const wc = this.activeAttachedView.webContents as unknown as WebContentsLike | undefined;
+      if (wc && !wc.isDestroyed?.()) {
+        try {
+          wc.send(IPC_CHANNELS.EVENT_TOP_CHROME_STATE, {
+            hasTopChrome: showChrome,
+            isFullScreen: this.isFullScreen,
+          });
+        } catch {
+          // Ignore if renderer is closing.
+        }
+      }
+    }
+
     if (this.findVisible && this.findView && !this.findView.webContents.isDestroyed()) {
       // Ensure find overlay sits on top in z-order.
       try {
@@ -3560,6 +3574,8 @@ export class FDBaseDesktopApp {
         serverOrigin: srv?.url ?? null,
         serverAlias: srv ? this.serverWindowTitle(srv) : null,
         trustLevel: srv?.trustLevel ?? "standard",
+        hasTopChrome: this.shouldShowTopChrome(),
+        isFullScreen: this.isFullScreen,
       };
     });
 
