@@ -50,4 +50,14 @@ if (fs.existsSync(launcherSrc)) {
   copyDirRecursive(launcherSrc, launcherDest);
 }
 
+// 3. Sync shared editorial brand hero artwork from web/public -> dist/launcher/
+const webPublicDir = path.resolve(desktopRoot, "..", "web", "public");
+for (const assetName of ["brand-hero-light.jpg", "brand-hero-dark.jpg"]) {
+  const srcAsset = path.join(webPublicDir, assetName);
+  if (fs.existsSync(srcAsset)) {
+    fs.mkdirSync(launcherDest, { recursive: true });
+    fs.copyFileSync(srcAsset, path.join(launcherDest, assetName));
+  }
+}
+
 console.log("copy-assets: promoted preload-{shell,remote,quick-capture}.cjs and synced dist/launcher/");

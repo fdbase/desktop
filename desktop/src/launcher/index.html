@@ -56,132 +56,272 @@
     </header>
 
     <main id="shell-main">
-      <!-- View 1: Launcher -->
-      <section id="view-launcher" class="stage" aria-labelledby="launcher-title">
-        <div class="launcher-hero">
-          <svg class="brand-mark" viewBox="0 0 320 320" fill="none" aria-hidden="true">
-            <g transform="translate(-96 -96)">
-              <path
-                d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                fill="currentColor"
-              />
-              <path
-                d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                fill="var(--brand-accent)"
-              />
-            </g>
-          </svg>
-          <div class="launcher-hero-text">
-            <h1 id="launcher-title">连接 FDBase 工作台</h1>
-            <p id="launcher-subtitle" class="hero-subtitle"></p>
+      <!-- Split Editorial Brand Panel (shared by Launcher, Pair, Offline) -->
+      <aside class="brand-panel" id="brand-panel" aria-hidden="true">
+        <img
+          class="brand-hero-img brand-hero-light"
+          src="/brand-hero-light.jpg"
+          alt=""
+          draggable="false"
+        />
+        <img
+          class="brand-hero-img brand-hero-dark"
+          src="/brand-hero-dark.jpg"
+          alt=""
+          draggable="false"
+        />
+        <div class="brand-panel-veil"></div>
+
+        <div class="brand-lockup">
+          <div class="brand-tile">
+            <svg class="brand-mark-sm" viewBox="0 0 320 320" fill="none" aria-hidden="true">
+              <g transform="translate(-96 -96)">
+                <path
+                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                  fill="currentColor"
+                />
+                <path
+                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                  fill="var(--brand-accent)"
+                />
+              </g>
+            </svg>
           </div>
+          <span class="brand-wordmark">FDBase</span>
         </div>
 
-        <form id="connect-form" class="connect-form" novalidate>
-          <input
-            id="server-url"
-            type="url"
-            autocomplete="url"
-            spellcheck="false"
-            placeholder="https://fdbase.example.com"
-          />
-          <button id="connect-btn" class="primary" type="submit">连接</button>
-        </form>
-
-        <div id="probe-status" class="status-line hidden" aria-live="polite">
-          <span id="probe-dot" class="dot"></span>
-          <span id="probe-text" class="tabular"></span>
+        <div class="brand-foot">
+          <span id="brand-version" class="brand-meta tabular">FDBase Desktop</span>
         </div>
+      </aside>
 
-        <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
-
-        <div id="local-section" class="section-block hidden">
-          <div class="section-header">
-            <span id="local-section-label" class="section-label"></span>
-            <span id="local-section-hint" class="section-hint"></span>
+      <!-- Right Focused Stage Column -->
+      <div class="stage-pane" id="stage-pane">
+        <div class="stage-center">
+          <div class="mobile-brand-lockup" aria-hidden="true">
+            <svg class="brand-mark-mobile" viewBox="0 0 320 320" fill="none">
+              <g transform="translate(-96 -96)">
+                <path
+                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                  fill="currentColor"
+                />
+                <path
+                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                  fill="var(--brand-accent)"
+                />
+              </g>
+            </svg>
+            <span class="brand-wordmark">FDBase</span>
           </div>
-          <div id="local-candidates" class="list-surface"></div>
+
+          <!-- View 1: Launcher -->
+          <section id="view-launcher" class="stage" aria-labelledby="launcher-title">
+            <div class="paper-card connect-card">
+              <div class="connect-card-head">
+                <h1 id="launcher-title">连接工作台</h1>
+                <div
+                  id="launcher-mode-seg"
+                  class="segmented"
+                  role="tablist"
+                  aria-label="连接方式"
+                >
+                  <button
+                    id="mode-url-btn"
+                    type="button"
+                    class="seg-btn"
+                    role="tab"
+                    aria-selected="true"
+                    aria-pressed="true"
+                  >
+                    服务器
+                  </button>
+                  <button
+                    id="mode-pair-btn"
+                    type="button"
+                    class="seg-btn"
+                    role="tab"
+                    aria-selected="false"
+                    aria-pressed="false"
+                  >
+                    配对链接
+                  </button>
+                </div>
+              </div>
+
+              <form id="connect-form" class="connect-form" novalidate>
+                <div class="connect-field">
+                  <label id="connect-field-label" class="field-label" for="server-url">
+                    服务器地址
+                  </label>
+                  <div class="input-shell">
+                    <span id="connect-input-icon" class="input-leading-icon" aria-hidden="true">
+                      <svg
+                        class="svg-icon"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <circle cx="12" cy="12" r="10" />
+                        <line x1="2" y1="12" x2="22" y2="12" />
+                        <path
+                          d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
+                        />
+                      </svg>
+                    </span>
+                    <input
+                      id="server-url"
+                      type="url"
+                      autocomplete="url"
+                      spellcheck="false"
+                      placeholder="https://fdbase.example.com"
+                    />
+                    <button
+                      id="server-url-clear"
+                      type="button"
+                      class="input-clear-btn hidden"
+                      aria-label="清空"
+                    >
+                      <svg
+                        class="svg-icon sm"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.9"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div id="probe-status" class="status-line hidden" aria-live="polite">
+                  <span id="probe-dot" class="dot"></span>
+                  <span id="probe-text" class="tabular"></span>
+                </div>
+
+                <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
+
+                <button id="connect-btn" class="primary connect-submit-btn" type="submit">
+                  <span id="connect-btn-label">连接工作台</span>
+                </button>
+              </form>
+
+              <div id="empty-guide" class="connect-card-foot hidden"></div>
+            </div>
+
+            <div id="local-section" class="section-block hidden">
+              <div class="section-header">
+                <span id="local-section-label" class="section-label"></span>
+                <span id="local-section-hint" class="section-hint"></span>
+              </div>
+              <div id="local-candidates" class="list-surface"></div>
+            </div>
+
+            <div id="servers-section" class="section-block hidden"></div>
+          </section>
+
+          <!-- View 2: Confirm Pairing -->
+          <section id="view-pair" class="stage compact-stage hidden" aria-labelledby="pair-title">
+            <div class="paper-card">
+              <div class="card-head">
+                <div class="card-icon-badge" aria-hidden="true">
+                  <svg
+                    class="svg-icon"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <path d="M9 12l2 2 4-4" />
+                  </svg>
+                </div>
+                <div>
+                  <h1 id="pair-title">确认配对服务器</h1>
+                  <p id="pair-subtitle" class="card-subtitle"></p>
+                </div>
+              </div>
+
+              <div id="pair-kv" class="kv-list"></div>
+              <div id="pair-fp-wrap" class="hidden"></div>
+
+              <div id="pair-status" class="status-line hidden" aria-live="polite">
+                <span id="pair-dot" class="dot"></span>
+                <span id="pair-text" class="tabular"></span>
+              </div>
+
+              <div class="actions-split">
+                <button id="pair-cancel-btn" type="button">取消</button>
+                <button id="pair-confirm-btn" class="primary" type="button">信任并连接</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- View 3: Offline & Diagnostics -->
+          <section
+            id="view-offline"
+            class="stage compact-stage hidden"
+            aria-labelledby="offline-title"
+          >
+            <div class="paper-card">
+              <div class="card-head">
+                <div class="card-icon-badge err" aria-hidden="true">
+                  <svg
+                    class="svg-icon"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M2 2l20 20" />
+                    <path d="M8.5 16.5a5 5 0 0 1 7 0" />
+                    <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+                    <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
+                    <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
+                    <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
+                    <line x1="12" y1="20" x2="12.01" y2="20" />
+                  </svg>
+                </div>
+                <div>
+                  <h1 id="offline-title">连接已断开</h1>
+                  <p id="offline-subtitle" class="card-subtitle"></p>
+                </div>
+              </div>
+
+              <div id="offline-kv" class="kv-list"></div>
+              <div id="offline-reason-wrap" class="hidden"></div>
+
+              <div class="offline-retry-bar">
+                <div class="offline-retry-left" aria-live="polite">
+                  <span id="offline-dot" class="dot"></span>
+                  <span id="offline-text" class="tabular"></span>
+                </div>
+                <button id="offline-pause-btn" class="ghost" type="button"></button>
+              </div>
+
+              <div id="offline-extra-actions" class="offline-extra-actions"></div>
+
+              <div class="actions-split">
+                <div class="actions-row">
+                  <button id="offline-prefs-btn" type="button">偏好设置</button>
+                  <button id="offline-switch-btn" type="button">切换工作台</button>
+                </div>
+                <button id="offline-retry-btn" class="primary" type="button">立即重试</button>
+              </div>
+            </div>
+          </section>
         </div>
-
-        <div id="servers-section" class="section-block hidden"></div>
-
-        <div id="empty-guide" class="empty-guide hidden"></div>
-      </section>
-
-      <!-- View 2: Confirm Pairing -->
-      <section id="view-pair" class="stage compact-stage hidden" aria-labelledby="pair-title">
-        <div class="paper-card">
-          <div class="card-head">
-            <div class="card-icon-badge" aria-hidden="true">
-              <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                <path d="M9 12l2 2 4-4" />
-              </svg>
-            </div>
-            <div>
-              <h1 id="pair-title">确认配对服务器</h1>
-              <p id="pair-subtitle" class="card-subtitle"></p>
-            </div>
-          </div>
-
-          <div id="pair-kv" class="kv-list"></div>
-          <div id="pair-fp-wrap" class="hidden"></div>
-
-          <div id="pair-status" class="status-line hidden" aria-live="polite">
-            <span id="pair-dot" class="dot"></span>
-            <span id="pair-text" class="tabular"></span>
-          </div>
-
-          <div class="actions-split">
-            <button id="pair-cancel-btn" type="button">取消</button>
-            <button id="pair-confirm-btn" class="primary" type="button">信任并连接</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- View 3: Offline & Diagnostics -->
-      <section id="view-offline" class="stage compact-stage hidden" aria-labelledby="offline-title">
-        <div class="paper-card">
-          <div class="card-head">
-            <div class="card-icon-badge err" aria-hidden="true">
-              <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M2 2l20 20" />
-                <path d="M8.5 16.5a5 5 0 0 1 7 0" />
-                <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
-                <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
-                <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
-                <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
-                <line x1="12" y1="20" x2="12.01" y2="20" />
-              </svg>
-            </div>
-            <div>
-              <h1 id="offline-title">连接已断开</h1>
-              <p id="offline-subtitle" class="card-subtitle"></p>
-            </div>
-          </div>
-
-          <div id="offline-kv" class="kv-list"></div>
-          <div id="offline-reason-wrap" class="hidden"></div>
-
-          <div class="offline-retry-bar">
-            <div class="offline-retry-left" aria-live="polite">
-              <span id="offline-dot" class="dot"></span>
-              <span id="offline-text" class="tabular"></span>
-            </div>
-            <button id="offline-pause-btn" class="ghost" type="button"></button>
-          </div>
-
-          <div id="offline-extra-actions" class="offline-extra-actions"></div>
-
-          <div class="actions-split">
-            <div class="actions-row">
-              <button id="offline-prefs-btn" type="button">偏好设置</button>
-              <button id="offline-switch-btn" type="button">切换工作台</button>
-            </div>
-            <button id="offline-retry-btn" class="primary" type="button">立即重试</button>
-          </div>
-        </div>
-      </section>
+      </div>
 
       <!-- View 4: Native macOS Two-Column Preferences -->
       <section id="view-preferences" class="prefs-shell hidden" aria-label="Desktop Preferences">

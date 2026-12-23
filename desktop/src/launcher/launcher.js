@@ -36,11 +36,20 @@
       preferences: "偏好设置",
       connectWorkspace: "连接新工作台",
       done: "完成",
-      launcherTitle: "连接 FDBase 工作台",
-      launcherSubtitle: "输入服务器地址，或直接粘贴管理员提供的 fdb://pair 配对链接",
-      urlPlaceholder: "https://fdbase.example.com 或 127.0.0.1:8080",
-      connect: "连接",
+      launcherTitle: "连接工作台",
+      launcherModeServer: "服务器",
+      launcherModePair: "配对链接",
+      launcherModeAria: "连接方式",
+      fieldServerUrl: "服务器地址",
+      fieldPairLink: "配对链接",
+      urlPlaceholder: "https://fdbase.example.com",
+      pairLinkPlaceholder: "fdb://pair?origin=...",
+      connect: "连接工作台",
+      connectPairCta: "验证并配对",
       connecting: "连接中…",
+      pairFootHint: "向管理员获取 fdb://pair 链接，粘贴后即可完成证书钉扎与登录",
+      errInvalidPairLink: "请输入以 fdb://pair 开头的有效配对链接",
+      quickLocalLabel: "连接本机开发服务",
       switching: "正在切换…",
       probing: "正在探测服务…",
       checkingCert: "正在读取证书指纹…",
@@ -304,11 +313,20 @@
       preferences: "Preferences",
       connectWorkspace: "Connect Workspace",
       done: "Done",
-      launcherTitle: "Connect to FDBase",
-      launcherSubtitle: "Enter a server URL or paste an admin fdb://pair link directly",
-      urlPlaceholder: "https://fdbase.example.com or 127.0.0.1:8080",
-      connect: "Connect",
+      launcherTitle: "Connect Workspace",
+      launcherModeServer: "Server",
+      launcherModePair: "Pair Link",
+      launcherModeAria: "Connection method",
+      fieldServerUrl: "Server URL",
+      fieldPairLink: "Pairing Link",
+      urlPlaceholder: "https://fdbase.example.com",
+      pairLinkPlaceholder: "fdb://pair?origin=...",
+      connect: "Connect Workspace",
+      connectPairCta: "Verify & Pair",
       connecting: "Connecting…",
+      pairFootHint: "Paste an admin fdb://pair link to pin the server certificate and sign in.",
+      errInvalidPairLink: "Enter a valid pairing link starting with fdb://pair",
+      quickLocalLabel: "Connect local dev server",
       switching: "Switching…",
       probing: "Probing server…",
       checkingCert: "Inspecting TLS certificate…",
@@ -655,6 +673,13 @@
         addEl("polyline", { points: "15 3 21 3 21 9" });
         addEl("line", { x1: "10", y1: "14", x2: "21", y2: "3" });
         break;
+      case "globe":
+        addEl("circle", { cx: "12", cy: "12", r: "10" });
+        addEl("line", { x1: "2", y1: "12", x2: "22", y2: "12" });
+        addEl("path", {
+          d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+        });
+        break;
       case "refresh":
         addEl("polyline", { points: "23 4 23 10 17 10" });
         addEl("path", { d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" });
@@ -668,6 +693,8 @@
   // --- DOM References ---
 
   const shellMain = document.getElementById("shell-main");
+  const stagePane = document.getElementById("stage-pane");
+  const brandVersionEl = document.getElementById("brand-version");
   const topbarTitle = document.getElementById("topbar-title");
   const topbarReturnBtn = document.getElementById("topbar-return-btn");
   const topbarPrefsBtn = document.getElementById("topbar-prefs-btn");
@@ -679,9 +706,16 @@
   const viewOffline = document.getElementById("view-offline");
   const viewPreferences = document.getElementById("view-preferences");
 
+  const modeSegEl = document.getElementById("launcher-mode-seg");
+  const modeUrlBtn = document.getElementById("mode-url-btn");
+  const modePairBtn = document.getElementById("mode-pair-btn");
+  const connectFieldLabel = document.getElementById("connect-field-label");
+  const connectInputIcon = document.getElementById("connect-input-icon");
   const urlInput = document.getElementById("server-url");
+  const urlClearBtn = document.getElementById("server-url-clear");
   const connectForm = document.getElementById("connect-form");
   const connectBtn = document.getElementById("connect-btn");
+  const connectBtnLabel = document.getElementById("connect-btn-label");
   const probeStatus = document.getElementById("probe-status");
   const probeDot = document.getElementById("probe-dot");
   const probeText = document.getElementById("probe-text");
@@ -697,6 +731,7 @@
   // --- State ---
 
   let currentView = "launcher";
+  let launcherMode = "url"; // "url" | "pair"
   let probeTimer = null;
   let probeSeq = 0;
   let lastProbe = null;
@@ -1173,14 +1208,18 @@
     }
   }
 
+  let hasMountedView = false;
+
   function showOnly(target, name) {
     clearActiveTimers();
     currentView = name;
+    const animate = hasMountedView;
+    hasMountedView = true;
     for (const el of [viewLauncher, viewPair, viewOffline, viewPreferences]) {
       const isTarget = el === target;
       el.classList.toggle("hidden", !isTarget);
       el.classList.remove("view-enter");
-      if (isTarget) {
+      if (isTarget && animate) {
         void el.offsetWidth;
         el.classList.add("view-enter");
       }
@@ -1190,16 +1229,65 @@
     document.body.classList.toggle("prefs-mode", isPrefs);
     document.body.classList.remove("has-scroll");
     shellMain.scrollTop = 0;
+    if (stagePane) stagePane.scrollTop = 0;
     updateTopbar();
+  }
+
+  function syncClearBtnVisibility() {
+    if (!urlClearBtn) return;
+    urlClearBtn.classList.toggle("hidden", !urlInput.value);
+  }
+
+  function setConnectBtnBusy(busy) {
+    const t = tr();
+    connectBtn.disabled = busy;
+    const idleLabel = launcherMode === "pair" ? t.connectPairCta : t.connect;
+    if (connectBtnLabel) {
+      connectBtnLabel.textContent = busy ? t.connecting : idleLabel;
+    } else {
+      connectBtn.textContent = busy ? t.connecting : idleLabel;
+    }
+  }
+
+  function setLauncherMode(mode, opts) {
+    const t = tr();
+    launcherMode = mode === "pair" ? "pair" : "url";
+    const isPair = launcherMode === "pair";
+
+    if (modeUrlBtn && modePairBtn) {
+      modeUrlBtn.setAttribute("aria-selected", String(!isPair));
+      modeUrlBtn.setAttribute("aria-pressed", String(!isPair));
+      modePairBtn.setAttribute("aria-selected", String(isPair));
+      modePairBtn.setAttribute("aria-pressed", String(isPair));
+    }
+
+    if (connectFieldLabel) {
+      connectFieldLabel.textContent = isPair ? t.fieldPairLink : t.fieldServerUrl;
+    }
+    if (connectInputIcon) {
+      connectInputIcon.textContent = "";
+      connectInputIcon.appendChild(createSvgIcon(isPair ? "link" : "globe"));
+    }
+
+    urlInput.placeholder = isPair ? t.pairLinkPlaceholder : t.urlPlaceholder;
+    urlInput.classList.toggle("is-pair-mode", isPair);
+    if (!connectBtn.disabled) setConnectBtnBusy(false);
+
+    renderEmptyGuide();
+    if (opts && opts.focus) {
+      urlInput.focus();
+    }
   }
 
   function applyStaticLocale() {
     const t = tr();
     document.documentElement.lang = currentLocale === "zh" ? "zh-CN" : "en";
     document.getElementById("launcher-title").textContent = t.launcherTitle;
-    document.getElementById("launcher-subtitle").textContent = t.launcherSubtitle;
-    urlInput.placeholder = t.urlPlaceholder;
-    connectBtn.textContent = t.connect;
+    if (modeSegEl) modeSegEl.setAttribute("aria-label", t.launcherModeAria);
+    if (modeUrlBtn) modeUrlBtn.textContent = t.launcherModeServer;
+    if (modePairBtn) modePairBtn.textContent = t.launcherModePair;
+    if (urlClearBtn) urlClearBtn.setAttribute("aria-label", t.clearAction);
+    setLauncherMode(launcherMode);
     document.getElementById("pair-title").textContent = t.pairTitle;
     document.getElementById("pair-subtitle").textContent = t.pairSubtitle;
     document.getElementById("pair-cancel-btn").textContent = t.cancel;
@@ -1523,54 +1611,50 @@
 
   function renderEmptyGuide() {
     const t = tr();
+    emptyGuideEl.textContent = "";
+
+    if (launcherMode === "pair") {
+      emptyGuideEl.classList.remove("hidden");
+      const hint = document.createElement("p");
+      hint.className = "pair-foot-hint";
+      hint.textContent = t.pairFootHint;
+      emptyGuideEl.appendChild(hint);
+      return;
+    }
+
     const hasLocal = !localSection.classList.contains("hidden");
     if (savedServers.length > 0 || hasLocal) {
       emptyGuideEl.classList.add("hidden");
       return;
     }
-    emptyGuideEl.textContent = "";
-    emptyGuideEl.classList.remove("hidden");
 
-    const row1 = document.createElement("div");
-    row1.className = "empty-guide-row";
-    const copy1 = document.createElement("div");
-    copy1.className = "empty-guide-copy";
-    const title1 = document.createElement("div");
-    title1.className = "empty-guide-title";
-    title1.textContent = t.emptyLocalTitle;
-    const desc1 = document.createElement("div");
-    desc1.className = "empty-guide-desc";
-    desc1.textContent = t.emptyLocalDesc;
-    copy1.appendChild(title1);
-    copy1.appendChild(desc1);
-    const fillBtn = document.createElement("button");
-    fillBtn.type = "button";
-    fillBtn.className = "compact";
-    fillBtn.textContent = t.fillLocal;
-    fillBtn.addEventListener("click", () => {
+    emptyGuideEl.classList.remove("hidden");
+    const localBtn = document.createElement("button");
+    localBtn.type = "button";
+    localBtn.className = "quick-local-btn";
+
+    const left = document.createElement("span");
+    left.className = "quick-local-left";
+    left.appendChild(createSvgIcon("terminal", "sm"));
+    const label = document.createElement("span");
+    label.textContent = t.quickLocalLabel;
+    left.appendChild(label);
+
+    const tag = document.createElement("span");
+    tag.className = "mono-tag";
+    tag.textContent = "127.0.0.1:8080";
+
+    localBtn.appendChild(left);
+    localBtn.appendChild(tag);
+    localBtn.addEventListener("click", () => {
+      setLauncherMode("url");
       urlInput.value = "http://127.0.0.1:8080";
+      syncClearBtnVisibility();
       urlInput.focus();
       void runProbe(urlInput.value);
     });
-    row1.appendChild(copy1);
-    row1.appendChild(fillBtn);
 
-    const row2 = document.createElement("div");
-    row2.className = "empty-guide-row";
-    const copy2 = document.createElement("div");
-    copy2.className = "empty-guide-copy";
-    const title2 = document.createElement("div");
-    title2.className = "empty-guide-title";
-    title2.textContent = t.emptyPairTitle;
-    const desc2 = document.createElement("div");
-    desc2.className = "empty-guide-desc";
-    desc2.textContent = t.emptyPairDesc;
-    copy2.appendChild(title2);
-    copy2.appendChild(desc2);
-    row2.appendChild(copy2);
-
-    emptyGuideEl.appendChild(row1);
-    emptyGuideEl.appendChild(row2);
+    emptyGuideEl.appendChild(localBtn);
   }
 
   function renderServers(servers) {
@@ -1585,7 +1669,7 @@
     }
 
     serversSection.classList.remove("hidden");
-    emptyGuideEl.classList.add("hidden");
+    renderEmptyGuide();
 
     const header = document.createElement("div");
     header.className = "section-header";
@@ -1816,6 +1900,11 @@
       return null;
     }
 
+    if (launcherMode === "pair" && !isPairDeepLinkInput(trimmed)) {
+      renderErrorDiagnosticCard(t.errInvalidPairLink, []);
+      return;
+    }
+
     if (isPairDeepLinkInput(trimmed)) {
       lastProbe = null;
       setProbeState("ok", t.pairSubtitle);
@@ -1920,14 +2009,19 @@
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return;
 
+    if (launcherMode === "pair" && !isPairDeepLinkInput(trimmed)) {
+      renderErrorDiagnosticCard(t.errInvalidPairLink, []);
+      return;
+    }
+
     if (isPairDeepLinkInput(trimmed)) {
       if (typeof shellApi.openPairLink === "function") {
-        connectBtn.disabled = true;
-        connectBtn.textContent = t.connecting;
+        setConnectBtnBusy(true);
         try {
           const ok = await shellApi.openPairLink(trimmed);
           if (ok) {
             urlInput.value = "";
+            syncClearBtnVisibility();
             await initPairView();
           } else {
             renderErrorDiagnosticCard(t.unreachable, []);
@@ -1935,8 +2029,7 @@
         } catch (err) {
           renderErrorDiagnosticCard(err instanceof Error ? err.message : t.unreachable, []);
         } finally {
-          connectBtn.disabled = false;
-          connectBtn.textContent = tr().connect;
+          setConnectBtnBusy(false);
         }
       }
       return;
@@ -1945,8 +2038,7 @@
     const normalized = normalizeInputUrl(trimmed);
     if (!normalized) return;
 
-    connectBtn.disabled = true;
-    connectBtn.textContent = t.connecting;
+    setConnectBtnBusy(true);
     try {
       const probe =
         knownProbe && knownProbe.url === normalized && knownProbe.healthy
@@ -1975,8 +2067,7 @@
     } catch (err) {
       renderErrorDiagnosticCard(err instanceof Error ? err.message : tr().unreachable, []);
     } finally {
-      connectBtn.disabled = false;
-      connectBtn.textContent = tr().connect;
+      setConnectBtnBusy(false);
     }
   }
 
@@ -4328,6 +4419,7 @@
     selectedServerIdx = -1;
     clearDiagnosticCard();
     setProbeState("", "");
+    syncClearBtnVisibility();
     await refreshLauncherData();
     urlInput.focus();
   }
@@ -4352,11 +4444,43 @@
     void initLauncherView();
   });
 
-  shellMain.addEventListener("scroll", () => {
-    if (currentView !== "preferences") {
-      document.body.classList.toggle("has-scroll", shellMain.scrollTop > 4);
-    }
-  });
+  if (stagePane) {
+    stagePane.addEventListener("scroll", () => {
+      if (currentView !== "preferences") {
+        document.body.classList.toggle("has-scroll", stagePane.scrollTop > 4);
+      }
+    });
+  }
+
+  if (modeUrlBtn) {
+    modeUrlBtn.addEventListener("click", () => {
+      if (launcherMode === "url") return;
+      clearDiagnosticCard();
+      setProbeState("", "");
+      setLauncherMode("url", { focus: true });
+    });
+  }
+
+  if (modePairBtn) {
+    modePairBtn.addEventListener("click", () => {
+      if (launcherMode === "pair") return;
+      clearDiagnosticCard();
+      setProbeState("", "");
+      setLauncherMode("pair", { focus: true });
+    });
+  }
+
+  if (urlClearBtn) {
+    urlClearBtn.addEventListener("click", () => {
+      if (probeTimer !== null) clearTimeout(probeTimer);
+      urlInput.value = "";
+      lastProbe = null;
+      syncClearBtnVisibility();
+      setProbeState("", "");
+      clearDiagnosticCard();
+      urlInput.focus();
+    });
+  }
 
   document.addEventListener("compositionstart", () => {
     imeComposing = true;
@@ -4448,6 +4572,7 @@
 
   urlInput.addEventListener("input", () => {
     if (probeTimer !== null) clearTimeout(probeTimer);
+    syncClearBtnVisibility();
     const val = urlInput.value.trim();
     if (!val) {
       lastProbe = null;
@@ -4456,8 +4581,14 @@
       return;
     }
     if (isPairDeepLinkInput(val)) {
+      if (launcherMode !== "pair") setLauncherMode("pair");
       clearDiagnosticCard();
       setProbeState("ok", tr().pairSubtitle);
+      return;
+    }
+    if (launcherMode === "pair") {
+      clearDiagnosticCard();
+      setProbeState("", "");
       return;
     }
     probeTimer = setTimeout(() => {
@@ -4505,6 +4636,9 @@
         cachedAppInfo = appInfo;
         if (appInfo.platform && appInfo.platform !== "darwin") {
           document.body.classList.add("platform-nonmac");
+        }
+        if (brandVersionEl && appInfo.version) {
+          brandVersionEl.textContent = `FDBase Desktop · v${appInfo.version}`;
         }
       }
     }
