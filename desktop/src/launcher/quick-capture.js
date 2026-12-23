@@ -48,7 +48,9 @@
       clipboardError: "读取剪贴板失败",
       savedOk: "已保存",
       sentOk: "已发送",
+      openedOk: "已在主窗口打开",
       noWorkspace: "请先连接工作台后再保存",
+      invalidInput: "请先输入内容或粘贴截图",
       submitError: "保存失败，请稍后重试",
       inputAria: "快速速记内容",
       localDefaultName: "本机工作台",
@@ -82,7 +84,9 @@
       clipboardError: "Failed to read clipboard",
       savedOk: "Saved",
       sentOk: "Sent",
+      openedOk: "Opened in workspace",
       noWorkspace: "Connect a workspace before saving",
+      invalidInput: "Enter text or paste a screenshot first",
       submitError: "Could not save. Please try again.",
       inputAria: "Quick capture text",
       localDefaultName: "Local Workspace",
@@ -125,21 +129,37 @@
     return trimmed;
   }
 
+  const CAPTURE_ERROR_CODE_MAP = Object.freeze({
+    NO_ACTIVE_SERVER: "noWorkspace",
+    INVALID_INPUT: "invalidInput",
+    SERVER_UNREACHABLE: "submitError",
+    UPLOAD_FAILED: "submitError",
+  });
+
+  function extractCaptureErrorCode(raw) {
+    if (!raw) return "";
+    if (typeof raw === "object") {
+      if (typeof raw.errorCode === "string" && raw.errorCode.trim()) return raw.errorCode.trim().toUpperCase();
+      if (typeof raw.code === "string" && raw.code.trim()) return raw.code.trim().toUpperCase();
+    }
+    const msg = typeof raw === "string" ? raw.trim() : raw instanceof Error ? raw.message.trim() : "";
+    const match = msg.match(/\[([A-Z][A-Z0-9_]{2,40})\]/);
+    return match && match[1] ? match[1] : "";
+  }
+
   function humanizeCaptureError(raw) {
     const copy = t();
-    const msg = typeof raw === "string" ? raw.trim() : raw instanceof Error ? raw.message.trim() : "";
-    if (/no active server/i.test(msg)) return copy.noWorkspace;
+    const code = extractCaptureErrorCode(raw);
+    if (code && CAPTURE_ERROR_CODE_MAP[code]) return copy[CAPTURE_ERROR_CODE_MAP[code]];
     return copy.submitError;
   }
 
-  function humanizeCaptureSuccess(raw) {
+  function humanizeCaptureSuccess(res) {
     const copy = t();
-    const msg = typeof raw === "string" ? raw.trim() : "";
-    if (!msg || /^saved$/i.test(msg)) {
-      return activeMode === "agent" ? copy.sentOk : copy.savedOk;
-    }
-    if (/^sent$/i.test(msg)) return copy.sentOk;
-    return msg;
+    const code = res && typeof res === "object" && typeof res.code === "string" ? res.code.toUpperCase() : "";
+    if (code === "SAVED") return copy.savedOk;
+    if (code === "OPENED") return activeMode === "agent" ? copy.sentOk : copy.openedOk;
+    return activeMode === "agent" ? copy.sentOk : copy.savedOk;
   }
 
   function clearToast() {
@@ -318,7 +338,7 @@
         inputEl.value = "";
         attachedImageDataUrl = "";
         renderAttachment();
-        showToast(humanizeCaptureSuccess(res.message), "ok");
+        showToast(humanizeCaptureSuccess(res), "ok");
         cancelAutoHide();
         if (activeMode === "agent") {
           hideWindow();
@@ -329,7 +349,7 @@
           }, 420);
         }
       } else {
-        showToast(humanizeCaptureError(res && res.error), "err");
+        showToast(humanizeCaptureError(res), "err");
       }
     } catch (err) {
       showToast(humanizeCaptureError(err), "err");

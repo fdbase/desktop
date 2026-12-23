@@ -31,18 +31,14 @@ export const QUICK_CAPTURE_IPC_CHANNELS = Object.freeze({
 const VALID_MODES = new Set<string>(["note", "agent", "task"]);
 
 function sanitizeSubmitInput(raw: unknown): QuickCaptureSubmitInput {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("submit requires an input object");
-  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("[INVALID_INPUT] input");
   const obj = raw as Record<string, unknown>;
   const mode = obj["mode"];
-  if (typeof mode !== "string" || !VALID_MODES.has(mode)) {
-    throw new Error('mode must be "note", "agent", or "task"');
-  }
+  if (typeof mode !== "string" || !VALID_MODES.has(mode)) throw new Error("[INVALID_INPUT] mode");
   const text = obj["text"];
-  if (typeof text !== "string") throw new Error("text must be a string");
+  if (typeof text !== "string") throw new Error("[INVALID_INPUT] text");
   const includeImage = Boolean(obj["includeImage"]);
-  if (!text.trim() && !includeImage) throw new Error("text or clipboard image is required");
+  if (!text.trim() && !includeImage) throw new Error("[INVALID_INPUT] empty");
 
   return {
     mode: mode as QuickCaptureMode,

@@ -83,7 +83,7 @@ export class DesktopOidcLoopbackManager {
 
   async startLogin(options: StartDesktopOidcOptions): Promise<OidcLoginResult> {
     const slug = options.providerSlug.trim();
-    if (!slug || !RE_PROVIDER_SLUG.test(slug)) return { ok: false, error: "Invalid OIDC provider slug" };
+    if (!slug || !RE_PROVIDER_SLUG.test(slug)) return { ok: false, errorCode: "INVALID_INPUT" };
     const origin = normalizeServerOrigin(options.origin);
     const timeoutMs = Math.max(500, Math.floor(options.timeoutMs ?? DEFAULT_OIDC_TIMEOUT_MS));
     this.cancelAll("Superseded by a new sign-in request");
@@ -106,10 +106,10 @@ export class DesktopOidcLoopbackManager {
     const addr = server.address() as AddressInfo | null;
     if (!addr || typeof addr.port !== "number") {
       server.close();
-      return { ok: false, error: "Failed to bind OIDC loopback port" };
+      return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "loopback_bind_failed" };
     }
 
-    const timer = setTimeout(() => this.finishPending({ ok: false, error: "OIDC sign-in timed out" }), timeoutMs);
+    const timer = setTimeout(() => this.finishPending({ ok: false, errorCode: "OIDC_TIMEOUT" }), timeoutMs);
     timer.unref();
 
     this.pending = {
@@ -133,39 +133,33 @@ export class DesktopOidcLoopbackManager {
     try {
       await options.openExternal(loginUrl);
     } catch (err) {
-      this.finishPending({ ok: false, error: `Failed to open browser: ${err instanceof Error ? err.message : String(err)}` });
+      this.finishPending({ ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) });
     }
     return flowPromise;
   }
 
   async handleDeepLinkCallback(rawOrigin: string, rawCode: string): Promise<OidcLoginResult> {
     const flow = this.pending;
-    if (!flow || flow.settled || Date.now() > flow.expiresAt) return { ok: false, error: "No pending desktop OIDC login" };
+    if (!flow || flow.settled || Date.now() > flow.expiresAt) return { ok: false, errorCode: "OIDC_TIMEOUT" };
     let cbOrigin: string;
-    try {
-      cbOrigin = normalizeServerOrigin(rawOrigin);
-    } catch {
-      return { ok: false, error: "Invalid callback origin" };
-    }
-    if (cbOrigin !== flow.origin) return { ok: false, error: "OIDC callback origin mismatch" };
+    try { cbOrigin = normalizeServerOrigin(rawOrigin); } catch { return { ok: false, errorCode: "INVALID_URL" }; }
+    if (cbOrigin !== flow.origin) return { ok: false, errorCode: "ORIGIN_MISMATCH" };
     const code = rawCode.trim();
-    if (!code) return { ok: false, error: "Missing OIDC exchange code" };
+    if (!code) return { ok: false, errorCode: "INVALID_INPUT" };
     return this.executeExchange(flow, code);
   }
 
   async redeemManualCode(serverId: string, rawCode: string): Promise<OidcLoginResult> {
     const flow = this.pending;
-    if (!flow || flow.settled || Date.now() > flow.expiresAt) {
-      return { ok: false, error: "No pending desktop OIDC login" };
-    }
-    if (flow.serverId !== serverId) return { ok: false, error: "Pending OIDC login belongs to another server" };
+    if (!flow || flow.settled || Date.now() > flow.expiresAt) return { ok: false, errorCode: "OIDC_TIMEOUT" };
+    if (flow.serverId !== serverId) return { ok: false, errorCode: "ORIGIN_MISMATCH" };
     const code = rawCode.trim();
-    if (!code) return { ok: false, error: "Exchange code is required" };
+    if (!code) return { ok: false, errorCode: "INVALID_INPUT" };
     return this.executeExchange(flow, code);
   }
 
-  cancelAll(reason = "OIDC sign-in cancelled"): void {
-    if (this.pending && !this.pending.settled) this.finishPending({ ok: false, error: reason });
+  cancelAll(reason = "cancelled"): void {
+    if (this.pending && !this.pending.settled) this.finishPending({ ok: false, errorCode: "OIDC_CANCELLED", rawDetail: reason });
   }
 
   private async handleLoopbackHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -211,7 +205,7 @@ export class DesktopOidcLoopbackManager {
   }
 
   private async executeExchange(flow: PendingOidcFlow, code: string, deferFinish = false): Promise<OidcLoginResult> {
-    if (flow.settled) return { ok: false, error: "OIDC flow already completed" };
+    if (flow.settled) return { ok: false, errorCode: "OIDC_FAILED", rawDetail: "already_completed" };
     let result: OidcLoginResult;
     try {
       result = await flow.exchangeCode({
@@ -221,7 +215,7 @@ export class DesktopOidcLoopbackManager {
         codeVerifier: flow.codeVerifier,
       });
     } catch (err) {
-      result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      result = { ok: false, errorCode: "OIDC_FAILED", rawDetail: err instanceof Error ? err.message : String(err) };
     }
     if (!deferFinish) this.finishPending(result);
     return result;

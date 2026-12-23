@@ -41,12 +41,12 @@ export function isShellAppOrigin(rawUrl: string): boolean {
 
 export function normalizeServerOrigin(rawServerUrl: string): string {
   const trimmed = rawServerUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) throw new Error("Server URL must be non-empty without control characters");
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) throw new Error("[INVALID_URL] empty or control chars");
   let p: URL;
-  try { p = new URL(trimmed); } catch { throw new Error(`Invalid server URL: ${rawServerUrl}`); }
-  if (!ALLOWED_WEB_PROTOCOLS.has(p.protocol)) throw new Error(`Unsupported protocol "${p.protocol}"`);
-  if (p.username || p.password) throw new Error("Server URL must not contain embedded credentials");
-  if (!p.hostname) throw new Error("Server URL must include a valid hostname");
+  try { p = new URL(trimmed); } catch { throw new Error(`[INVALID_URL] ${rawServerUrl}`); }
+  if (!ALLOWED_WEB_PROTOCOLS.has(p.protocol)) throw new Error(`[INVALID_URL] unsupported protocol ${p.protocol}`);
+  if (p.username || p.password) throw new Error("[INVALID_URL] embedded credentials");
+  if (!p.hostname) throw new Error("[INVALID_URL] missing hostname");
   return p.origin;
 }
 

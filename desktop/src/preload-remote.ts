@@ -17,18 +17,16 @@ import type { ParsedFDBDeepLink } from "./security.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const reqStr = (v: unknown, n: string): string => {
-  if (typeof v !== "string" || !v.trim()) throw new Error(`${n} must be a non-empty string`);
+  if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
 };
 function validateRootArg(dirPath: string): string {
   const t = reqStr(dirPath, "dirPath");
-  if (CONTROL_CHAR_RE.test(t) || t.split(/[\\/]+/).some((s) => s === "..")) {
-    throw new Error("Invalid dirPath");
-  }
+  if (CONTROL_CHAR_RE.test(t) || t.split(/[\\/]+/).some((s) => s === "..")) throw new Error("[INVALID_INPUT] dirPath");
   return t;
 }
 function sanitizeCaps(raw: unknown): LocalCapabilitiesPatch {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("patch must be an object");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("[INVALID_INPUT] patch");
   const o = raw as Record<string, unknown>;
   return {
     ...(typeof o["localFiles"] === "boolean" ? { localFiles: o["localFiles"] } : {}),
@@ -123,7 +121,7 @@ export interface FDBaseRemoteDesktopBridge {
   readonly stopNativeRecording: () => Promise<NativeRecordingStopResult>;
   readonly onRecordingLevel: (listener: (frame: RecordingLevelFrame) => void) => () => void;
   readonly listSpooledAudio: () => Promise<readonly SpooledAudioEntry[]>;
-  readonly retrySpooledAudio: (id: string) => Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly error?: string }>;
+  readonly retrySpooledAudio: (id: string) => Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: import("./ipc-types.js").DesktopErrorCode; readonly rawDetail?: string; readonly error?: string }>;
   readonly deleteSpooledAudio: (id: string) => Promise<boolean>;
   readonly openExternal: (url: string) => Promise<boolean>;
   readonly notifyNative: (payload: NotifyNativeInput) => Promise<boolean>;

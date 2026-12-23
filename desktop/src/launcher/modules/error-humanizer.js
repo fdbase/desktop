@@ -1,13 +1,84 @@
 import { tr } from "./i18n.js";
 
+const ERROR_CODE_DICT_KEY = Object.freeze({
+  NO_ACTIVE_SERVER: "errNoActiveServer",
+  EDGE_UNAVAILABLE: "errEdgeUnavailable",
+  AUDIO_UNAVAILABLE: "errAudioUnavailable",
+  SERVER_UNREACHABLE: "unreachable",
+  SERVER_NOT_FOUND: "errNotFound",
+  INVALID_INPUT: "errInvalidInput",
+  INVALID_URL: "errInvalidUrl",
+  PAIR_FAILED: "errPairFailed",
+  UPLOAD_FAILED: "errUploadFailed",
+  DOWNLOAD_FAILED: "errDownloadFailed",
+  ORIGIN_MISMATCH: "errOriginMismatch",
+  OIDC_FAILED: "errOidcFailed",
+  OIDC_TIMEOUT: "errTimeout",
+  OIDC_CANCELLED: "errOidcFailed",
+  UPDATE_FAILED: "updateStatusError",
+  CERT_SELF_SIGNED: "errCertSelfSigned",
+  CERT_INVALID: "errCert",
+  ECONNREFUSED: "errRefused",
+  ENOTFOUND: "errDns",
+  EAI_AGAIN: "errDns",
+  TIMEOUT: "errTimeout",
+  NOT_FDBASE: "errNotFdbase",
+  INSECURE_ORIGIN: "capHttpsRequired",
+  NODE_UNBOUND: "computeUnbound",
+});
+
+/**
+ * Extracts a structured DesktopErrorCode from IPC result objects, Error.code,
+ * or Electron-wrapped IPC error strings (`Error invoking remote method '...': Error: [CODE] ...`).
+ */
+export function extractErrorCode(err) {
+  if (!err) return "";
+  if (typeof err === "object") {
+    if (typeof err.errorCode === "string" && err.errorCode.trim()) return err.errorCode.trim().toUpperCase();
+    if (typeof err.code === "string" && err.code.trim()) return err.code.trim().toUpperCase();
+  }
+  const raw = typeof err === "string" ? err.trim() : err instanceof Error ? err.message.trim() : "";
+  if (!raw) return "";
+  const bracketed = raw.match(/\[([A-Z][A-Z0-9_]{2,40})\]/);
+  if (bracketed && bracketed[1]) return bracketed[1];
+  const bareCode = raw.match(/^([A-Z][A-Z0-9_]{2,40})$/);
+  if (bareCode && bareCode[1]) return bareCode[1];
+  return "";
+}
+
+export function mapErrorCodeToHuman(code, fallback) {
+  const t = tr();
+  const normalized = String(code || "").trim().toUpperCase();
+  if (!normalized) return "";
+  const dictKey = ERROR_CODE_DICT_KEY[normalized];
+  if (dictKey && t[dictKey]) return t[dictKey];
+  if (normalized.startsWith("CERT_") || normalized.startsWith("ERR_TLS") || normalized.startsWith("ERR_SSL")) {
+    return t.errCert;
+  }
+  if (normalized.startsWith("HTTP_")) return t.errHttpPrefix;
+  return fallback || "";
+}
+
 /**
  * Central Error-to-Human Boundary for Desktop Shell views.
- * Never leak raw English IPC, HTTP, Node/undici, or Chromium error strings to L0 UI.
+ * Resolves structured `errorCode` first via O(1) table lookup; never leaks raw English errors to L0 UI.
  */
 export function humanizeError(err, fallback) {
   const t = tr();
   const fb = fallback || t.actionFailed;
-  const raw = typeof err === "string" ? err.trim() : err instanceof Error ? err.message.trim() : "";
+  const code = extractErrorCode(err);
+  if (code) {
+    const mapped = mapErrorCodeToHuman(code);
+    if (mapped) return mapped;
+  }
+  const raw =
+    typeof err === "string"
+      ? err.trim()
+      : err instanceof Error
+        ? err.message.trim()
+        : err && typeof err === "object" && typeof err.error === "string"
+          ? err.error.trim()
+          : "";
   if (!raw) return fb;
   if (/edge sidecar unavailable|fdbase-edge/i.test(raw)) return t.errEdgeUnavailable;
   if (/native audio engine unavailable/i.test(raw)) return t.errAudioUnavailable;
@@ -27,17 +98,8 @@ export function humanizeError(err, fallback) {
 export function formatProbeDiagnostic(res) {
   const t = tr();
   if (!res) return t.unreachable;
-  const code = res.errorCode || "";
-  if (code === "ECONNREFUSED") return t.errRefused;
-  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return t.errDns;
-  if (code === "TIMEOUT") return t.errTimeout;
-  if (code === "CERT_SELF_SIGNED") return t.errCertSelfSigned;
-  if (code.startsWith("CERT_") || code.startsWith("ERR_TLS") || code.startsWith("ERR_SSL")) {
-    return t.errCert;
-  }
-  if (code === "NOT_FDBASE" || res.status === "not_fdbase") return t.errNotFdbase;
-  if (code.startsWith("HTTP_")) return t.errHttpPrefix;
-  return humanizeError(res.error, t.unreachable);
+  if (res.status === "not_fdbase") return t.errNotFdbase;
+  return humanizeError(res, t.unreachable);
 }
 
 export function describeOfflineReason(desc) {

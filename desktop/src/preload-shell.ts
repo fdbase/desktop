@@ -123,7 +123,7 @@ export interface FDBaseShellBridge {
 }
 
 const reqStr = (v: unknown, n: string): string => {
-  if (typeof v !== "string" || !v.trim()) throw new Error(`${n} must be a non-empty string`);
+  if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
 };
 
@@ -179,7 +179,7 @@ export function createShellPreloadBridge(ipc: IpcRendererLike): FDBaseShellBridg
     getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<DiagnosticsSnapshotIPC>,
     exportDiagnostics: () => ipc.invoke(C.EXPORT_DIAGNOSTICS) as Promise<{ readonly canceled: boolean; readonly path?: string }>,
     getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<ChromeStateIPC>,
-    sendChromeAction: (i) => safe(() => { if (!i?.action) throw new Error("action required"); return ipc.invoke(C.CHROME_ACTION, i) as Promise<boolean>; }),
+    sendChromeAction: (i) => safe(() => { if (!i?.action) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, i) as Promise<boolean>; }),
     onChromeState: (fn) => sub(C.EVENT_CHROME_STATE, "serverTitle", fn),
     onShellRoute: (fn) => sub(C.EVENT_SHELL_ROUTE, "path", fn),
     openExternal: (u) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),

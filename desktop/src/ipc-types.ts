@@ -18,6 +18,13 @@ export type QuickCaptureMode = "note" | "agent" | "task";
 export type ShellRoutePath = "/" | "/confirm-pair" | "/offline" | "/preferences";
 export type WsStateKind = "disconnected" | "connecting" | "connected" | "backoff" | "closing";
 export type CompanionPolicyMode = "follow_active" | "locked";
+export type DesktopErrorCode =
+  | "NO_ACTIVE_SERVER" | "EDGE_UNAVAILABLE" | "AUDIO_UNAVAILABLE" | "SERVER_UNREACHABLE"
+  | "SERVER_NOT_FOUND" | "INVALID_INPUT" | "INVALID_URL" | "PAIR_FAILED" | "UPLOAD_FAILED"
+  | "DOWNLOAD_FAILED" | "ORIGIN_MISMATCH" | "OIDC_FAILED" | "OIDC_TIMEOUT" | "OIDC_CANCELLED"
+  | "UPDATE_FAILED" | "CERT_SELF_SIGNED" | "CERT_INVALID" | "ECONNREFUSED" | "ENOTFOUND"
+  | "TIMEOUT" | "NOT_FDBASE" | "INSECURE_ORIGIN" | "NODE_UNBOUND" | `HTTP_${number}`;
+export type QuickCaptureResultCode = "SAVED" | "OPENED";
 
 export interface DesktopAppInfo {
   readonly version: string; readonly platform: string; readonly arch: string;
@@ -61,7 +68,7 @@ export interface DesktopUpdateState {
   readonly bytesPerSecond?: number; readonly transferredBytes?: number; readonly totalBytes?: number;
   readonly feedUrl?: string; readonly feedSource: "default" | "server" | "custom";
   readonly autoUpdateEnabled: boolean; readonly offlineMode: boolean; readonly deferredByRecording: boolean;
-  readonly lastCheckedAt?: string; readonly error?: string;
+  readonly lastCheckedAt?: string; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly error?: string;
 }
 export interface UpdateCheckOptions { readonly feedUrl?: string; }
 export interface UpdateInstallResult { readonly ok: boolean; readonly deferred?: boolean; readonly reason?: string; }
@@ -72,7 +79,7 @@ export interface ServerProbeResult {
   readonly url: string; readonly status?: number; readonly latencyMs: number;
   readonly brandName?: string; readonly version?: string; readonly serverVersion?: string;
   readonly minDesktopVersion?: string; readonly hardBlockBelow?: string; readonly desktopUpdateFeedUrl?: string;
-  readonly versionSkew?: VersionSkewStatus; readonly error?: string; readonly errorCode?: string; readonly certError?: boolean;
+  readonly versionSkew?: VersionSkewStatus; readonly errorCode?: DesktopErrorCode | string; readonly rawDetail?: string; readonly error?: string; readonly certError?: boolean;
 }
 
 export interface ServerCertInspectionResult {
@@ -128,7 +135,7 @@ export interface CompanionStatus {
 }
 export interface CompanionConfigIPC { readonly mode: CompanionPolicyMode; readonly lockedServerId: string | null; readonly status: CompanionStatus; }
 export interface CompanionSyncInput { readonly serverId?: string; readonly targets?: readonly string[]; readonly patToken?: string; readonly tokenId?: string; }
-export interface CompanionSyncResult { readonly ok: boolean; readonly targets: readonly CompanionTargetStatus[]; readonly errors?: readonly string[]; }
+export interface CompanionSyncResult { readonly ok: boolean; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly targets: readonly CompanionTargetStatus[]; readonly errors?: readonly string[]; }
 
 export interface LocalRunStartInput {
   readonly runId: string; readonly conversationId?: string; readonly engine: string; readonly prompt: string;
@@ -141,7 +148,7 @@ export interface LocalPermissionResponseInput { readonly runId: string; readonly
 export interface LocalRunSyncStatus { readonly runId: string; readonly conversationId?: string; readonly status: string; readonly error?: string; }
 export interface FileCacheStats { readonly fileCount: number; readonly totalBytes: number; readonly maxBytes: number; readonly cacheDir: string; }
 export interface CacheOpenFileInput { readonly url: string; readonly filename: string; readonly sha256?: string; readonly revealOnly?: boolean; }
-export interface CacheOpenFileResult { readonly ok: boolean; readonly localPath?: string; readonly fromCache?: boolean; readonly sizeBytes?: number; readonly error?: string; }
+export interface CacheOpenFileResult { readonly ok: boolean; readonly localPath?: string; readonly fromCache?: boolean; readonly sizeBytes?: number; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly error?: string; }
 export interface ServerCapabilitiesIPC {
   readonly serverId: string; readonly bound: boolean; readonly nodeSlug?: string; readonly wsState: WsStateKind;
   readonly computeEnabled: boolean; readonly computeError?: string; readonly secureOrigin: boolean;
@@ -172,7 +179,7 @@ export interface AddWatchFolderShellInput { readonly serverId: string; readonly 
 export interface AddWatchFolderShellResult { readonly canceled: boolean; readonly folder?: WatchFolderConfig; readonly folders: readonly WatchFolderConfig[]; }
 export interface WatchFolderSyncResult { readonly folderId: string; readonly ok?: boolean; readonly uploaded: number; readonly skipped: number; readonly failed?: number; readonly errors?: readonly string[]; }
 
-export interface OidcLoginResult { readonly ok: boolean; readonly error?: string; }
+export interface OidcLoginResult { readonly ok: boolean; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly error?: string; }
 export interface DesktopAppPreferences {
   readonly launchAtLogin: boolean; readonly minimizeToTray: boolean; readonly themeSource?: ThemeSourcePreference;
   readonly showTopChrome?: boolean; readonly quickCaptureEnabled?: boolean; readonly notificationsEnabled?: boolean;
@@ -198,4 +205,4 @@ export interface QuickCaptureContextIPC {
 }
 export interface QuickCaptureClipboardIPC { readonly text?: string; readonly imageDataUrl?: string; }
 export interface QuickCaptureSubmitInput { readonly mode: QuickCaptureMode; readonly text: string; readonly title?: string; readonly spaceSlug?: string; readonly includeImage?: boolean; }
-export interface QuickCaptureSubmitResult { readonly ok: boolean; readonly message?: string; readonly error?: string; }
+export interface QuickCaptureSubmitResult { readonly ok: boolean; readonly code?: QuickCaptureResultCode; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly message?: string; readonly error?: string; }

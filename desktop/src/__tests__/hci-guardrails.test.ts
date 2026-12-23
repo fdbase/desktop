@@ -338,3 +338,68 @@ test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled with
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test("HCI guardrail: main/oidc/preload IPC uses structured errorCode & zero hardcoded English UI strings", async () => {
+  const mainTs = fs.readFileSync(path.join(desktopRoot, "src/main.ts"), "utf8");
+  const oidcTs = fs.readFileSync(path.join(desktopRoot, "src/oidc-loopback.ts"), "utf8");
+  const qcJs = readLauncher("quick-capture.js");
+
+  const forbiddenMainLiterals = [
+    '"No active server configured"',
+    'message: "Saved"',
+    '"Edge sidecar unavailable"',
+    '"Native audio engine unavailable"',
+    '"URL must belong to active server origin"',
+    '"Upload retry requires active meeting transcription upload"',
+    'label: "Preferences…"',
+  ];
+  for (const lit of forbiddenMainLiterals) {
+    assert.equal(mainTs.includes(lit), false, `main.ts must return/localize structured codes instead of ${lit}`);
+  }
+
+  for (const lit of ['"Invalid OIDC provider slug"', '"OIDC sign-in timed out"', '"OIDC callback origin mismatch"']) {
+    assert.equal(oidcTs.includes(lit), false, `oidc-loopback.ts must return structured errorCode instead of ${lit}`);
+  }
+
+  assert.ok(qcJs.includes("CAPTURE_ERROR_CODE_MAP"), "quick-capture.js must map structured errorCode");
+  assert.ok(qcJs.includes('code === "SAVED"'), "quick-capture.js must map structured result code SAVED");
+
+  // Dynamically import dist/launcher ESM modules under minimal browser globals to verify O(1) errorCode mapping
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevNavigator = (globalThis as Record<string, unknown>).navigator;
+  (globalThis as Record<string, unknown>).window = { localStorage: { getItem: () => "zh", setItem: () => {} } };
+  Object.defineProperty(globalThis, "navigator", { value: { language: "zh-CN" }, configurable: true });
+  try {
+    const { setLocalePrefState } = (await import(
+      new URL("../launcher/modules/i18n.js", import.meta.url).href
+    )) as { setLocalePrefState: (pref: string) => string };
+    const { extractErrorCode, humanizeError } = (await import(
+      new URL("../launcher/modules/error-humanizer.js", import.meta.url).href
+    )) as {
+      extractErrorCode: (err: unknown) => string;
+      humanizeError: (err: unknown, fallback?: string) => string;
+    };
+
+    setLocalePrefState("zh");
+    assert.equal(extractErrorCode({ errorCode: "NO_ACTIVE_SERVER" }), "NO_ACTIVE_SERVER");
+    assert.equal(
+      extractErrorCode(new Error("Error invoking remote method 'fdbase:audio:start': Error: [AUDIO_UNAVAILABLE]")),
+      "AUDIO_UNAVAILABLE",
+    );
+    assert.equal(humanizeError({ errorCode: "NO_ACTIVE_SERVER" }), "请先连接一个工作台后再试");
+    assert.equal(
+      humanizeError(new Error("Error invoking remote method 'fdbase:shell:watch-folders:sync-now': Error: [EDGE_UNAVAILABLE]")),
+      "本机助手服务正在启动中，请稍后重试",
+    );
+    assert.equal(humanizeError({ errorCode: "HTTP_502" }), "工作台暂时无法响应");
+    assert.equal(humanizeError(new Error("[INVALID_URL] bad")), "工作台地址格式有误，请检查后重试");
+
+    setLocalePrefState("en");
+    assert.equal(humanizeError({ errorCode: "EDGE_UNAVAILABLE" }), "Local assistant service is starting — please try again shortly");
+    assert.equal(humanizeError({ errorCode: "ORIGIN_MISMATCH" }), "Target address does not match the active workspace");
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWindow;
+    if (prevNavigator !== undefined) Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+  }
+});

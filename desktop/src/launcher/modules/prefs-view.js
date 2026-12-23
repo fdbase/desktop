@@ -1247,8 +1247,11 @@ export function createPrefsController(deps) {
       unsyncBtn.textContent = tr().unsyncing;
       try {
         const res = await shellApi.unsyncCompanion();
-        if (res && res.ok === false && Array.isArray(res.errors) && res.errors.length > 0) {
-          showToast(humanizeError(res.errors[0]), { kind: "err", durationMs: 4500 });
+        if (res && res.ok === false) {
+          showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), {
+            kind: "err",
+            durationMs: 4500,
+          });
         } else {
           showToast(tr().unsyncDone, { kind: "ok" });
         }
@@ -1271,8 +1274,11 @@ export function createPrefsController(deps) {
         const res = await shellApi.syncCompanion(
           companionCfg.mode === "locked" ? companionCfg.lockedServerId || undefined : undefined,
         );
-        if (res && res.ok === false && Array.isArray(res.errors) && res.errors.length > 0) {
-          showToast(humanizeError(res.errors[0]), { kind: "err", durationMs: 4500 });
+        if (res && res.ok === false) {
+          showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), {
+            kind: "err",
+            durationMs: 4500,
+          });
         } else {
           showToast(tr().syncDone, { kind: "ok" });
         }

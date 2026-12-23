@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type {
-  AudioDeviceInfo, CompanionStatus, CompanionSyncInput, CompanionSyncResult, ComputeNodeSnapshot,
+  AudioDeviceInfo, CompanionStatus, CompanionSyncInput, CompanionSyncResult, ComputeNodeSnapshot, DesktopErrorCode,
   LocalCapabilities, LocalIntelligenceDiscoveryResult, LocalPermissionResponseInput, LocalRunEvent,
   LocalRunStartInput, LocalRunStartResult, NativeRecordingStartInput, NativeRecordingStatus,
   NativeRecordingStopResult, NodeBindingStatus, RecordingLevelFrame, ServerCertInspectionResult,
@@ -60,7 +60,16 @@ export function resolveEdgeBinaryPath(overridePath?: string): string {
 
 export class EdgeIpcError extends Error {
   readonly statusCode: number;
-  constructor(statusCode: number, message: string) { super(message); this.name = "EdgeIpcError"; this.statusCode = statusCode; }
+  readonly errorCode: DesktopErrorCode;
+  readonly rawDetail: string;
+  constructor(statusCode: number, rawDetail: string) {
+    const errorCode: DesktopErrorCode = statusCode === 404 ? "SERVER_NOT_FOUND" : (`HTTP_${statusCode}` as DesktopErrorCode);
+    super(`[${errorCode}] ${rawDetail}`);
+    this.name = "EdgeIpcError";
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
+    this.rawDetail = rawDetail;
+  }
 }
 
 export class EdgeSupervisor {
@@ -174,11 +183,11 @@ export class EdgeSupervisor {
 
   requestJson<T>(method: string, urlPath: string, body?: unknown, authenticated = true, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<T> {
     const sock = this.socketPath;
-    if (!sock) return Promise.reject(new Error("fdbase-edge IPC socket is not initialized"));
+    if (!sock) return Promise.reject(new Error("[EDGE_UNAVAILABLE] IPC socket not initialized"));
     const payload = body !== undefined ? Buffer.from(JSON.stringify(body), "utf8") : null;
     const headers: Record<string, string | number> = { Host: "localhost", Accept: "application/json" };
     if (authenticated) {
-      if (!this.ipcToken) return Promise.reject(new Error("Missing IPC token"));
+      if (!this.ipcToken) return Promise.reject(new Error("[EDGE_UNAVAILABLE] Missing IPC token"));
       headers["Authorization"] = `Bearer ${this.ipcToken}`;
     }
     if (payload) { headers["Content-Type"] = "application/json"; headers["Content-Length"] = payload.byteLength; }
@@ -199,7 +208,7 @@ export class EdgeSupervisor {
           }
         });
       });
-      req.setTimeout(timeoutMs, () => req.destroy(new Error(`Edge IPC ${method} ${urlPath} timed out`)));
+      req.setTimeout(timeoutMs, () => req.destroy(new Error(`[TIMEOUT] Edge IPC ${method} ${urlPath}`)));
       req.once("error", reject);
       if (payload) req.write(payload);
       req.end();
