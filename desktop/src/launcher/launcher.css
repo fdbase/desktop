@@ -255,6 +255,40 @@ body.prefs-mode .stage-pane {
   z-index: 1;
 }
 
+/* Precision architectural caliper ticks (restrained at rest, sharpens gently on input focus) */
+.brand-caliper-marks {
+  stroke: var(--tone-ink-faint);
+  opacity: 0.24;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity 320ms var(--ease-out), transform 520ms var(--ease-out), stroke 260ms var(--ease-out);
+}
+
+.brand-caliper-ring {
+  opacity: 0;
+  transition: opacity 360ms var(--ease-out);
+}
+
+.brand-panel[data-focus="true"] .brand-caliper-marks {
+  opacity: 0.44;
+  transform: rotate(12deg);
+}
+
+.brand-panel[data-focus="true"] .brand-caliper-ring {
+  opacity: 0.55;
+}
+
+.brand-panel[data-state="probing"] .brand-caliper-marks,
+.brand-panel[data-state="connecting"] .brand-caliper-marks {
+  opacity: 0.52;
+  stroke: var(--tone-accent-solid);
+}
+
+.brand-panel[data-state="success"] .brand-caliper-marks {
+  opacity: 0.56;
+  stroke: var(--tone-success);
+}
+
 .brand-pulse-group {
   opacity: 0;
   transition: opacity 280ms var(--ease-out);
@@ -278,15 +312,30 @@ body.prefs-mode .stage-pane {
 
 .brand-pulse-ring-2 {
   stroke: var(--tone-accent-solid);
-  opacity: 0.34;
+  opacity: 0.36;
   transform-box: fill-box;
   transform-origin: center;
-  animation: fdb-illus-orbit-slow 26s linear infinite;
+  animation: fdb-illus-orbit-slow 28s linear infinite;
+}
+
+.brand-pulse-arc {
+  stroke: var(--tone-accent-solid);
+  opacity: 0.82;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: fdb-illus-orbit-slow 4.2s linear infinite;
 }
 
 .brand-panel[data-state="success"] .brand-pulse-ring-1,
-.brand-panel[data-state="success"] .brand-pulse-ring-2 {
+.brand-panel[data-state="success"] .brand-pulse-ring-2,
+.brand-panel[data-state="success"] .brand-pulse-arc {
   stroke: var(--tone-success);
+}
+
+.brand-panel[data-state="success"] .brand-pulse-arc {
+  stroke-dasharray: none;
+  animation: none;
+  opacity: 0.58;
 }
 
 .brand-lockup {
@@ -356,49 +405,158 @@ body.platform-nonmac .brand-lockup {
   color: var(--tone-ink);
 }
 
-.brand-foot {
+/* Swiss Industrial Laser-Etched Colophon Footer (Zero Pill / Zero Shadow / Pure Typography + Caliper Reticle) */
+.brand-colophon {
   position: relative;
   z-index: 2;
   padding: 20px 28px 24px;
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  gap: 14px;
+  color: var(--tone-ink-faint);
 }
 
-/* Authentic Tone UI Media Glass pill — strictly over photographic media */
-.brand-status-pill {
+.brand-colophon-left {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: var(--tone-radius-pill);
-  corner-shape: superellipse(1.06);
+  min-width: 0;
+  flex-shrink: 1;
 }
 
-.brand-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--tone-ink-faint);
+.colophon-reticle {
+  width: 14px;
+  height: 14px;
+  display: block;
   flex-shrink: 0;
-  transition: background-color 200ms var(--ease-out);
+  color: var(--tone-ink-faint);
+  transition: color 220ms var(--ease-out);
 }
 
-.brand-panel[data-state="probing"] .brand-status-dot,
-.brand-panel[data-state="connecting"] .brand-status-dot {
-  background: var(--tone-accent-solid);
+.colophon-reticle .reticle-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 420ms var(--ease-out);
 }
 
-.brand-panel[data-state="success"] .brand-status-dot {
-  background: var(--tone-success);
+.colophon-reticle .reticle-core {
+  transition: fill 220ms var(--ease-out);
 }
 
-.brand-meta {
+.brand-panel[data-focus="true"] .colophon-reticle {
+  color: var(--tone-ink-muted);
+}
+
+.brand-panel[data-focus="true"] .colophon-reticle .reticle-ring {
+  transform: rotate(45deg);
+}
+
+.brand-panel[data-state="probing"] .colophon-reticle,
+.brand-panel[data-state="connecting"] .colophon-reticle {
+  color: var(--tone-accent-solid);
+}
+
+.brand-panel[data-state="probing"] .colophon-reticle .reticle-ring,
+.brand-panel[data-state="connecting"] .colophon-reticle .reticle-ring {
+  animation: fdb-illus-orbit-slow 3.2s linear infinite;
+}
+
+.brand-panel[data-state="success"] .colophon-reticle {
+  color: var(--tone-success);
+}
+
+.colophon-label {
+  font-family: var(--tone-font-mono);
   font-size: 12px;
   font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  color: var(--tone-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+  transition: color 220ms var(--ease-out);
+}
+
+.brand-panel[data-state="probing"] .colophon-label,
+.brand-panel[data-state="connecting"] .colophon-label {
   color: var(--tone-ink-secondary);
-  letter-spacing: var(--tone-tracking-body);
+}
+
+.brand-panel[data-state="success"] .colophon-label {
+  color: var(--tone-success);
+}
+
+.brand-colophon-rule {
+  position: relative;
+  flex: 1;
+  min-width: 24px;
+  height: 1px;
+  background: var(--tone-border);
+  opacity: 0.72;
+}
+
+.brand-colophon-tick {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1px;
+  height: 5px;
+  transform: translate(-50%, -50%);
+  background: var(--tone-border-strong);
+}
+
+.brand-colophon-ver {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  margin: -4px -2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-family: var(--tone-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  color: var(--tone-ink-muted);
+  cursor: pointer;
+  border-radius: var(--tone-radius-sm);
+  transition: color 180ms var(--ease-out);
+  -webkit-app-region: no-drag;
+}
+
+.brand-colophon-ver:hover {
+  color: var(--tone-ink);
+}
+
+.brand-colophon-ver:focus-visible {
+  outline: 2px solid var(--tone-ring);
+  outline-offset: 3px;
+}
+
+.colophon-ver-arrow {
+  width: 11px;
+  height: 11px;
+  opacity: 0.45;
+  transition: transform 180ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+.brand-colophon-ver:hover .colophon-ver-arrow {
+  opacity: 0.92;
+  transform: translate(1.5px, -1.5px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-caliper-marks,
+  .colophon-reticle .reticle-ring,
+  .brand-pulse-arc {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* --- Right Focused Stage Column --- */

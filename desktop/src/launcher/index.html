@@ -54,7 +54,7 @@
 
     <main id="shell-main">
       <!-- Left Editorial Brand Panel (aligned 1:1 with FDBase Web LoginBrandPanel + Tone UI v1.3) -->
-      <aside class="brand-panel" id="brand-panel" data-state="idle" aria-hidden="true">
+      <aside class="brand-panel" id="brand-panel" data-state="idle" aria-label="FDBase">
         <img
           class="brand-hero-img brand-hero-light"
           src="/brand-hero-light.jpg"
@@ -67,9 +67,9 @@
           alt=""
           draggable="false"
         />
-        <div class="brand-panel-veil"></div>
+        <div class="brand-panel-veil" aria-hidden="true"></div>
 
-        <!-- Calm Concentric Handshake Pulse Overlay (hidden at rest, activates during probe/connect) -->
+        <!-- Architectural Precision Blueprint Overlay (calibrated to 3D monolith center) -->
         <svg
           class="brand-stage-overlay"
           viewBox="0 0 680 860"
@@ -77,13 +77,39 @@
           preserveAspectRatio="xMidYMid slice"
           aria-hidden="true"
         >
+          <!-- Static hairline caliper marks (4 cardinal ticks, focuses subtly on input focus) -->
+          <g class="brand-caliper-marks">
+            <circle class="brand-caliper-ring" cx="340" cy="436" r="218" stroke-width="1" stroke-dasharray="2 8" />
+            <line x1="340" y1="204" x2="340" y2="214" stroke-width="1" stroke-linecap="round" />
+            <line x1="340" y1="658" x2="340" y2="668" stroke-width="1" stroke-linecap="round" />
+            <line x1="108" y1="436" x2="118" y2="436" stroke-width="1" stroke-linecap="round" />
+            <line x1="562" y1="436" x2="572" y2="436" stroke-width="1" stroke-linecap="round" />
+          </g>
+
+          <!-- Active Handshake Telemetry Rings (hidden at rest, activates during probe/connect) -->
           <g class="brand-pulse-group">
-            <circle class="brand-pulse-ring-1" cx="340" cy="436" r="142" stroke-width="1.25" />
-            <circle class="brand-pulse-ring-2" cx="340" cy="436" r="184" stroke-width="1" stroke-dasharray="4 7" />
+            <circle class="brand-pulse-ring-1" cx="340" cy="436" r="144" stroke-width="1.25" />
+            <circle
+              class="brand-pulse-ring-2"
+              cx="340"
+              cy="436"
+              r="186"
+              stroke-width="1.1"
+              stroke-dasharray="3 9"
+            />
+            <circle
+              class="brand-pulse-arc"
+              cx="340"
+              cy="436"
+              r="164"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-dasharray="78 960"
+            />
           </g>
         </svg>
 
-        <div class="brand-lockup">
+        <div class="brand-lockup" aria-hidden="true">
           <svg
             id="brand-fdbase-mark"
             class="fdbase-mark brand-mark-lg"
@@ -123,12 +149,52 @@
           <span class="brand-wordmark">FDBase</span>
         </div>
 
-        <div class="brand-foot">
-          <div class="brand-status-pill tone-glass-media" id="brand-status-pill">
-            <span class="brand-status-dot" id="brand-status-dot"></span>
-            <span id="brand-version" class="brand-meta tabular">FDBase Desktop</span>
+        <!-- Swiss Industrial Etched Colophon Footer (Zero Pill / Zero Shadow / Pure Typography + Caliper Reticle) -->
+        <footer class="brand-colophon">
+          <div class="brand-colophon-left">
+            <svg
+              class="colophon-reticle"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <g class="reticle-ring" stroke="currentColor" stroke-width="1.15" stroke-linecap="round">
+                <path d="M8 1.5A6.5 6.5 0 0 1 14.5 8" />
+                <path d="M14.5 8A6.5 6.5 0 0 1 8 14.5" opacity="0.4" />
+                <path d="M8 14.5A6.5 6.5 0 0 1 1.5 8" />
+                <path d="M1.5 8A6.5 6.5 0 0 1 8 1.5" opacity="0.4" />
+              </g>
+              <circle class="reticle-core" cx="8" cy="8" r="2" fill="currentColor" />
+            </svg>
+            <span id="brand-stage-label" class="colophon-label tabular">DESKTOP</span>
           </div>
-        </div>
+
+          <span class="brand-colophon-rule" aria-hidden="true">
+            <span class="brand-colophon-tick"></span>
+          </span>
+
+          <button
+            id="brand-version-btn"
+            class="brand-colophon-ver"
+            type="button"
+            title="关于 FDBase"
+          >
+            <span id="brand-version" class="tabular">v0.3.0</span>
+            <svg
+              class="colophon-ver-arrow"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M3.5 8.5L8.5 3.5" />
+              <path d="M4.25 3.5H8.5V7.75" />
+            </svg>
+          </button>
+        </footer>
       </aside>
 
       <!-- Right Focused Stage Column -->
@@ -329,7 +395,7 @@
                       stroke-dasharray="6 10"
                     />
 
-                    <!-- Left Node: Desktop Edge -->
+                    <!-- Left Node: Desktop Client Workstation (Bespoke Tone Architectural Linework) -->
                     <rect
                       x="22"
                       y="22"
@@ -341,15 +407,19 @@
                       stroke-width="1.2"
                     />
                     <g
-                      transform="translate(35 35)"
+                      transform="translate(33 34)"
                       stroke="var(--tone-ink-secondary)"
-                      stroke-width="1.5"
+                      stroke-width="1.35"
                       stroke-linecap="round"
                       stroke-linejoin="round"
                     >
-                      <rect x="1.5" y="2.5" width="15" height="10.5" rx="2" />
-                      <line x1="0" y1="15.5" x2="18" y2="15.5" />
+                      <rect x="2" y="2" width="18" height="12.5" rx="2.4" fill="var(--tone-bg-card)" />
+                      <line x1="6.5" y1="6.2" x2="11.5" y2="6.2" opacity="0.55" />
+                      <line x1="6.5" y1="9.6" x2="15.5" y2="9.6" opacity="0.35" />
+                      <path d="M0.5 17.5H21.5" />
+                      <path d="M8.5 14.5L7.5 17.5M13.5 14.5L14.5 17.5" opacity="0.6" />
                     </g>
+                    <circle cx="68" cy="44" r="2.2" fill="var(--tone-bg-card)" stroke="var(--tone-border-strong)" stroke-width="1.2" />
 
                     <!-- Center Emblem: Live Triple-Concentric FdbaseMark -->
                     <circle
@@ -392,7 +462,7 @@
                       </g>
                     </g>
 
-                    <!-- Right Node: Remote Workspace -->
+                    <!-- Right Node: FDBase Hardware Monolith (echoing Left 3D Sculpture Geometry) -->
                     <circle
                       class="ritual-target-ring fabric-pulse-ring-fast"
                       cx="316"
@@ -412,18 +482,26 @@
                       stroke="var(--tone-border-strong)"
                       stroke-width="1.2"
                     />
-                    <g
-                      transform="translate(307 35)"
-                      stroke="var(--tone-ink-secondary)"
-                      stroke-width="1.5"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    >
-                      <rect x="1.5" y="2" width="15" height="5.5" rx="1.5" />
-                      <rect x="1.5" y="10.5" width="15" height="5.5" rx="1.5" />
-                      <line x1="4.8" y1="4.75" x2="4.85" y2="4.75" />
-                      <line x1="4.8" y1="13.25" x2="4.85" y2="13.25" />
+                    <g transform="translate(306 34)">
+                      <rect
+                        x="1.5"
+                        y="1.5"
+                        width="17"
+                        height="17"
+                        rx="4.2"
+                        fill="var(--tone-bg-card)"
+                        stroke="var(--tone-ink-secondary)"
+                        stroke-width="1.35"
+                      />
+                      <path
+                        d="M10.5 18.5V13.8A3.3 3.3 0 0 1 13.8 10.5H18.5"
+                        stroke="var(--tone-ink-secondary)"
+                        stroke-width="1.35"
+                        stroke-linecap="round"
+                      />
+                      <circle cx="14.4" cy="14.4" r="1.6" fill="var(--tone-accent-solid)" />
                     </g>
+                    <circle cx="292" cy="44" r="2.2" fill="var(--tone-bg-card)" stroke="var(--tone-border-strong)" stroke-width="1.2" />
                   </svg>
                 </div>
 

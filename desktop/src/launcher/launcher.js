@@ -733,6 +733,8 @@
   const brandPanelEl = document.getElementById("brand-panel");
   const brandFdbaseMark = document.getElementById("brand-fdbase-mark");
   const cardFdbaseMark = document.getElementById("card-fdbase-mark");
+  const brandStageLabelEl = document.getElementById("brand-stage-label");
+  const brandVersionBtn = document.getElementById("brand-version-btn");
   const brandVersionEl = document.getElementById("brand-version");
   const topbarTitle = document.getElementById("topbar-title");
   const topbarReturnBtn = document.getElementById("topbar-return-btn");
@@ -917,17 +919,31 @@
   }
 
   function setBrandStageState(state, hostText) {
-    const markState = state === "probing" || state === "connecting" ? "thinking" : state === "success" ? "success" : "idle";
-    if (brandPanelEl) brandPanelEl.setAttribute("data-state", state || "idle");
+    const resolvedState = state || "idle";
+    const markState =
+      resolvedState === "probing" || resolvedState === "connecting"
+        ? "thinking"
+        : resolvedState === "success"
+          ? "success"
+          : "idle";
+    if (brandPanelEl) brandPanelEl.setAttribute("data-state", resolvedState);
     if (brandFdbaseMark) brandFdbaseMark.setAttribute("data-state", markState);
     if (cardFdbaseMark) cardFdbaseMark.setAttribute("data-state", markState);
-    if (brandVersionEl) {
+    if (brandStageLabelEl) {
       if (hostText) {
-        brandVersionEl.textContent = hostText;
+        brandStageLabelEl.textContent = hostText;
+      } else if (resolvedState === "probing") {
+        brandStageLabelEl.textContent = "PROBING";
+      } else if (resolvedState === "connecting") {
+        brandStageLabelEl.textContent = "HANDSHAKE";
+      } else if (resolvedState === "success") {
+        brandStageLabelEl.textContent = "CONNECTED";
       } else {
-        const ver = cachedAppInfo && cachedAppInfo.version ? ` · v${cachedAppInfo.version}` : "";
-        brandVersionEl.textContent = `fdbase-edge${ver}`;
+        brandStageLabelEl.textContent = "DESKTOP";
       }
+    }
+    if (brandVersionEl && cachedAppInfo && cachedAppInfo.version) {
+      brandVersionEl.textContent = `v${cachedAppInfo.version}`;
     }
   }
 
@@ -4786,6 +4802,19 @@
   topbarPrefsBtn.addEventListener("click", () => {
     void initPreferencesView();
   });
+  if (brandVersionBtn) {
+    brandVersionBtn.addEventListener("click", () => {
+      void initPreferencesView("general");
+    });
+  }
+  if (urlInput && brandPanelEl) {
+    urlInput.addEventListener("focus", () => {
+      brandPanelEl.setAttribute("data-focus", "true");
+    });
+    urlInput.addEventListener("blur", () => {
+      brandPanelEl.removeAttribute("data-focus");
+    });
+  }
   topbarLauncherBtn.addEventListener("click", () => {
     void initLauncherView();
   });
