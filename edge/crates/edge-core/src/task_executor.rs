@@ -112,23 +112,39 @@ pub fn collect_host_hardware_info() -> HostHardwareInfo {
     }
 }
 
-/// Checks if a single path segment matches hardcoded sensitive credential/key patterns.
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Checks if a single path segment matches hardcoded sensitive credential/key patterns
+/// (zero heap allocations).
 pub fn is_sensitive_path_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    if SENSITIVE_DIR_SEGMENTS.contains(&lower.as_str())
-        || SENSITIVE_FILE_NAMES.contains(&lower.as_str())
+    if SENSITIVE_DIR_SEGMENTS
+        .iter()
+        .any(|d| segment.eq_ignore_ascii_case(d))
+        || SENSITIVE_FILE_NAMES
+            .iter()
+            .any(|f| segment.eq_ignore_ascii_case(f))
     {
         return true;
     }
     if SENSITIVE_FILE_PREFIXES
         .iter()
-        .any(|p| lower.starts_with(p))
+        .any(|p| starts_with_ignore_ascii_case(segment, p))
     {
         return true;
     }
     if SENSITIVE_FILE_SUFFIXES
         .iter()
-        .any(|s| lower.ends_with(s))
+        .any(|s| ends_with_ignore_ascii_case(segment, s))
     {
         return true;
     }

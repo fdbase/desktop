@@ -110,56 +110,68 @@ const HARD_IGNORED_SUFFIXES: &[&str] = &[
     ".jks",
 ];
 
-/// Hardcoded non-overridable security & noise filter.
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Hardcoded non-overridable security & noise filter (zero-allocation on valid UTF-8 paths).
 /// Even if a user's `.gitignore` explicitly un-ignores `.env`, `.ssh`, `.master.key`, or
 /// `.git/config`, this predicate ALWAYS rejects them.
 pub fn should_hard_ignore_rel_path(rel_path: &Path) -> bool {
-    let mut parts: Vec<String> = Vec::new();
+    let mut prev_seg: Option<std::borrow::Cow<'_, str>> = None;
+    let mut prev_was_git = false;
+
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(s) => {
-                let seg = s.to_string_lossy().to_string();
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_string_lossy();
                 if seg.is_empty() || seg.bytes().any(|b| b < 0x20 || b == 0x7f) {
                     return true;
                 }
-                parts.push(seg);
+                if prev_was_git && seg.eq_ignore_ascii_case("config") {
+                    return true;
+                }
+                // Previous segment was a directory segment -> check directory blacklist immediately.
+                if let Some(dir_seg) = prev_seg.replace(seg) {
+                    if dir_seg.starts_with('.')
+                        || HARD_IGNORED_DIRS
+                            .iter()
+                            .any(|d| dir_seg.eq_ignore_ascii_case(d))
+                        || is_sensitive_path_segment(&dir_seg)
+                    {
+                        return true;
+                    }
+                    prev_was_git = dir_seg.eq_ignore_ascii_case(".git");
+                }
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
             Component::CurDir => {}
         }
     }
-    if parts.is_empty() {
-        return true;
-    }
 
-    // Explicit `.git/config` check in addition to hidden dot-directory block.
-    let joined_lower = parts.join("/").to_ascii_lowercase();
-    if joined_lower == ".git/config" || joined_lower.contains("/.git/config") {
+    let Some(last_seg) = prev_seg else {
         return true;
-    }
+    };
 
-    let last_idx = parts.len() - 1;
-    for (idx, seg) in parts.iter().enumerate() {
-        let lower = seg.to_ascii_lowercase();
-        if idx < last_idx {
-            if seg.starts_with('.')
-                || HARD_IGNORED_DIRS.contains(&lower.as_str())
-                || is_sensitive_path_segment(seg)
-            {
-                return true;
-            }
-        } else {
-            if HARD_IGNORED_EXACT_FILES.contains(&lower.as_str())
-                || is_sensitive_path_segment(seg)
-                || seg.ends_with('~')
-                || HARD_IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
-                || HARD_IGNORED_SUFFIXES.iter().any(|s| lower.ends_with(s))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    HARD_IGNORED_EXACT_FILES
+        .iter()
+        .any(|f| last_seg.eq_ignore_ascii_case(f))
+        || is_sensitive_path_segment(&last_seg)
+        || last_seg.ends_with('~')
+        || HARD_IGNORED_PREFIXES
+            .iter()
+            .any(|p| starts_with_ignore_ascii_case(&last_seg, p))
+        || HARD_IGNORED_SUFFIXES
+            .iter()
+            .any(|s| ends_with_ignore_ascii_case(&last_seg, s))
 }
 
 /// Computes whole-file BLAKE3 hex hash + FastCDC content-defined chunk hashes.

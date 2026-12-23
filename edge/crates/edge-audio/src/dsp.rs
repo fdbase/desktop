@@ -239,13 +239,15 @@ impl SilenceDetector {
 }
 
 /// Mono audio resampler converting arbitrary device sample rates (e.g. 48 kHz / 44.1 kHz)
-/// to 16 kHz mono using `rubato::FastFixedIn`.
+/// to 16 kHz mono using `rubato::FastFixedIn` with reusable preallocated scratch buffers.
 pub struct MonoResampler {
     source_rate: u32,
     target_rate: u32,
     chunk_size: usize,
     resampler: Option<FastFixedIn<f32>>,
     pending_in: Vec<f32>,
+    in_buf: Vec<Vec<f32>>,
+    out_buf: Vec<Vec<f32>>,
 }
 
 impl MonoResampler {
@@ -254,20 +256,24 @@ impl MonoResampler {
             return Err(AudioError::Dsp("sample rate must be non-zero".to_string()));
         }
         let chunk_size = 1024;
-        let resampler = if source_rate == target_rate {
-            None
+        let (resampler, in_buf, out_buf) = if source_rate == target_rate {
+            (None, Vec::new(), Vec::new())
         } else {
             let ratio = target_rate as f64 / source_rate as f64;
             let r = FastFixedIn::<f32>::new(ratio, 1.1, PolynomialDegree::Cubic, chunk_size, 1)
                 .map_err(|e| AudioError::Dsp(format!("rubato resampler init failed: {e}")))?;
-            Some(r)
+            let in_b = r.input_buffer_allocate(true);
+            let out_b = r.output_buffer_allocate(true);
+            (Some(r), in_b, out_b)
         };
         Ok(Self {
             source_rate,
             target_rate,
             chunk_size,
             resampler,
-            pending_in: Vec::new(),
+            pending_in: Vec::with_capacity(chunk_size * 2),
+            in_buf,
+            out_buf,
         })
     }
 
@@ -285,16 +291,24 @@ impl MonoResampler {
             return Ok(mono_in.to_vec());
         };
         self.pending_in.extend_from_slice(mono_in);
-        let mut out = Vec::new();
-        while self.pending_in.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.pending_in.drain(..self.chunk_size).collect();
-            let waves_in = [chunk];
-            let waves_out = resampler
-                .process(&waves_in, None)
+        let chunks = self.pending_in.len() / self.chunk_size;
+        if chunks == 0 {
+            return Ok(Vec::new());
+        }
+        let est_out = ((chunks * self.chunk_size) as f64 * (self.target_rate as f64 / self.source_rate as f64)).ceil() as usize + 16;
+        let mut out = Vec::with_capacity(est_out);
+        let mut offset = 0usize;
+        while self.pending_in.len() - offset >= self.chunk_size {
+            self.in_buf[0].clear();
+            self.in_buf[0].extend_from_slice(&self.pending_in[offset..offset + self.chunk_size]);
+            let (_, nbr_out) = resampler
+                .process_into_buffer(&self.in_buf, &mut self.out_buf, None)
                 .map_err(|e| AudioError::Dsp(format!("rubato resample failed: {e}")))?;
-            if let Some(ch0) = waves_out.first() {
-                out.extend_from_slice(ch0);
-            }
+            out.extend_from_slice(&self.out_buf[0][..nbr_out]);
+            offset += self.chunk_size;
+        }
+        if offset > 0 {
+            self.pending_in.drain(..offset);
         }
         Ok(out)
     }
@@ -317,23 +331,29 @@ impl VadProcessor {
     pub fn new() -> Self {
         Self {
             vad: VoiceActivityDetector::new(VoiceActivityProfile::QUALITY),
-            pending_16k: Vec::new(),
+            pending_16k: Vec::with_capacity(VAD_FRAME_SAMPLES_16K * 4),
             last_speech: false,
         }
     }
 
-    /// Feeds 16 kHz mono `i16` samples and returns whether speech was detected in any 20ms frame.
+    /// Feeds 16 kHz mono `i16` samples and returns whether speech was detected in any 20ms frame
+    /// (zero per-frame heap allocations).
     pub fn process_16k_i16(&mut self, samples: &[i16]) -> bool {
         self.pending_16k.extend_from_slice(samples);
         let mut any_speech = false;
-        while self.pending_16k.len() >= VAD_FRAME_SAMPLES_16K {
-            let frame: Vec<i16> = self.pending_16k.drain(..VAD_FRAME_SAMPLES_16K).collect();
-            if let Ok(is_speech) = self.vad.predict_16khz(&frame) {
+        let mut offset = 0usize;
+        while self.pending_16k.len() - offset >= VAD_FRAME_SAMPLES_16K {
+            let frame = &self.pending_16k[offset..offset + VAD_FRAME_SAMPLES_16K];
+            if let Ok(is_speech) = self.vad.predict_16khz(frame) {
                 self.last_speech = is_speech;
                 if is_speech {
                     any_speech = true;
                 }
             }
+            offset += VAD_FRAME_SAMPLES_16K;
+        }
+        if offset > 0 {
+            self.pending_16k.drain(..offset);
         }
         any_speech || self.last_speech
     }
