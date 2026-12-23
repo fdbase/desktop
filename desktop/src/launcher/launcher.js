@@ -111,6 +111,11 @@
       copy: "复制",
       copied: "已复制到剪贴板",
       localDiscovered: "发现本机服务",
+      localDefaultName: "本机工作台",
+      localRunningSub: "正在本机运行",
+      localSavedRunningSub: "本机运行中",
+      localSavedOfflineSub: "本机暂未启动",
+      remoteOfflineSub: "暂时无法连接",
       localReadyCount: "{n} 台就绪",
       localPortPrefix: "本机",
       enterAction: "进入",
@@ -398,6 +403,12 @@
       copy: "Copy",
       copied: "Copied to clipboard",
       localDiscovered: "Local Servers Found",
+      localDefaultName: "Local Workspace",
+      localRunningSub: "Running on this Mac",
+      localRunningSubGeneric: "Running locally",
+      localSavedRunningSub: "Running locally",
+      localSavedOfflineSub: "Not running",
+      remoteOfflineSub: "Currently unreachable",
       localReadyCount: "{n} ready",
       localPortPrefix: "Local",
       enterAction: "Enter",
@@ -1965,13 +1976,10 @@
 
     const right = document.createElement("span");
     right.className = "quick-local-right";
-    const tag = document.createElement("span");
-    tag.className = "mono-tag";
-    tag.textContent = "127.0.0.1:8080";
     const arrow = createSvgIcon("arrow-right", "sm quick-local-arrow");
-    right.appendChild(tag);
     right.appendChild(arrow);
 
+    localBtn.title = "http://127.0.0.1:8080";
     localBtn.appendChild(left);
     localBtn.appendChild(right);
     localBtn.addEventListener("click", () => {
@@ -1985,16 +1993,40 @@
     emptyGuideEl.appendChild(localBtn);
   }
 
-  // --- Minimal Tone UI v1.3 Instance Card Builders ---
+  // --- Minimal Tone UI v1.3 Instance Card Builders (Progressive Disclosure) ---
+
+  function isLoopbackUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+    } catch {
+      return false;
+    }
+  }
 
   function formatCleanHost(rawUrl) {
     try {
       const u = new URL(rawUrl);
-      const host = u.hostname === "127.0.0.1" || u.hostname === "[::1]" ? "localhost" : u.hostname;
-      return u.port ? `${host}:${u.port}` : host;
+      return u.hostname;
     } catch {
       return String(rawUrl || "").replace(/^https?:\/\//i, "");
     }
+  }
+
+  function resolveLocalDisplayName(rawBrand) {
+    const t = tr();
+    const trimmed = String(rawBrand || "").trim();
+    if (!trimmed || /^local\s+fdbase$/i.test(trimmed) || /^fdbase$/i.test(trimmed)) {
+      return t.localDefaultName;
+    }
+    return trimmed;
+  }
+
+  function resolveLocalRunningCopy(index, total) {
+    const t = tr();
+    const isMac = !cachedAppInfo || !cachedAppInfo.platform || cachedAppInfo.platform === "darwin";
+    const base = !isMac && t.localRunningSubGeneric ? t.localRunningSubGeneric : t.localRunningSub;
+    return total > 1 ? `${base} #${index + 1}` : base;
   }
 
   function createSvgEl(tag, attrs) {
@@ -2138,9 +2170,14 @@
       const titleLine = document.createElement("span");
       titleLine.className = "row-title-line";
 
+      const isLocalSrv = isLoopbackUrl(srv.url);
       const title = document.createElement("span");
       title.className = "row-title";
-      title.textContent = displayServerTitle(srv);
+      const rawTitle = displayServerTitle(srv);
+      title.textContent =
+        isLocalSrv && (!srv.alias && (/^(127\.0\.0\.1|localhost)/i.test(rawTitle) || /^local\s+fdbase$/i.test(rawTitle)))
+          ? t.localDefaultName
+          : rawTitle;
       titleLine.appendChild(title);
 
       if (isActive) {
@@ -2160,9 +2197,13 @@
       }
 
       const subLine = document.createElement("span");
-      subLine.className = live && !live.reachable ? "instance-sub is-offline tabular" : "instance-sub tabular";
-      subLine.textContent =
-        live && !live.reachable ? `${formatCleanHost(srv.url)} — ${t.statusOffline}` : formatCleanHost(srv.url);
+      const isOffline = Boolean(live && !live.reachable);
+      subLine.className = isOffline ? "instance-sub is-offline" : "instance-sub";
+      if (isLocalSrv) {
+        subLine.textContent = isOffline ? t.localSavedOfflineSub : t.localSavedRunningSub;
+      } else {
+        subLine.textContent = isOffline ? t.remoteOfflineSub : formatCleanHost(srv.url);
+      }
 
       copyCol.appendChild(titleLine);
       copyCol.appendChild(subLine);
@@ -2557,11 +2598,11 @@
 
         const title = document.createElement("span");
         title.className = "row-title";
-        title.textContent = cand.brandName || "Local FDBase";
+        title.textContent = resolveLocalDisplayName(cand.brandName);
 
         const sub = document.createElement("span");
-        sub.className = "instance-sub tabular";
-        sub.textContent = formatCleanHost(cand.url);
+        sub.className = "instance-sub";
+        sub.textContent = resolveLocalRunningCopy(idx, unsavedLocals.length);
 
         copyCol.appendChild(title);
         copyCol.appendChild(sub);

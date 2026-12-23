@@ -1828,7 +1828,6 @@ kbd {
 }
 
 .instance-sub {
-  font-family: var(--tone-font-mono);
   font-size: 12px;
   line-height: 1.35;
   color: var(--tone-ink-muted);
