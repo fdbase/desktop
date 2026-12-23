@@ -814,7 +814,8 @@ kbd {
 
 .tone-seg-track {
   position: relative;
-  display: inline-flex;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
   padding: 3px;
   border-radius: var(--tone-radius-pill, 9999px);
@@ -841,6 +842,7 @@ kbd {
 .tone-seg-item {
   position: relative;
   z-index: 1;
+  width: 100%;
   height: 28px;
   padding: 0 12px;
   border: 0;
@@ -851,6 +853,24 @@ kbd {
   font-weight: 500;
   box-shadow: none;
   transition: color 140ms var(--ease-out);
+}
+
+.seg-label-grid {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.seg-label-sizer {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+}
+
+.seg-label-text {
+  grid-area: 1 / 1;
 }
 
 .tone-seg-item:hover:not(:disabled) {
@@ -1165,11 +1185,14 @@ kbd {
   color: var(--tone-danger-ink);
 }
 
-/* Quiet Borderless Hairline Card Footer (zero nested boxes) */
+/* Quiet Borderless Hairline Card Footer (zero nested boxes, locked 36px slot height) */
 .connect-card-foot {
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px solid var(--tone-border);
+  height: 51px;
+  display: flex;
+  align-items: center;
 }
 
 .quick-local-btn {
@@ -1232,9 +1255,22 @@ kbd {
 
 .pair-foot-hint {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
   color: var(--tone-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pair-foot-hint .svg-icon {
+  color: var(--tone-ink-faint);
+  flex-shrink: 0;
 }
 
 /* --- Authentic Tone UI Inline Alert Surface (Zero Left Stripe, Zero Nested Card Bloat) --- */

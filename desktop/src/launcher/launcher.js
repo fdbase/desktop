@@ -54,7 +54,7 @@
       ritualStep0: "校验服务与 TLS 安全通道",
       ritualStep1: "同步工作台版本与能力",
       ritualStep2: "载入独立安全会话",
-      pairFootHint: "向管理员获取 fdb://pair 链接，粘贴后即可完成证书钉扎与登录",
+      pairFootHint: "向管理员获取 fdb://pair 链接，粘贴即可完成配对",
       errInvalidPairLink: "请输入以 fdb://pair 开头的有效配对链接",
       quickLocalLabel: "连接本机开发服务",
       switching: "正在切换…",
@@ -338,7 +338,7 @@
       ritualStep0: "Verifying endpoint & TLS channel",
       ritualStep1: "Checking workspace version & capabilities",
       ritualStep2: "Loading isolated secure session",
-      pairFootHint: "Paste an admin fdb://pair link to pin the server certificate and sign in.",
+      pairFootHint: "Paste an admin fdb://pair link to trust and sign in",
       errInvalidPairLink: "Enter a valid pairing link starting with fdb://pair",
       quickLocalLabel: "Connect local dev server",
       switching: "Switching…",
@@ -1485,13 +1485,25 @@
     }
   }
 
+  function setSegButtonLabel(btn, text) {
+    if (!btn) return;
+    const sizer = btn.querySelector(".seg-label-sizer");
+    const label = btn.querySelector(".seg-label-text");
+    if (sizer && label) {
+      sizer.textContent = text;
+      label.textContent = text;
+    } else {
+      btn.textContent = text;
+    }
+  }
+
   function applyStaticLocale() {
     const t = tr();
     document.documentElement.lang = currentLocale === "zh" ? "zh-CN" : "en";
     document.getElementById("launcher-title").textContent = t.launcherTitle;
     if (modeSegEl) modeSegEl.setAttribute("aria-label", t.launcherModeAria);
-    if (modeUrlBtn) modeUrlBtn.textContent = t.launcherModeServer;
-    if (modePairBtn) modePairBtn.textContent = t.launcherModePair;
+    setSegButtonLabel(modeUrlBtn, t.launcherModeServer);
+    setSegButtonLabel(modePairBtn, t.launcherModePair);
     if (urlClearBtn) urlClearBtn.setAttribute("aria-label", t.clearAction);
     setLauncherMode(launcherMode);
     document.getElementById("pair-title").textContent = t.pairTitle;
@@ -1899,15 +1911,6 @@
     const t = tr();
     emptyGuideEl.textContent = "";
 
-    if (launcherMode === "pair") {
-      emptyGuideEl.classList.remove("hidden");
-      const hint = document.createElement("p");
-      hint.className = "pair-foot-hint";
-      hint.textContent = t.pairFootHint;
-      emptyGuideEl.appendChild(hint);
-      return;
-    }
-
     const hasLocal = !localSection.classList.contains("hidden");
     if (savedServers.length > 0 || hasLocal) {
       emptyGuideEl.classList.add("hidden");
@@ -1915,6 +1918,17 @@
     }
 
     emptyGuideEl.classList.remove("hidden");
+
+    if (launcherMode === "pair") {
+      const hint = document.createElement("p");
+      hint.className = "pair-foot-hint";
+      hint.appendChild(createSvgIcon("shield", "sm"));
+      const txt = document.createElement("span");
+      txt.textContent = t.pairFootHint;
+      hint.appendChild(txt);
+      emptyGuideEl.appendChild(hint);
+      return;
+    }
     const localBtn = document.createElement("button");
     localBtn.type = "button";
     localBtn.className = "quick-local-btn";
