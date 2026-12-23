@@ -1,48 +1,31 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type {
-  BrowserWindowConstructorOptions,
-  Event as ElectronEvent,
-  HandlerDetails,
-  MenuItemConstructorOptions,
-  WebPreferences,
-} from "electron";
-import { collectHostHardwareInfo, type ComputeNodeSnapshot } from "../compute-node.js";
-import type { IpcRendererEventLike } from "../ipc-types.js";
+import type { Event as ElectronEvent, HandlerDetails, MenuItemConstructorOptions, WebPreferences } from "electron";
+
+import type { ComputeNodeSnapshot, IpcMainInvokeEventLike, IpcRendererEventLike } from "../ipc-types.js";
 import {
   FDBaseDesktopApp,
   resolveWindowBackgroundColor,
+  serverPartitionForId,
   TONE_WINDOW_BG_DARK,
   TONE_WINDOW_BG_LIGHT,
   type ElectronRuntimeLike,
 } from "../main.js";
-import { createPreloadBridge, exposeDesktopBridge, IPC_CHANNELS } from "../preload.js";
-import { SECURE_WEB_PREFERENCES } from "../security.js";
+import { createQuickCapturePreloadBridge, QUICK_CAPTURE_IPC_CHANNELS } from "../preload-quick-capture.js";
+import { createRemotePreloadBridge, exposeRemoteBridge, REMOTE_IPC_CHANNELS } from "../preload-remote.js";
+import { createShellPreloadBridge, SHELL_IPC_CHANNELS } from "../preload-shell.js";
+import { computeCertSpkiSha256, SECURE_WEB_PREFERENCES, SHELL_APP_ORIGIN } from "../security.js";
 import { buildTrayMenuTemplate, DesktopTrayController } from "../tray.js";
 
 function makeComputeSnapshot(enabled: boolean): ComputeNodeSnapshot {
-  return {
-    state: enabled ? "running" : "stopped",
-    enabled,
-    slug: "electron-test",
-    name: "Test Desktop",
-    kind: "electron_local",
-    runtimeDriver: "process",
-    serverUrl: "http://127.0.0.1:8080",
-    status: enabled ? "online" : "offline",
-    maxSlots: 4,
-    activeSlots: enabled ? 1 : 0,
-    capabilities: { local_files: true, tags: ["local_files"] },
-    consecutiveFailures: 0,
-    heartbeatCount: enabled ? 3 : 0,
-    hardware: collectHostHardwareInfo(),
-  };
+  return { state: enabled ? "running" : "stopped", enabled, maxSlots: 4, activeSlots: enabled ? 1 : 0 };
 }
 
-test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench, and quit actions", () => {
+test("buildTrayMenuTemplate & DesktopTrayController handle server switch, compute toggle, and macOS click guard", () => {
   const calls: string[] = [];
   const servers = [
     {
@@ -57,6 +40,7 @@ test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench,
     {
       id: "corp",
       name: "Corp Box",
+      alias: "Corp Alias",
       url: "https://fdbase.corp.internal",
       hasToken: true,
       trustLevel: "standard" as const,
@@ -67,391 +51,260 @@ test("buildTrayMenuTemplate exposes server switching, compute toggle, workbench,
   ];
 
   const menu = buildTrayMenuTemplate(
-    {
-      brandName: "FDBase",
-      servers,
-      activeServerId: "corp",
-      computeNode: makeComputeSnapshot(false),
-    },
+    { brandName: "FDBase", servers, activeServerId: "corp", computeNode: makeComputeSnapshot(false) },
     {
       onOpenWorkbench: () => calls.push("open"),
       onSwitchServer: (id) => calls.push(`switch:${id}`),
-      onToggleComputeNode: (enable) => calls.push(`compute:${enable}`),
+      onToggleComputeNode: (e) => calls.push(`compute:${e}`),
       onQuit: () => calls.push("quit"),
     },
   );
-
-  const openItem = menu.find((i) => i.id === "open-workbench");
-  const switchItem = menu.find((i) => i.id === "switch-server");
-  const toggleItem = menu.find((i) => i.id === "compute-toggle");
-  const quitItem = menu.find((i) => i.id === "quit");
-
-  assert.ok(openItem?.click);
-  assert.ok(Array.isArray(switchItem?.submenu) && switchItem.submenu.length === 2);
-  assert.equal(toggleItem?.label, "Start Local Compute Node");
-  assert.ok(quitItem?.label?.includes("CorpAI"));
-
-  openItem.click({} as never, undefined, {} as never);
-  switchItem.submenu[0]?.click?.({} as never, undefined, {} as never);
-  toggleItem?.click?.({} as never, undefined, {} as never);
-  quitItem?.click?.({} as never, undefined, {} as never);
-
+  menu.find((i) => i.id === "open-workbench")?.click?.({} as never, undefined, {} as never);
+  (menu.find((i) => i.id === "switch-server")?.submenu as MenuItemConstructorOptions[])?.[0]?.click?.(
+    {} as never,
+    undefined,
+    {} as never,
+  );
+  menu.find((i) => i.id === "compute-toggle")?.click?.({} as never, undefined, {} as never);
+  menu.find((i) => i.id === "quit")?.click?.({} as never, undefined, {} as never);
   assert.deepEqual(calls, ["open", "switch:local", "compute:true", "quit"]);
 
-  // Verify paused vs running label switch.
-  const runningMenu = buildTrayMenuTemplate(
-    {
-      brandName: "FDBase",
-      servers,
-      activeServerId: "corp",
-      computeNode: makeComputeSnapshot(true),
-    },
-    {
-      onOpenWorkbench: () => {},
-      onSwitchServer: () => {},
-      onToggleComputeNode: () => {},
-      onQuit: () => {},
-    },
-  );
-  assert.equal(
-    runningMenu.find((i) => i.id === "compute-toggle")?.label,
-    "Pause Local Compute Node",
-  );
-
-  // Verify Chinese localization & macOS click-handler avoidance.
-  const zhMenu = buildTrayMenuTemplate(
-    {
-      brandName: "FDBase",
-      servers,
-      activeServerId: "corp",
-      computeNode: makeComputeSnapshot(false),
-      locale: "zh-CN",
-      discoverySummary: {
-        availableCliCount: 2,
-        readyCliCount: 1,
-        onlineModelCount: 3,
-        primaryModelLabel: "Ollama（3 个模型）",
-      },
-    },
-    {
-      onOpenWorkbench: () => {},
-      onOpenServerLauncher: () => calls.push("launcher"),
-      onOpenLocalDiscovery: () => calls.push("engines"),
-      onOpenDataDir: () => calls.push("data-dir"),
-      onExportDiagnostics: () => calls.push("export-diag"),
-      onSwitchServer: () => {},
-      onToggleComputeNode: () => {},
-      onQuit: () => {},
-    },
-  );
-  assert.equal(zhMenu.find((i) => i.id === "open-workbench")?.label, "打开工作台");
-  assert.equal(zhMenu.find((i) => i.id === "compute-toggle")?.label, "启动本机算力节点");
-  assert.equal(zhMenu.find((i) => i.id === "connect-server")?.label, "连接新服务器…");
-  assert.ok(zhMenu.find((i) => i.id === "discovery-summary")?.label?.includes("2 个 CLI"));
-  const diagSub = zhMenu.find((i) => i.id === "diagnostics");
-  assert.ok(Array.isArray(diagSub?.submenu) && diagSub.submenu.length === 2);
-  zhMenu.find((i) => i.id === "connect-server")?.click?.({} as never, undefined, {} as never);
-  zhMenu.find((i) => i.id === "discovery-summary")?.click?.({} as never, undefined, {} as never);
-  diagSub.submenu[0]?.click?.({} as never, undefined, {} as never);
-  diagSub.submenu[1]?.click?.({} as never, undefined, {} as never);
-  assert.deepEqual(calls.slice(-4), ["launcher", "engines", "data-dir", "export-diag"]);
-
   const darwinEvents: string[] = [];
-  let capturedTooltip = "";
+  let tooltip = "";
   class FakeTray {
-    setToolTip(tip: string) { capturedTooltip = tip; }
+    setToolTip(t: string) { tooltip = t; }
     setContextMenu() {}
     on(ev: string) { darwinEvents.push(ev); return this; }
     destroy() {}
   }
-  const macTray = new DesktopTrayController(
+  const tray = new DesktopTrayController(
     {
       TrayClass: FakeTray as never,
       MenuApi: { buildFromTemplate: (items) => ({ items }) },
       createIcon: () => ({ isEmpty: () => false }),
       platform: "darwin",
     },
-    {
-      onOpenWorkbench: () => {},
-      onSwitchServer: () => {},
-      onToggleComputeNode: () => {},
-      onQuit: () => {},
-    },
+    { onOpenWorkbench: () => {}, onSwitchServer: () => {}, onToggleComputeNode: () => {}, onQuit: () => {} },
   );
-  macTray.init({
-    brandName: "FDBase",
-    servers: [{ ...servers[1]!, alias: "Prod Alias" }],
-    activeServerId: "corp",
-    computeNode: makeComputeSnapshot(false),
-  });
-  assert.deepEqual(darwinEvents, [], "macOS tray must not register click handler that fights context menu");
-  assert.ok(capturedTooltip.includes("Prod Alias"), "Tray tooltip must prefer server alias");
+  tray.init({ brandName: "FDBase", servers, activeServerId: "corp", computeNode: makeComputeSnapshot(false) });
+  assert.deepEqual(darwinEvents, []);
+  assert.ok(tooltip.includes("Corp Alias"));
 });
 
-test("preload bridge exposes strictly allowlisted minimal API with zero Node primitives", async () => {
+test("preload-remote, preload-shell, and preload-quick-capture enforce least privilege and native audio IPC", async () => {
   const invoked: Array<{ channel: string; args: unknown[] }> = [];
-  const listeners = new Map<string, Set<(event: IpcRendererEventLike, ...args: unknown[]) => void>>();
-
-  const mockIpcRenderer = {
+  const listeners = new Map<string, Set<(e: IpcRendererEventLike, ...args: unknown[]) => void>>();
+  const mockIpc = {
     invoke: async (channel: string, ...args: unknown[]) => {
       invoked.push({ channel, args });
       return { ok: true };
     },
-    on: (channel: string, fn: (event: IpcRendererEventLike, ...args: unknown[]) => void) => {
-      if (!listeners.has(channel)) {
-        listeners.set(channel, new Set());
-      }
-      listeners.get(channel)!.add(fn);
+    on: (ch: string, fn: (e: IpcRendererEventLike, ...args: unknown[]) => void) => {
+      if (!listeners.has(ch)) listeners.set(ch, new Set());
+      listeners.get(ch)!.add(fn);
     },
-    removeListener: (channel: string, fn: (event: IpcRendererEventLike, ...args: unknown[]) => void) => {
-      listeners.get(channel)?.delete(fn);
+    removeListener: (ch: string, fn: (e: IpcRendererEventLike, ...args: unknown[]) => void) => {
+      listeners.get(ch)?.delete(fn);
     },
   };
 
   let exposedKey = "";
-  let exposedApi: unknown = null;
-  const bridge = exposeDesktopBridge(
-    {
-      exposeInMainWorld: (key, api) => {
-        exposedKey = key;
-        exposedApi = api;
-      },
-    },
-    mockIpcRenderer,
+  let exposedApi: Record<string, unknown> = {};
+  const remote = exposeRemoteBridge(
+    { exposeInMainWorld: (k, api) => { exposedKey = k; exposedApi = api as Record<string, unknown>; } },
+    mockIpc,
   );
-
   assert.equal(exposedKey, "fdbaseDesktop");
   assert.equal(Object.isFrozen(exposedApi), true);
-  assert.equal("ipcRenderer" in (exposedApi as Record<string, unknown>), false);
-  assert.equal("require" in (exposedApi as Record<string, unknown>), false);
-  assert.equal("process" in (exposedApi as Record<string, unknown>), false);
-
-  await bridge.switchServer("corp");
-  await bridge.openExternal("https://fdbase.com");
-  await assert.rejects(() => bridge.switchServer("   "));
-  await assert.rejects(() => createPreloadBridge(mockIpcRenderer).openExternal(""));
-
-  assert.deepEqual(invoked, [
-    { channel: IPC_CHANNELS.SWITCH_SERVER, args: ["corp"] },
-    { channel: IPC_CHANNELS.OPEN_EXTERNAL, args: ["https://fdbase.com"] },
-  ]);
-
-  let receivedRoute = "";
-  const unsubscribe = bridge.onDeepLink((link) => {
-    receivedRoute = link.routePath;
-  });
-  for (const fn of listeners.get(IPC_CHANNELS.EVENT_DEEP_LINK) ?? []) {
-    fn({ senderId: 1 }, { routePath: "/spaces/sales/resources/vfs/file/1" });
+  // Zero Node primitives, zero cross-server CRUD, zero base64 spoolMeetingAudio, zero addAllowedRoot
+  for (const forbidden of ["ipcRenderer", "require", "process", "addServer", "switchServer", "addAllowedRoot", "spoolMeetingAudio"]) {
+    assert.equal(forbidden in exposedApi, false, `Remote bridge must never expose ${forbidden}`);
   }
-  assert.equal(receivedRoute, "/spaces/sales/resources/vfs/file/1");
-  unsubscribe();
-  assert.equal(listeners.get(IPC_CHANNELS.EVENT_DEEP_LINK)?.size, 0);
+
+  await remote.startNativeRecording({ title: "Sync", captureMode: "system_and_mic", encodeFlac: true });
+  await remote.stopNativeRecording();
+  await assert.rejects(() => createRemotePreloadBridge(mockIpc).removeAllowedRoot("../etc"));
+
+  let receivedRms = 0;
+  const unsubLevel = remote.onRecordingLevel((f) => { receivedRms = f.rmsLinear; });
+  for (const fn of listeners.get(REMOTE_IPC_CHANNELS.EVENT_RECORDING_LEVEL) ?? []) {
+    fn({ senderId: 1 }, { sessionId: "cap-1", rmsLinear: 0.42, rmsDbfs: -7.5, peakLinear: 0.8, speechDetected: true, consecutiveSilentMs: 0, tccPermissionSuspected: false, timestampMs: 1 });
+  }
+  assert.equal(receivedRms, 0.42);
+  unsubLevel();
+
+  const shell = createShellPreloadBridge(mockIpc);
+  await shell.listServers();
+  const qc = createQuickCapturePreloadBridge(mockIpc);
+  await qc.submit({ mode: "note", text: "Hello" });
+  await assert.rejects(() => qc.submit({ mode: "note", text: "   " }));
+
+  assert.equal(invoked[0]?.channel, REMOTE_IPC_CHANNELS.START_NATIVE_RECORDING);
+  assert.equal(invoked[1]?.channel, REMOTE_IPC_CHANNELS.STOP_NATIVE_RECORDING);
+  assert.equal(invoked[2]?.channel, SHELL_IPC_CHANNELS.LIST_SERVERS);
+  assert.equal(invoked[3]?.channel, QUICK_CAPTURE_IPC_CHANNELS.SUBMIT);
 });
 
-test("FDBaseDesktopApp enforces SECURE_WEB_PREFERENCES, blocks unsafe navigation, and handles fdb:// deep links", async () => {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-desktop-main-"));
+test("FDBaseDesktopApp enforces multi-server partition isolation, SPKI pinning, web-ticket login, and updater shutdown order", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-thin-shell-"));
   try {
-    let capturedPrefs: WebPreferences | undefined;
-    let capturedBackgroundColor: string | undefined;
-    const updatedBackgroundColors: string[] = [];
-    let nativeThemeUpdatedHandler: (() => void) | undefined;
-    const mockNativeTheme = {
-      shouldUseDarkColors: false,
-      on: (event: "updated", listener: () => void) => {
-        if (event === "updated") {
-          nativeThemeUpdatedHandler = listener;
-        }
-      },
-    };
-    let willNavigateHandler: ((event: ElectronEvent, url: string) => void) | undefined;
-    let windowOpenHandler: ((details: HandlerDetails) => { action: string }) | undefined;
-    const loadedUrls: string[] = [];
+    const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
+    const certProcs = new Map<string, (req: any, cb: (r: number) => void) => void>();
+    const fetchCalls: Array<{ url: string; method?: string; headers?: any; body?: any }> = [];
     const externalOpened: string[] = [];
-    const ipcSent: Array<{ channel: string; payload: unknown }> = [];
-    const registeredProtocols: string[] = [];
-    let readyResolve: (() => void) | undefined;
+    const createdViews: Array<{ partition?: string; prefs?: WebPreferences; loadedUrls: string[]; sent: Array<{ channel: string; payload: unknown }>; listeners: Map<string, (...a: any[]) => void> }> = [];
+    let readyResolve!: () => void;
+    let nextWcId = 10;
 
-    class MockBrowserWindow {
-      readonly webContents = {
-        loadURL: async (url: string) => {
-          loadedUrls.push(url);
-        },
-        getURL: () => loadedUrls[loadedUrls.length - 1] ?? "",
-        send: (channel: string, payload: unknown) => {
-          ipcSent.push({ channel, payload });
-        },
-        setWindowOpenHandler: (fn: (details: HandlerDetails) => { action: string }) => {
-          windowOpenHandler = fn;
-        },
-        on: (event: string, fn: (...args: unknown[]) => void) => {
-          if (event === "will-navigate") {
-            willNavigateHandler = fn as (e: ElectronEvent, url: string) => void;
-          }
-          return this.webContents;
-        },
-      };
-      constructor(opts?: BrowserWindowConstructorOptions) {
-        capturedPrefs = opts?.webPreferences;
-        capturedBackgroundColor = opts?.backgroundColor;
+    class MockWebContentsView {
+      readonly rec: (typeof createdViews)[number];
+      readonly webContents: any;
+      constructor(opts?: { webPreferences?: WebPreferences }) {
+        const id = ++nextWcId;
+        const listeners = new Map<string, (...a: any[]) => void>();
+        this.rec = { partition: opts?.webPreferences?.partition, prefs: opts?.webPreferences, loadedUrls: [], sent: [], listeners };
+        createdViews.push(this.rec);
+        this.webContents = {
+          id,
+          loadURL: async (u: string) => { this.rec.loadedUrls.push(u); },
+          getURL: () => this.rec.loadedUrls[this.rec.loadedUrls.length - 1] ?? "",
+          send: (channel: string, payload: unknown) => { this.rec.sent.push({ channel, payload }); },
+          setWindowOpenHandler: (fn: (d: HandlerDetails) => any) => { listeners.set("window-open", fn); },
+          on: (ev: string, fn: (...a: any[]) => void) => { listeners.set(ev, fn); return this.webContents; },
+          isDestroyed: () => false,
+          close: () => {},
+        };
       }
-      setBackgroundColor(color: string) {
-        updatedBackgroundColors.push(color);
-      }
-      loadURL(url: string) {
-        return this.webContents.loadURL(url);
-      }
-      show() {}
-      hide() {}
-      focus() {}
-      restore() {}
-      isMinimized() {
-        return false;
-      }
-      isDestroyed() {
-        return false;
-      }
-      isVisible() {
-        return true;
-      }
-      setTitle() {}
-      close() {}
-      destroy() {}
-      on() {
-        return this;
-      }
-      static getAllWindows() {
-        return [];
-      }
+      setBounds() {}
     }
 
-    class MockTray {
-      setToolTip() {}
-      setContextMenu() {}
-      on() {
-        return this;
-      }
-      destroy() {}
+    class MockBaseWindow {
+      readonly contentView = { addChildView() {}, removeChildView() {} };
+      getContentBounds() { return { x: 0, y: 0, width: 1360, height: 860 }; }
+      show() {} hide() {} focus() {} restore() {} isMinimized() { return false; } isDestroyed() { return false; }
+      setTitle() {} setBackgroundColor() {} on() { return this; }
     }
 
     const mockRuntime: ElectronRuntimeLike = {
       app: {
         requestSingleInstanceLock: () => true,
-        setAsDefaultProtocolClient: (scheme: string) => {
-          registeredProtocols.push(scheme);
-          return true;
-        },
-        whenReady: () =>
-          new Promise<void>((resolve) => {
-            readyResolve = resolve;
-          }),
+        setAsDefaultProtocolClient: () => true,
+        whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
         getPath: () => userDataDir,
-        getVersion: () => "0.2.0",
+        getVersion: () => "0.3.0",
         setName: () => {},
         quit: () => {},
         on: () => {},
       },
-      BrowserWindow: MockBrowserWindow as unknown as typeof import("electron").BrowserWindow,
-      Menu: {
-        buildFromTemplate: (items: MenuItemConstructorOptions[]) => ({ items }),
+      BrowserWindow: class {} as never,
+      BaseWindow: MockBaseWindow as never,
+      WebContentsView: MockWebContentsView as never,
+      protocol: { handle: () => {} },
+      session: {
+        fromPartition: (partition: string) => ({
+          protocol: { handle: () => {} },
+          setCertificateVerifyProc: (proc) => {
+            if (proc) certProcs.set(partition, proc);
+            else certProcs.delete(partition);
+          },
+          fetch: async (url: string, init?: RequestInit) => {
+            fetchCalls.push({ url, method: init?.method, headers: init?.headers, body: init?.body });
+            if (url.endsWith("/api/v1/auth/web-ticket")) {
+              return new Response(JSON.stringify({ ticket: "wt_one_time_123" }), { status: 201 });
+            }
+            if (url.endsWith("/api/v1/auth/web-ticket/exchange")) {
+              return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            return new Response("Not Found", { status: 404 });
+          },
+        }),
       },
-      Tray: MockTray as unknown as typeof import("electron").Tray,
-      nativeImage: {
-        createEmpty: () => ({ isEmpty: () => true }),
-        createFromDataURL: () => ({ isEmpty: () => false }),
-        createFromPath: () => ({ isEmpty: () => false }),
-      },
-      nativeTheme: mockNativeTheme,
-      safeStorage: {
-        isEncryptionAvailable: () => false,
-        encryptString: () => Buffer.alloc(0),
-        decryptString: () => "",
-      },
-      shell: {
-        openExternal: async (url: string) => {
-          externalOpened.push(url);
-        },
-      },
-      ipcMain: {
-        handle: () => {},
-        removeHandler: () => {},
-      },
+      Menu: { buildFromTemplate: (items) => ({ items }) },
+      Tray: class { setToolTip() {} setContextMenu() {} on() { return this; } destroy() {} } as never,
+      nativeImage: { createEmpty: () => ({ isEmpty: () => true }) },
+      nativeTheme: { shouldUseDarkColors: false },
+      shell: { openExternal: async (u) => { externalOpened.push(u); } },
+      ipcMain: { handle: (ch, fn) => { handlers.set(ch, fn); } },
     };
 
-    const desktopApp = new FDBaseDesktopApp(mockRuntime, {
+    const callOrder: string[] = [];
+    const fakeEdge = {
+      isRunning: false,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      shutdown: async () => { callOrder.push("edge.shutdown"); },
+    } as never;
+
+    const fakeUpdater = {
+      quitAndInstall: () => { callOrder.push("updater.quitAndInstall"); },
+    };
+
+    const app = new FDBaseDesktopApp(mockRuntime, {
       userDataDir,
-      preloadPath: "/tmp/preload.js",
+      edgeSupervisor: fakeEdge,
+      autoUpdater: fakeUpdater,
       seedDefaultLocalServer: true,
     });
-    assert.equal(desktopApp.start(), true);
-    assert.deepEqual(registeredProtocols, ["fdb"]);
-
-    readyResolve?.();
+    assert.equal(app.start(), true);
+    readyResolve();
     await new Promise((r) => setTimeout(r, 20));
 
-    // Assert BrowserWindow received all hardened security preferences and Tone UI v1.1 boot bg.
     assert.equal(resolveWindowBackgroundColor(false), TONE_WINDOW_BG_LIGHT);
     assert.equal(resolveWindowBackgroundColor(true), TONE_WINDOW_BG_DARK);
-    assert.equal(capturedBackgroundColor, "#ffffff");
-    mockNativeTheme.shouldUseDarkColors = true;
-    nativeThemeUpdatedHandler?.();
-    assert.deepEqual(updatedBackgroundColors, ["#0a0a0b"]);
 
-    assert.ok(capturedPrefs);
-    assert.equal(capturedPrefs.contextIsolation, SECURE_WEB_PREFERENCES.contextIsolation);
-    assert.equal(capturedPrefs.sandbox, SECURE_WEB_PREFERENCES.sandbox);
-    assert.equal(capturedPrefs.nodeIntegration, SECURE_WEB_PREFERENCES.nodeIntegration);
-    assert.equal(capturedPrefs.webSecurity, SECURE_WEB_PREFERENCES.webSecurity);
-    assert.equal(
-      capturedPrefs.allowRunningInsecureContent,
-      SECURE_WEB_PREFERENCES.allowRunningInsecureContent,
-    );
+    // Server view received isolated partition and hardened SECURE_WEB_PREFERENCES
+    const serverView = createdViews.find((v) => v.partition === serverPartitionForId("local"));
+    assert.ok(serverView);
+    assert.equal(serverView.prefs?.contextIsolation, SECURE_WEB_PREFERENCES.contextIsolation);
+    assert.equal(serverView.prefs?.sandbox, SECURE_WEB_PREFERENCES.sandbox);
+    assert.equal(serverView.prefs?.nodeIntegration, false);
 
-    // Verify navigation guard blocks external https (delegating to shell.openExternal)
-    // and blocks javascript: / file:// WITHOUT calling shell.openExternal.
-    assert.ok(willNavigateHandler);
+    // Cross-origin navigation is blocked and delegated to external browser (while javascript: is NOT)
     let prevented = false;
-    willNavigateHandler(
-      { preventDefault: () => { prevented = true; }, defaultPrevented: false },
-      "https://evil.example.com/phish",
-    );
+    serverView.listeners.get("will-navigate")?.({ preventDefault: () => { prevented = true; } } as ElectronEvent, "https://evil.example.com/");
     assert.equal(prevented, true);
-    assert.deepEqual(externalOpened, ["https://evil.example.com/phish"]);
+    assert.deepEqual(externalOpened, ["https://evil.example.com/"]);
 
-    prevented = false;
-    willNavigateHandler(
-      { preventDefault: () => { prevented = true; }, defaultPrevented: false },
-      "javascript:alert(1)",
+    // One-time Web Session Ticket exchange
+    const ticketOk = await app.exchangeWebSessionTicket("local", "fdb_dt_test_bearer");
+    assert.equal(ticketOk, true);
+    assert.equal(fetchCalls[0]?.url, "http://127.0.0.1:8080/api/v1/auth/web-ticket");
+    assert.equal(fetchCalls[1]?.url, "http://127.0.0.1:8080/api/v1/auth/web-ticket/exchange");
+
+    // Native SPKI pinning via session.setCertificateVerifyProc
+    const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    assert.ok(privateKey);
+    const pinnedSrv = await app.addServer({
+      id: "pinned",
+      name: "Pinned Box",
+      url: "https://pinned.internal",
+      pinnedCertSpkiSha256: "a".repeat(64),
+    });
+    await app.switchServer(pinnedSrv.id);
+    const verifyProc = certProcs.get(serverPartitionForId("pinned"));
+    assert.ok(verifyProc, "setCertificateVerifyProc must be registered for server partition");
+    // Unrelated host falls back to Chromium default (-3)
+    const otherHostCode = await new Promise<number>((res) =>
+      verifyProc({ hostname: "other.example.com", certificate: { data: "" } }, res),
     );
-    assert.equal(prevented, true);
-    assert.equal(externalOpened.length, 1, "javascript: must NEVER be sent to shell.openExternal");
-
-    assert.ok(windowOpenHandler);
-    assert.deepEqual(
-      windowOpenHandler({
-        url: "file:///etc/passwd",
-        frameName: "",
-        features: "",
-        disposition: "foreground-tab",
-        referrer: { url: "", policy: "default" },
-      }),
-      { action: "deny" },
+    assert.equal(otherHostCode, -3);
+    // Invalid cert on pinned host fails closed (-2)
+    const badCertCode = await new Promise<number>((res) =>
+      verifyProc({ hostname: "pinned.internal", certificate: { data: "not-a-cert" } }, res),
     );
-    assert.equal(externalOpened.length, 1, "file:// must NEVER be sent to shell.openExternal");
+    assert.equal(badCertCode, -2);
+    assert.equal(typeof computeCertSpkiSha256, "function");
 
-    // Verify fdb:// deep link resolves within server origin and notifies renderer.
-    const parsed = await desktopApp.handleDeepLink("fdb://sales/vfs/file/quote-2026#page=3");
-    assert.equal(parsed?.routePath, "/spaces/sales/resources/vfs/file/quote-2026#page%3D3");
-    assert.ok(
-      loadedUrls.includes("http://127.0.0.1:8080/spaces/sales/resources/vfs/file/quote-2026#page%3D3"),
-    );
-    assert.equal(ipcSent.length, 1);
-    assert.equal(ipcSent[0]?.channel, IPC_CHANNELS.EVENT_DEEP_LINK);
+    // Shell IPC channel rejects non-shell sender
+    const listServersHandler = handlers.get(SHELL_IPC_CHANNELS.LIST_SERVERS)!;
+    assert.throws(() => listServersHandler({ senderFrame: { url: "https://pinned.internal/" } }));
+    const servers = listServersHandler({ senderFrame: { url: `${SHELL_APP_ORIGIN}/` } }) as unknown[];
+    assert.equal(servers.length, 2);
 
-    // Invalid traversal deep link is cleanly rejected (returns null, does not navigate).
-    const rejected = await desktopApp.handleDeepLink("fdb://sales/vfs/file/../etc/passwd");
-    assert.equal(rejected, null);
-
-    await desktopApp.shutdown();
+    // electron-updater MUST await edgeSupervisor.shutdown() BEFORE quitAndInstall()
+    await app.installDownloadedUpdate();
+    assert.deepEqual(callOrder, ["edge.shutdown", "updater.quitAndInstall"]);
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }

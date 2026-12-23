@@ -1,49 +1,23 @@
 /**
  * Sandboxed preload script exclusively attached to the floating Quick Capture
- * spotlight window (`fdb-app://shell/quick-capture.html`). Compiled as standalone
- * CommonJS (`dist/preload-quick-capture.cjs`) with ZERO local runtime `require()`
- * calls so Electron `sandbox: true` loads it synchronously without ESM failures.
+ * spotlight window (`fdb-app://shell/quick-capture.html`).
  */
-import type { ContextBridgeLike, IpcRendererLike } from "./ipc-types.js";
-
-export type QuickCaptureMode = "note" | "agent" | "task";
-export type QuickCaptureThemeSource = "system" | "light" | "dark";
-
-export interface QuickCaptureContext {
-  readonly serverName: string;
-  readonly serverOrigin: string;
-  readonly themeSource: QuickCaptureThemeSource;
-  readonly shouldUseDarkColors: boolean;
-  readonly locale: string;
-  readonly hasClipboardText: boolean;
-  readonly hasClipboardImage: boolean;
-}
-
-export interface QuickCaptureClipboard {
-  readonly text?: string;
-  readonly imageDataUrl?: string;
-}
-
-export interface QuickCaptureSubmitInput {
-  readonly mode: QuickCaptureMode;
-  readonly text: string;
-  readonly title?: string;
-  readonly spaceSlug?: string;
-  readonly includeImage?: boolean;
-}
-
-export interface QuickCaptureSubmitResult {
-  readonly ok: boolean;
-  readonly message?: string;
-  readonly error?: string;
-}
+import type {
+  ContextBridgeLike,
+  IpcRendererLike,
+  QuickCaptureClipboardIPC,
+  QuickCaptureContextIPC,
+  QuickCaptureMode,
+  QuickCaptureSubmitInput,
+  QuickCaptureSubmitResult,
+} from "./ipc-types.js";
 
 export interface FDBaseQuickCaptureBridge {
-  readonly getContext: () => Promise<QuickCaptureContext>;
-  readonly readClipboard: () => Promise<QuickCaptureClipboard>;
+  readonly getContext: () => Promise<QuickCaptureContextIPC>;
+  readonly readClipboard: () => Promise<QuickCaptureClipboardIPC>;
   readonly submit: (input: QuickCaptureSubmitInput) => Promise<QuickCaptureSubmitResult>;
   readonly hide: () => Promise<boolean>;
-  readonly onOpen: (listener: (ctx: QuickCaptureContext) => void) => () => void;
+  readonly onOpen: (listener: (ctx: QuickCaptureContextIPC) => void) => () => void;
 }
 
 export const QUICK_CAPTURE_IPC_CHANNELS = Object.freeze({
@@ -66,62 +40,40 @@ function sanitizeSubmitInput(raw: unknown): QuickCaptureSubmitInput {
     throw new Error('mode must be "note", "agent", or "task"');
   }
   const text = obj["text"];
-  if (typeof text !== "string") {
-    throw new Error("text must be a string");
-  }
+  if (typeof text !== "string") throw new Error("text must be a string");
   const includeImage = Boolean(obj["includeImage"]);
-  if (!text.trim() && !includeImage) {
-    throw new Error("text or clipboard image is required");
-  }
-  const title = typeof obj["title"] === "string" && obj["title"].trim() ? obj["title"].trim() : undefined;
-  const spaceSlug =
-    typeof obj["spaceSlug"] === "string" && obj["spaceSlug"].trim() ? obj["spaceSlug"].trim() : undefined;
+  if (!text.trim() && !includeImage) throw new Error("text or clipboard image is required");
 
   return {
     mode: mode as QuickCaptureMode,
     text,
-    ...(title ? { title } : {}),
-    ...(spaceSlug ? { spaceSlug } : {}),
+    ...(typeof obj["title"] === "string" && obj["title"].trim() ? { title: obj["title"].trim() } : {}),
+    ...(typeof obj["spaceSlug"] === "string" && obj["spaceSlug"].trim() ? { spaceSlug: obj["spaceSlug"].trim() } : {}),
     ...(includeImage ? { includeImage: true } : {}),
   };
 }
 
-export function createQuickCapturePreloadBridge(
-  ipcRenderer: IpcRendererLike,
-): FDBaseQuickCaptureBridge {
+export function createQuickCapturePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseQuickCaptureBridge {
   return Object.freeze({
-    getContext: () =>
-      ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.GET_CONTEXT) as Promise<QuickCaptureContext>,
-    readClipboard: () =>
-      ipcRenderer.invoke(
-        QUICK_CAPTURE_IPC_CHANNELS.READ_CLIPBOARD,
-      ) as Promise<QuickCaptureClipboard>,
+    getContext: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.GET_CONTEXT) as Promise<QuickCaptureContextIPC>,
+    readClipboard: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.READ_CLIPBOARD) as Promise<QuickCaptureClipboardIPC>,
     submit: (input: QuickCaptureSubmitInput) => {
-      let clean: QuickCaptureSubmitInput;
       try {
-        clean = sanitizeSubmitInput(input);
+        return ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.SUBMIT, sanitizeSubmitInput(input)) as Promise<QuickCaptureSubmitResult>;
       } catch (err) {
         return Promise.reject(err);
       }
-      return ipcRenderer.invoke(
-        QUICK_CAPTURE_IPC_CHANNELS.SUBMIT,
-        clean,
-      ) as Promise<QuickCaptureSubmitResult>;
     },
     hide: () => ipcRenderer.invoke(QUICK_CAPTURE_IPC_CHANNELS.HIDE) as Promise<boolean>,
-    onOpen: (listener: (ctx: QuickCaptureContext) => void) => {
-      if (typeof listener !== "function") {
-        return () => {};
-      }
-      const wrapped = (_event: unknown, payload: unknown) => {
+    onOpen: (listener: (ctx: QuickCaptureContextIPC) => void) => {
+      if (typeof listener !== "function") return () => {};
+      const wrapped = (_e: unknown, payload: unknown) => {
         if (payload && typeof payload === "object" && "serverName" in payload) {
-          listener(payload as QuickCaptureContext);
+          listener(payload as QuickCaptureContextIPC);
         }
       };
       ipcRenderer.on(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, wrapped);
-      return () => {
-        ipcRenderer.removeListener(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, wrapped);
-      };
+      return () => ipcRenderer.removeListener(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, wrapped);
     },
   });
 }
@@ -135,18 +87,7 @@ export function exposeQuickCaptureBridge(
   return bridge;
 }
 
-function bootstrapQuickCapturePreloadIfInElectron(): void {
-  if (
-    typeof process !== "undefined" &&
-    Boolean(process.versions && "electron" in process.versions) &&
-    typeof require === "function"
-  ) {
-    const electron = require("electron") as {
-      contextBridge: ContextBridgeLike;
-      ipcRenderer: IpcRendererLike;
-    };
-    exposeQuickCaptureBridge(electron.contextBridge, electron.ipcRenderer);
-  }
+if (typeof process !== "undefined" && Boolean(process.versions && "electron" in process.versions) && typeof require === "function") {
+  const electron = require("electron") as { contextBridge: ContextBridgeLike; ipcRenderer: IpcRendererLike };
+  exposeQuickCaptureBridge(electron.contextBridge, electron.ipcRenderer);
 }
-
-bootstrapQuickCapturePreloadIfInElectron();

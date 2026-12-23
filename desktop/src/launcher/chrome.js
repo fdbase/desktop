@@ -11,7 +11,6 @@
   const computeBtn = document.getElementById("chrome-compute-btn");
   const computeDot = document.getElementById("chrome-compute-dot");
   const computeLabel = document.getElementById("chrome-compute-label");
-  const findBtn = document.getElementById("chrome-find-btn");
   const prefsBtn = document.getElementById("chrome-prefs-btn");
 
   function applyTheme(themeSource, shouldUseDark) {
@@ -38,7 +37,6 @@
     backBtn.title = isZh ? `后退 (${mod}[)` : `Back (${mod}[)`;
     fwdBtn.title = isZh ? `前进 (${mod}])` : `Forward (${mod}])`;
     reloadBtn.title = isZh ? `刷新 (${mod}R)` : `Reload (${mod}R)`;
-    findBtn.title = isZh ? `页内查找 (${mod}F)` : `Find in page (${mod}F)`;
     prefsBtn.title = isZh ? `偏好设置 (${mod},)` : `Preferences (${mod},)`;
 
     serverTitleEl.textContent = state.serverTitle || "FDBase";
@@ -91,7 +89,6 @@
   reloadBtn.addEventListener("click", (e) => sendAction(e.shiftKey ? "force-reload" : "reload"));
   serverBtn.addEventListener("click", () => sendAction("open-launcher"));
   computeBtn.addEventListener("click", () => sendAction("open-prefs"));
-  findBtn.addEventListener("click", () => sendAction("open-find"));
   prefsBtn.addEventListener("click", () => sendAction("open-prefs"));
 
   if (shellApi) {

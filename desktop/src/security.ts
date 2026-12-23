@@ -1,17 +1,10 @@
+import crypto from "node:crypto";
 import type { WebPreferences } from "electron";
 
-/**
- * Custom privileged scheme for the built-in FDBase Desktop launcher / pair / offline UI.
- */
 export const SHELL_APP_SCHEME = "fdb-app";
 export const SHELL_APP_HOST = "shell";
 export const SHELL_APP_ORIGIN = `${SHELL_APP_SCHEME}://${SHELL_APP_HOST}`;
 
-/**
- * Ironclad browser isolation policy for every FDBase Desktop BrowserWindow / WebContentsView.
- * Remote HTTP/HTTPS pages rendered inside the shell MUST NEVER gain Node.js
- * primitives, unsandboxed renderer access, or disabled webSecurity.
- */
 export const SECURE_WEB_PREFERENCES = Object.freeze({
   contextIsolation: true,
   sandbox: true,
@@ -24,653 +17,228 @@ export const SECURE_WEB_PREFERENCES = Object.freeze({
   navigateOnDragDrop: false,
 } as const);
 
-export type SecureWebPreferences = typeof SECURE_WEB_PREFERENCES;
-
-/**
- * Builds hardened WebPreferences with an optional preload script and optional session partition.
- * Security flags from SECURE_WEB_PREFERENCES are applied last so callers cannot
- * accidentally weaken isolation.
- */
-export interface ExtraWebPreferencesOptions {
-  readonly spellcheck?: boolean;
-  readonly backgroundThrottling?: boolean;
-  readonly v8CacheOptions?: "none" | "code" | "bypassHeatCheck" | "bypassHeatCheckAndEagerCompile";
-}
-
-export function buildSecureWebPreferences(
-  preloadPath?: string,
-  partition?: string,
-  extra?: ExtraWebPreferencesOptions,
-): WebPreferences {
-  const prefs: WebPreferences = {
+export function buildSecureWebPreferences(preloadPath?: string, partition?: string): WebPreferences {
+  return {
     ...(preloadPath ? { preload: preloadPath } : {}),
     ...(partition ? { partition } : {}),
-    ...(extra?.spellcheck !== undefined ? { spellcheck: extra.spellcheck } : {}),
-    ...(extra?.backgroundThrottling !== undefined
-      ? { backgroundThrottling: extra.backgroundThrottling }
-      : {}),
-    ...(extra?.v8CacheOptions ? { v8CacheOptions: extra.v8CacheOptions } : {}),
     ...SECURE_WEB_PREFERENCES,
   };
-  return prefs;
 }
 
 const ALLOWED_WEB_PROTOCOLS = new Set(["http:", "https:"]);
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
-/**
- * Checks whether a URL belongs strictly to the built-in privileged shell (`fdb-app://shell`).
- */
 export function isShellAppOrigin(rawUrl: string): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) {
-    return false;
-  }
-  let parsed: URL;
+  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
   try {
-    parsed = new URL(rawUrl);
+    const p = new URL(rawUrl);
+    return p.protocol === `${SHELL_APP_SCHEME}:` && p.hostname === SHELL_APP_HOST && !p.username && !p.password;
   } catch {
     return false;
   }
-  return (
-    parsed.protocol === `${SHELL_APP_SCHEME}:` &&
-    parsed.hostname === SHELL_APP_HOST &&
-    !parsed.username &&
-    !parsed.password
-  );
 }
 
-/**
- * Normalizes a configured FDBase server URL to its canonical origin (scheme + host + port).
- * Throws if the URL is invalid, non-HTTP(S), or contains embedded credentials.
- */
 export function normalizeServerOrigin(rawServerUrl: string): string {
   const trimmed = rawServerUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
-    throw new Error("Server URL must be a non-empty string without control characters");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid server URL: ${rawServerUrl}`);
-  }
-  if (!ALLOWED_WEB_PROTOCOLS.has(parsed.protocol)) {
-    throw new Error(`Unsupported server protocol "${parsed.protocol}"; only http: and https: are allowed`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Server URL must not contain embedded username or password credentials");
-  }
-  if (!parsed.hostname) {
-    throw new Error("Server URL must include a valid hostname");
-  }
-  return parsed.origin;
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) throw new Error("Server URL must be non-empty without control characters");
+  let p: URL;
+  try { p = new URL(trimmed); } catch { throw new Error(`Invalid server URL: ${rawServerUrl}`); }
+  if (!ALLOWED_WEB_PROTOCOLS.has(p.protocol)) throw new Error(`Unsupported protocol "${p.protocol}"`);
+  if (p.username || p.password) throw new Error("Server URL must not contain embedded credentials");
+  if (!p.hostname) throw new Error("Server URL must include a valid hostname");
+  return p.origin;
 }
 
-/**
- * Enforces strict same-origin navigation inside BrowserWindow / WebContentsView webContents.
- * Blocks javascript:, file:, data:, protocol downgrades, subdomain spoofing,
- * embedded credentials, and open redirects to non-whitelisted origins.
- */
 export function isAllowedNavigation(targetUrl: string, serverOrigin: string): boolean {
-  if (!targetUrl || !serverOrigin) {
-    return false;
-  }
-  if (CONTROL_CHAR_RE.test(targetUrl) || CONTROL_CHAR_RE.test(serverOrigin)) {
-    return false;
-  }
-  // Reject leading/trailing whitespace smuggling.
-  if (targetUrl !== targetUrl.trim()) {
-    return false;
-  }
-
-  let expectedOrigin: string;
+  if (!targetUrl || !serverOrigin || targetUrl !== targetUrl.trim()) return false;
+  if (CONTROL_CHAR_RE.test(targetUrl) || CONTROL_CHAR_RE.test(serverOrigin)) return false;
   try {
-    expectedOrigin = normalizeServerOrigin(serverOrigin);
+    const expected = normalizeServerOrigin(serverOrigin);
+    const target = new URL(targetUrl);
+    return ALLOWED_WEB_PROTOCOLS.has(target.protocol) && !target.username && !target.password && target.origin === expected;
   } catch {
     return false;
   }
-
-  let target: URL;
-  try {
-    target = new URL(targetUrl);
-  } catch {
-    return false;
-  }
-
-  if (!ALLOWED_WEB_PROTOCOLS.has(target.protocol)) {
-    return false;
-  }
-  if (target.username || target.password) {
-    return false;
-  }
-  return target.origin === expectedOrigin;
 }
 
-/**
- * Validates that a URL is safe to hand off to OS `shell.openExternal`.
- * Only clean http: and https: URLs without control characters or embedded
- * credentials are permitted.
- */
 export function isSafeExternalUrl(rawUrl: string): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) {
-    return false;
-  }
-  let parsed: URL;
+  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
   try {
-    parsed = new URL(rawUrl);
+    const p = new URL(rawUrl);
+    return ALLOWED_WEB_PROTOCOLS.has(p.protocol) && !p.username && !p.password && Boolean(p.hostname);
   } catch {
     return false;
   }
-  if (!ALLOWED_WEB_PROTOCOLS.has(parsed.protocol)) {
-    return false;
-  }
-  if (parsed.username || parsed.password || !parsed.hostname) {
-    return false;
-  }
-  return true;
 }
 
-// --- Global fdb:// Deep Link Parsing (aligned 1:1 with server/pkg/extsdk/uri.go) ---
+export function normalizeSpkiFingerprint(raw: string): string {
+  const t = raw.trim();
+  const s = t.toLowerCase().startsWith("sha256:") ? t.slice(7) : t;
+  if (/^[a-fA-F0-9:]+$/.test(s)) return s.replace(/:/g, "").toLowerCase();
+  try {
+    const buf = Buffer.from(s, "base64");
+    if (buf.length === 32) return buf.toString("hex");
+  } catch { /* fall through */ }
+  return s.toLowerCase();
+}
+
+export function computeCertSpkiSha256(certPemOrDer: string | Buffer): string {
+  const spkiDer = new crypto.X509Certificate(certPemOrDer).publicKey.export({ type: "spki", format: "der" });
+  return crypto.createHash("sha256").update(spkiDer).digest("hex");
+}
 
 export const FDB_URI_SCHEME = "fdb://";
 const MAX_FDB_URI_BYTES = 2048;
-
-const RE_SPACE_SEGMENT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const RE_BUILTIN_PROVIDER = /^[a-z][a-z0-9_-]{0,31}$/;
-const RE_EXT_PROVIDER = /^ext:[a-z][a-z0-9-]{0,46}[a-z0-9]$|^ext:[a-z]$/;
-const RE_KIND_SEGMENT = /^[a-z][a-z0-9_-]{0,31}$/;
-
-// Preserved verbatim (including `?`) to maintain 1:1 parity with server/pkg/extsdk/uri.go.
+const RE_SPACE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const RE_BUILTIN_PROV = /^[a-z][a-z0-9_-]{0,31}$/;
+const RE_EXT_PROV = /^ext:[a-z][a-z0-9-]{0,46}[a-z0-9]$|^ext:[a-z]$/;
+const RE_KIND = /^[a-z][a-z0-9_-]{0,31}$/;
 const DISALLOWED_URI_CHARS = new Set(["\\", "<", ">", '"', "'", ";", "`", "?"]);
-const DISALLOWED_PERCENT_SEQUENCES = [
-  "%2e",
-  "%2f",
-  "%5c",
-  "%00",
-  "%0a",
-  "%0d",
-  "%252e",
-  "%252f",
-  "%255c",
-];
-
-// Separate strict character & key rules for `fdb://pair?...` pre-router (ADR-04).
 const DISALLOWED_PAIR_CHARS = new Set(["\\", "<", ">", '"', "'", ";", "`"]);
-const FORBIDDEN_PAIR_QUERY_KEYS = new Set([
-  "token",
-  "api_token",
-  "apitoken",
-  "node_token",
-  "nodetoken",
-  "access_token",
-  "accesstoken",
-  "refresh_token",
-  "refreshtoken",
-  "secret",
-  "password",
-  "passwd",
-  "api_key",
-  "apikey",
-  "auth",
-  "authorization",
-  "key",
+const DISALLOWED_PCT = ["%2e", "%2f", "%5c", "%00", "%0a", "%0d", "%252e", "%252f", "%255c"];
+const FORBIDDEN_CRED_KEYS = new Set([
+  "token", "api_token", "apitoken", "node_token", "nodetoken", "access_token", "accesstoken",
+  "refresh_token", "refreshtoken", "secret", "password", "passwd", "api_key", "apikey", "auth", "authorization", "key",
 ]);
-const ALLOWED_PAIR_QUERY_KEYS = new Set(["origin", "code", "fp"]);
 const RE_PAIR_CODE = /^[A-Za-z0-9._-]{4,128}$/;
 const RE_PAIR_FP = /^(?:sha256:)?[A-Fa-f0-9:]{32,96}$|^[A-Za-z0-9+/_=-]{32,64}$/;
 
 export class FDBDeepLinkError extends Error {
   readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "FDBDeepLinkError";
-    this.code = code;
-  }
+  constructor(code: string, message: string) { super(message); this.name = "FDBDeepLinkError"; this.code = code; }
 }
 
 export interface ParsedFDBDeepLink {
-  readonly raw: string;
-  readonly canonicalUri: string;
-  readonly space: string;
-  readonly provider: string;
-  readonly kind: string;
-  readonly id: string;
-  readonly anchor?: string;
-  readonly routePath: string;
+  readonly raw: string; readonly canonicalUri: string; readonly space: string;
+  readonly provider: string; readonly kind: string; readonly id: string;
+  readonly anchor?: string; readonly routePath: string;
 }
-
-export interface ParsedFDBPairDeepLink {
-  readonly raw: string;
-  readonly origin: string;
-  readonly code?: string;
-  readonly fingerprint?: string;
-}
-
-export interface ParsedFDBAuthCallbackDeepLink {
-  readonly raw: string;
-  readonly origin: string;
-  readonly code: string;
-}
-
+export interface ParsedFDBPairDeepLink { readonly raw: string; readonly origin: string; readonly code?: string; readonly fingerprint?: string; }
+export interface ParsedFDBAuthCallbackDeepLink { readonly raw: string; readonly origin: string; readonly code: string; }
 export type ClassifiedFDBDeepLink =
   | { readonly kind: "pair"; readonly pair: ParsedFDBPairDeepLink }
   | { readonly kind: "auth-callback"; readonly authCallback: ParsedFDBAuthCallbackDeepLink }
   | { readonly kind: "resource"; readonly resource: ParsedFDBDeepLink };
 
-function assertRawUriSafety(raw: string): void {
-  if (!raw) {
-    throw new FDBDeepLinkError("EMPTY_URI", "fdb:// URI is empty");
-  }
-  if (Buffer.byteLength(raw, "utf8") > MAX_FDB_URI_BYTES) {
-    throw new FDBDeepLinkError(
-      "URI_TOO_LONG",
-      `fdb:// URI exceeds maximum length of ${MAX_FDB_URI_BYTES} bytes`,
-    );
-  }
+function assertRawChars(raw: string, disallowed: Set<string>, label: string): void {
+  if (!raw) throw new FDBDeepLinkError("EMPTY_URI", `${label} URI is empty`);
+  if (Buffer.byteLength(raw, "utf8") > MAX_FDB_URI_BYTES) throw new FDBDeepLinkError("URI_TOO_LONG", `${label} URI too long`);
   for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
-      throw new FDBDeepLinkError(
-        "CONTROL_CHAR",
-        `fdb:// URI contains disallowed whitespace or control character 0x${code.toString(16)}`,
-      );
-    }
-    const ch = raw[i]!;
-    if (DISALLOWED_URI_CHARS.has(ch)) {
-      throw new FDBDeepLinkError("DISALLOWED_CHAR", `fdb:// URI contains disallowed character "${ch}"`);
-    }
-  }
-  const lower = raw.toLowerCase();
-  for (const seq of DISALLOWED_PERCENT_SEQUENCES) {
-    if (lower.includes(seq)) {
-      throw new FDBDeepLinkError(
-        "ENCODED_TRAVERSAL",
-        `fdb:// URI contains disallowed percent-encoded sequence "${seq}"`,
-      );
-    }
+    const c = raw.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f || (c >= 0x80 && c <= 0x9f)) throw new FDBDeepLinkError("CONTROL_CHAR", `Disallowed char 0x${c.toString(16)}`);
+    if (disallowed.has(raw[i]!)) throw new FDBDeepLinkError("DISALLOWED_CHAR", `Disallowed char "${raw[i]}"`);
   }
 }
 
-function isValidProviderSegment(provider: string): boolean {
-  if (provider.includes("--")) {
-    return false;
-  }
-  return RE_BUILTIN_PROVIDER.test(provider) || RE_EXT_PROVIDER.test(provider);
-}
-
-function assertNoPathTraversal(resourceId: string): void {
-  if (!resourceId) {
-    throw new FDBDeepLinkError("EMPTY_RESOURCE_ID", "fdb:// URI resource id is empty");
-  }
-  if (resourceId.startsWith("/") || resourceId.endsWith("/")) {
-    throw new FDBDeepLinkError(
-      "INVALID_RESOURCE_ID",
-      `fdb:// URI resource id "${resourceId}" must not have leading or trailing '/'`,
-    );
-  }
-  if (resourceId.includes("#")) {
-    throw new FDBDeepLinkError("INVALID_RESOURCE_ID", "fdb:// URI resource id must not contain '#'");
-  }
-  const segments = resourceId.split("/");
-  for (const seg of segments) {
-    if (!seg) {
-      throw new FDBDeepLinkError(
-        "EMPTY_SEGMENT",
-        `fdb:// URI resource id "${resourceId}" contains an empty path segment`,
-      );
-    }
-    if (seg === "." || seg === "..") {
-      throw new FDBDeepLinkError(
-        "PATH_TRAVERSAL",
-        `fdb:// URI path traversal segment "${seg}" is forbidden`,
-      );
-    }
-    // Guard against embedded colon-delimited traversal like repo@main:../secret.
-    const colonIdx = seg.indexOf(":");
-    if (colonIdx >= 0) {
-      const afterColon = seg.slice(colonIdx + 1);
-      if (afterColon === "." || afterColon === "..") {
-        throw new FDBDeepLinkError(
-          "PATH_TRAVERSAL",
-          `fdb:// URI colon-delimited traversal segment "${seg}" is forbidden`,
-        );
-      }
-    }
-  }
-}
-
-/**
- * Strictly parses a global FDBase deep link:
- *   `fdb://<space>/<provider>/<kind>/<id>[#<anchor>]`
- * and converts it into an escaped frontend workbench route path.
- *
- * Rejects non-`fdb://` schemes, path traversal (`..`, `.`, `%2e`),
- * control characters, disallowed delimiters (including `?`), and malformed segments.
- */
 export function parseFDBDeepLink(rawUrl: string): ParsedFDBDeepLink {
-  assertRawUriSafety(rawUrl);
-
-  if (!rawUrl.startsWith(FDB_URI_SCHEME)) {
-    throw new FDBDeepLinkError(
-      "INVALID_SCHEME",
-      `Unsupported deep-link protocol; expected "${FDB_URI_SCHEME}"`,
-    );
-  }
+  assertRawChars(rawUrl, DISALLOWED_URI_CHARS, "fdb://");
+  const lower = rawUrl.toLowerCase();
+  for (const seq of DISALLOWED_PCT) if (lower.includes(seq)) throw new FDBDeepLinkError("ENCODED_TRAVERSAL", `Disallowed "${seq}"`);
+  if (!rawUrl.startsWith(FDB_URI_SCHEME)) throw new FDBDeepLinkError("INVALID_SCHEME", `Expected "${FDB_URI_SCHEME}"`);
 
   let rest = rawUrl.slice(FDB_URI_SCHEME.length);
   let anchor: string | undefined;
-
   const hashIdx = rest.indexOf("#");
   if (hashIdx >= 0) {
     anchor = rest.slice(hashIdx + 1);
     rest = rest.slice(0, hashIdx);
-    if (!anchor) {
-      throw new FDBDeepLinkError("EMPTY_ANCHOR", "fdb:// URI has empty anchor after '#'");
+    if (!anchor) throw new FDBDeepLinkError("EMPTY_ANCHOR", "Empty anchor");
+    if (anchor.includes("#")) throw new FDBDeepLinkError("MULTIPLE_ANCHORS", "Multiple anchors");
+  }
+
+  const s1 = rest.indexOf("/");
+  const s2 = s1 >= 0 ? rest.indexOf("/", s1 + 1) : -1;
+  const s3 = s2 >= 0 ? rest.indexOf("/", s2 + 1) : -1;
+  if (s1 < 0 || s2 < 0 || s3 < 0) throw new FDBDeepLinkError("INVALID_FORMAT", "Expected fdb://<space>/<provider>/<kind>/<id>");
+
+  const [space, provider, kind, id] = [rest.slice(0, s1), rest.slice(s1 + 1, s2), rest.slice(s2 + 1, s3), rest.slice(s3 + 1)];
+  if (!RE_SPACE.test(space)) throw new FDBDeepLinkError("INVALID_SPACE", `Invalid space "${space}"`);
+  if (provider.includes("--") || (!RE_BUILTIN_PROV.test(provider) && !RE_EXT_PROV.test(provider))) {
+    throw new FDBDeepLinkError("INVALID_PROVIDER", `Invalid provider "${provider}"`);
+  }
+  if (!RE_KIND.test(kind)) throw new FDBDeepLinkError("INVALID_KIND", `Invalid kind "${kind}"`);
+  if (!id || id.startsWith("/") || id.endsWith("/") || id.includes("#")) throw new FDBDeepLinkError("INVALID_RESOURCE_ID", "Invalid id");
+  for (const seg of id.split("/")) {
+    if (!seg) throw new FDBDeepLinkError("EMPTY_SEGMENT", "Empty segment");
+    if (seg === "." || seg === "..") throw new FDBDeepLinkError("PATH_TRAVERSAL", "Path traversal forbidden");
+    const col = seg.indexOf(":");
+    if (col >= 0 && (seg.slice(col + 1) === "." || seg.slice(col + 1) === "..")) {
+      throw new FDBDeepLinkError("PATH_TRAVERSAL", "Colon path traversal forbidden");
     }
-    if (anchor.includes("#")) {
-      throw new FDBDeepLinkError("MULTIPLE_ANCHORS", "fdb:// URI must not contain multiple '#' anchors");
-    }
   }
-
-  // Split into exactly 4 components: space / provider / kind / id (id may contain '/').
-  const firstSlash = rest.indexOf("/");
-  const secondSlash = firstSlash >= 0 ? rest.indexOf("/", firstSlash + 1) : -1;
-  const thirdSlash = secondSlash >= 0 ? rest.indexOf("/", secondSlash + 1) : -1;
-  if (firstSlash < 0 || secondSlash < 0 || thirdSlash < 0) {
-    throw new FDBDeepLinkError(
-      "INVALID_FORMAT",
-      "Expected fdb://<space>/<provider>/<kind>/<id>[#<anchor>]",
-    );
-  }
-
-  const space = rest.slice(0, firstSlash);
-  const provider = rest.slice(firstSlash + 1, secondSlash);
-  const kind = rest.slice(secondSlash + 1, thirdSlash);
-  const id = rest.slice(thirdSlash + 1);
-
-  if (!RE_SPACE_SEGMENT.test(space)) {
-    throw new FDBDeepLinkError("INVALID_SPACE", `Invalid fdb:// space segment "${space}"`);
-  }
-  if (!isValidProviderSegment(provider)) {
-    throw new FDBDeepLinkError("INVALID_PROVIDER", `Invalid fdb:// provider segment "${provider}"`);
-  }
-  if (!RE_KIND_SEGMENT.test(kind)) {
-    throw new FDBDeepLinkError("INVALID_KIND", `Invalid fdb:// kind segment "${kind}"`);
-  }
-  assertNoPathTraversal(id);
 
   const canonicalBase = `${FDB_URI_SCHEME}${space}/${provider}/${kind}/${id}`;
-  const canonicalUri = anchor ? `${canonicalBase}#${anchor}` : canonicalBase;
-
-  const encodedId = id
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-
-  const baseRoute = `/spaces/${encodeURIComponent(space)}/resources/${encodeURIComponent(provider)}/${encodeURIComponent(kind)}/${encodedId}`;
-  const routePath = anchor ? `${baseRoute}#${encodeURIComponent(anchor)}` : baseRoute;
-
+  const baseRoute = `/spaces/${encodeURIComponent(space)}/resources/${encodeURIComponent(provider)}/${encodeURIComponent(kind)}/${id.split("/").map(encodeURIComponent).join("/")}`;
   return {
     raw: rawUrl,
-    canonicalUri,
-    space,
-    provider,
-    kind,
-    id,
+    canonicalUri: anchor ? `${canonicalBase}#${anchor}` : canonicalBase,
+    space, provider, kind, id,
     ...(anchor ? { anchor } : {}),
-    routePath,
+    routePath: anchor ? `${baseRoute}#${encodeURIComponent(anchor)}` : baseRoute,
   };
 }
 
-/**
- * Parses a zero-trust server pairing deep link (ADR-04):
- *   `fdb://pair?origin=<https-origin>[&code=<one_time_code>][&fp=<sha256_spki>]`
- *
- * Hard-rejects any credential-bearing parameters (`token`, `secret`, `password`, `api_key`, etc.)
- * and rejects non-HTTPS remote origins (loopback HTTP allowed for local development only).
- */
+function parseQueryDeepLink(rawUrl: string, prefix: string, allowedKeys: Set<string>): { origin: string; params: URLSearchParams } {
+  assertRawChars(rawUrl, DISALLOWED_PAIR_CHARS, prefix);
+  if (!rawUrl.startsWith(`${prefix}?`) && !rawUrl.startsWith(`${prefix}/?`)) {
+    throw new FDBDeepLinkError("INVALID_QUERY_URI", `Expected ${prefix}?...`);
+  }
+  const q = rawUrl.slice(rawUrl.indexOf("?") + 1);
+  if (q.includes("#")) throw new FDBDeepLinkError("INVALID_QUERY_URI", "Fragment forbidden");
+  const params = new URLSearchParams(q);
+  for (const [key] of params.entries()) {
+    const k = key.toLowerCase();
+    if (FORBIDDEN_CRED_KEYS.has(k)) throw new FDBDeepLinkError("FORBIDDEN_CREDENTIAL_PARAM", `Credential param "${key}" forbidden`);
+    if (!allowedKeys.has(k)) throw new FDBDeepLinkError("UNKNOWN_PARAM", `Unknown param "${key}"`);
+  }
+  const rawOrigin = params.get("origin");
+  if (!rawOrigin) throw new FDBDeepLinkError("MISSING_ORIGIN", "Missing origin");
+  try {
+    return { origin: normalizeServerOrigin(rawOrigin), params };
+  } catch (err) {
+    throw new FDBDeepLinkError("INVALID_ORIGIN", err instanceof Error ? err.message : "Invalid origin");
+  }
+}
+
 export function parseFDBPairDeepLink(rawUrl: string): ParsedFDBPairDeepLink {
-  if (!rawUrl) {
-    throw new FDBDeepLinkError("EMPTY_URI", "fdb://pair URI is empty");
+  const { origin, params } = parseQueryDeepLink(rawUrl, "fdb://pair", new Set(["origin", "code", "fp"]));
+  const parsed = new URL(origin);
+  if (parsed.protocol !== "https:" && !LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+    throw new FDBDeepLinkError("INSECURE_ORIGIN", "fdb://pair requires https:// for non-loopback origins");
   }
-  if (Buffer.byteLength(rawUrl, "utf8") > MAX_FDB_URI_BYTES) {
-    throw new FDBDeepLinkError(
-      "URI_TOO_LONG",
-      `fdb://pair URI exceeds maximum length of ${MAX_FDB_URI_BYTES} bytes`,
-    );
-  }
-  for (let i = 0; i < rawUrl.length; i++) {
-    const code = rawUrl.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
-      throw new FDBDeepLinkError(
-        "CONTROL_CHAR",
-        `fdb://pair URI contains disallowed whitespace or control character 0x${code.toString(16)}`,
-      );
-    }
-    const ch = rawUrl[i]!;
-    if (DISALLOWED_PAIR_CHARS.has(ch)) {
-      throw new FDBDeepLinkError("DISALLOWED_CHAR", `fdb://pair URI contains disallowed character "${ch}"`);
-    }
-  }
-  if (!rawUrl.startsWith("fdb://pair?") && !rawUrl.startsWith("fdb://pair/?")) {
-    throw new FDBDeepLinkError(
-      "INVALID_PAIR_URI",
-      "Expected fdb://pair?origin=<https-origin>[&code=<one_time_code>][&fp=<sha256_spki>]",
-    );
-  }
-
-  const queryStart = rawUrl.indexOf("?");
-  const queryPart = rawUrl.slice(queryStart + 1);
-  if (queryPart.includes("#")) {
-    throw new FDBDeepLinkError("INVALID_PAIR_URI", "fdb://pair URI must not contain a fragment");
-  }
-
-  const params = new URLSearchParams(queryPart);
-  for (const [key] of params.entries()) {
-    const lowerKey = key.toLowerCase();
-    if (FORBIDDEN_PAIR_QUERY_KEYS.has(lowerKey)) {
-      throw new FDBDeepLinkError(
-        "FORBIDDEN_CREDENTIAL_PARAM",
-        `fdb://pair URI must NEVER carry credential parameter "${key}"`,
-      );
-    }
-    if (!ALLOWED_PAIR_QUERY_KEYS.has(lowerKey)) {
-      throw new FDBDeepLinkError(
-        "UNKNOWN_PAIR_PARAM",
-        `fdb://pair URI parameter "${key}" is not allowlisted`,
-      );
-    }
-  }
-
-  const rawOrigin = params.get("origin");
-  if (!rawOrigin) {
-    throw new FDBDeepLinkError("MISSING_ORIGIN", "fdb://pair URI requires an origin parameter");
-  }
-
-  let normalizedOrigin: string;
-  try {
-    normalizedOrigin = normalizeServerOrigin(rawOrigin);
-  } catch (err) {
-    throw new FDBDeepLinkError(
-      "INVALID_ORIGIN",
-      err instanceof Error ? err.message : "Invalid pair origin",
-    );
-  }
-
-  const parsedOrigin = new URL(normalizedOrigin);
-  const isLoopback = LOOPBACK_HOSTNAMES.has(parsedOrigin.hostname.toLowerCase());
-  if (parsedOrigin.protocol !== "https:" && !isLoopback) {
-    throw new FDBDeepLinkError(
-      "INSECURE_ORIGIN",
-      "fdb://pair requires an https:// origin for non-loopback servers",
-    );
-  }
-
-  const rawCode = params.get("code");
-  let code: string | undefined;
-  if (rawCode !== null) {
-    if (!RE_PAIR_CODE.test(rawCode)) {
-      throw new FDBDeepLinkError("INVALID_PAIR_CODE", "fdb://pair code has invalid format");
-    }
-    code = rawCode;
-  }
-
-  const rawFp = params.get("fp");
-  let fingerprint: string | undefined;
-  if (rawFp !== null) {
-    if (!RE_PAIR_FP.test(rawFp)) {
-      throw new FDBDeepLinkError("INVALID_PAIR_FP", "fdb://pair fingerprint has invalid format");
-    }
-    fingerprint = rawFp;
-  }
-
-  return {
-    raw: rawUrl,
-    origin: normalizedOrigin,
-    ...(code ? { code } : {}),
-    ...(fingerprint ? { fingerprint } : {}),
-  };
+  const code = params.get("code") ?? undefined;
+  if (code !== undefined && !RE_PAIR_CODE.test(code)) throw new FDBDeepLinkError("INVALID_PAIR_CODE", "Invalid pair code");
+  const fp = params.get("fp") ?? undefined;
+  if (fp !== undefined && !RE_PAIR_FP.test(fp)) throw new FDBDeepLinkError("INVALID_PAIR_FP", "Invalid fingerprint");
+  return { raw: rawUrl, origin, ...(code ? { code } : {}), ...(fp ? { fingerprint: fp } : {}) };
 }
 
-/**
- * Parses an external OIDC system-browser callback deep link:
- *   `fdb://auth-callback?origin=<origin>&code=<one_time_exchange_code>`
- *
- * Strictly allowlists ONLY `origin` and `code`, rejects credentials and control chars.
- */
 export function parseFDBAuthCallbackDeepLink(rawUrl: string): ParsedFDBAuthCallbackDeepLink {
-  if (!rawUrl) {
-    throw new FDBDeepLinkError("EMPTY_URI", "fdb://auth-callback URI is empty");
-  }
-  if (Buffer.byteLength(rawUrl, "utf8") > MAX_FDB_URI_BYTES) {
-    throw new FDBDeepLinkError(
-      "URI_TOO_LONG",
-      `fdb://auth-callback URI exceeds maximum length of ${MAX_FDB_URI_BYTES} bytes`,
-    );
-  }
-  for (let i = 0; i < rawUrl.length; i++) {
-    const code = rawUrl.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
-      throw new FDBDeepLinkError(
-        "CONTROL_CHAR",
-        `fdb://auth-callback URI contains disallowed control character 0x${code.toString(16)}`,
-      );
-    }
-    const ch = rawUrl[i]!;
-    if (DISALLOWED_PAIR_CHARS.has(ch)) {
-      throw new FDBDeepLinkError(
-        "DISALLOWED_CHAR",
-        `fdb://auth-callback URI contains disallowed character "${ch}"`,
-      );
-    }
-  }
-  if (!rawUrl.startsWith("fdb://auth-callback?") && !rawUrl.startsWith("fdb://auth-callback/?")) {
-    throw new FDBDeepLinkError(
-      "INVALID_AUTH_CALLBACK_URI",
-      "Expected fdb://auth-callback?origin=<origin>&code=<one_time_code>",
-    );
-  }
-  const queryStart = rawUrl.indexOf("?");
-  const queryPart = rawUrl.slice(queryStart + 1);
-  if (queryPart.includes("#")) {
-    throw new FDBDeepLinkError(
-      "INVALID_AUTH_CALLBACK_URI",
-      "fdb://auth-callback URI must not contain a fragment",
-    );
-  }
-  const params = new URLSearchParams(queryPart);
-  for (const [key] of params.entries()) {
-    const lowerKey = key.toLowerCase();
-    if (FORBIDDEN_PAIR_QUERY_KEYS.has(lowerKey)) {
-      throw new FDBDeepLinkError(
-        "FORBIDDEN_CREDENTIAL_PARAM",
-        `fdb://auth-callback URI must NEVER carry credential parameter "${key}"`,
-      );
-    }
-    if (lowerKey !== "origin" && lowerKey !== "code") {
-      throw new FDBDeepLinkError(
-        "UNKNOWN_AUTH_CALLBACK_PARAM",
-        `fdb://auth-callback URI parameter "${key}" is not allowlisted`,
-      );
-    }
-  }
-  const rawOrigin = params.get("origin");
-  if (!rawOrigin) {
-    throw new FDBDeepLinkError("MISSING_ORIGIN", "fdb://auth-callback requires origin");
-  }
-  let normalizedOrigin: string;
-  try {
-    normalizedOrigin = normalizeServerOrigin(rawOrigin);
-  } catch (err) {
-    throw new FDBDeepLinkError(
-      "INVALID_ORIGIN",
-      err instanceof Error ? err.message : "Invalid auth-callback origin",
-    );
-  }
-  const rawCode = params.get("code");
-  if (!rawCode || !RE_PAIR_CODE.test(rawCode)) {
-    throw new FDBDeepLinkError("INVALID_AUTH_CODE", "fdb://auth-callback requires valid code");
-  }
-  return {
-    raw: rawUrl,
-    origin: normalizedOrigin,
-    code: rawCode,
-  };
+  const { origin, params } = parseQueryDeepLink(rawUrl, "fdb://auth-callback", new Set(["origin", "code"]));
+  const code = params.get("code");
+  if (!code || !RE_PAIR_CODE.test(code)) throw new FDBDeepLinkError("INVALID_AUTH_CODE", "Invalid auth code");
+  return { raw: rawUrl, origin, code };
 }
 
-/**
- * Pre-router classifying incoming `fdb://` deep links into either:
- * - `pair`: `fdb://pair?...` -> routed to `fdb-app://shell/confirm-pair` (human confirmation)
- * - `auth-callback`: `fdb://auth-callback?origin=...&code=...` -> Desktop OIDC exchange
- * - `resource`: `fdb://<space>/<provider>/<kind>/<id>[#<anchor>]` -> 1:1 `parseFDBDeepLink()`
- */
 export function classifyFDBDeepLink(rawUrl: string): ClassifiedFDBDeepLink {
-  if (
-    rawUrl === "fdb://pair" ||
-    rawUrl === "fdb://pair/" ||
-    rawUrl.startsWith("fdb://pair?") ||
-    rawUrl.startsWith("fdb://pair/?")
-  ) {
+  if (rawUrl === "fdb://pair" || rawUrl === "fdb://pair/" || rawUrl.startsWith("fdb://pair?") || rawUrl.startsWith("fdb://pair/?")) {
     return { kind: "pair", pair: parseFDBPairDeepLink(rawUrl) };
   }
-  if (
-    rawUrl === "fdb://auth-callback" ||
-    rawUrl === "fdb://auth-callback/" ||
-    rawUrl.startsWith("fdb://auth-callback?") ||
-    rawUrl.startsWith("fdb://auth-callback/?")
-  ) {
+  if (rawUrl === "fdb://auth-callback" || rawUrl === "fdb://auth-callback/" || rawUrl.startsWith("fdb://auth-callback?") || rawUrl.startsWith("fdb://auth-callback/?")) {
     return { kind: "auth-callback", authCallback: parseFDBAuthCallbackDeepLink(rawUrl) };
   }
   return { kind: "resource", resource: parseFDBDeepLink(rawUrl) };
 }
 
-/**
- * Resolves an `fdb://` deep link against the active server origin and double-checks
- * that the resulting URL strictly passes `isAllowedNavigation`.
- */
-export function resolveDeepLinkUrl(
-  serverOrigin: string,
-  rawFdbUrl: string,
-): { parsed: ParsedFDBDeepLink; url: string } {
+export function resolveDeepLinkUrl(serverOrigin: string, rawFdbUrl: string): { parsed: ParsedFDBDeepLink; url: string } {
   const origin = normalizeServerOrigin(serverOrigin);
   const parsed = parseFDBDeepLink(rawFdbUrl);
   const resolved = new URL(parsed.routePath, origin).toString();
-  if (!isAllowedNavigation(resolved, origin)) {
-    throw new FDBDeepLinkError("ORIGIN_ESCAPE", "Resolved deep-link URL escaped server origin");
-  }
+  if (!isAllowedNavigation(resolved, origin)) throw new FDBDeepLinkError("ORIGIN_ESCAPE", "Resolved URL escaped server origin");
   return { parsed, url: resolved };
 }
 
-/**
- * Scans process argv for the first argument starting with `fdb://`.
- */
 export function extractFDBDeepLinkFromArgv(argv: readonly string[]): string | null {
-  for (const arg of argv) {
-    if (typeof arg === "string" && arg.startsWith(FDB_URI_SCHEME)) {
-      return arg;
-    }
-  }
-  return null;
+  return argv.find((a) => typeof a === "string" && a.startsWith(FDB_URI_SCHEME)) ?? null;
 }

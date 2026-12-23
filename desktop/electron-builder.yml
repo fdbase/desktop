@@ -1,5 +1,5 @@
 # FDBase Desktop packaging configuration (electron-builder)
-# Architecture redline: pure lightweight hardened shell + optional local compute node.
+# Architecture redline: ultra-thin hardened Electron shell + native Rust fdbase-edge sidecar.
 # NEVER bundle database servers, Docker runtimes, or plaintext credentials.
 appId: com.fdbase.desktop
 productName: FDBase
@@ -19,7 +19,9 @@ files:
   - build/trayTemplate@2x.png
   - build/icon.png
   - package.json
-  - node_modules/ws/**/*
+  - node_modules/**/*
+  - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
 
 asar: true
 asarUnpack:
@@ -40,12 +42,15 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
+  extraFiles:
+    - from: ../edge/target/release/fdbase-edge
+      to: Helpers/fdbase-edge
   extendInfo:
-    LSMinimumSystemVersion: "12.0"
+    LSMinimumSystemVersion: "14.2"
     NSHighResolutionCapable: true
     NSLocalNetworkUsageDescription: FDBase Desktop discovers and connects to FDBase servers and local inference runtimes on your local network.
     NSMicrophoneUsageDescription: FDBase Desktop uses your microphone to record meetings for transcription and AI summaries. / FDBase 桌面端需要访问麦克风以录制会议音频并生成转写与纪要。
-    NSScreenCaptureUsageDescription: FDBase Desktop uses macOS ScreenCaptureKit to capture system audio (such as remote meeting participants) for dual-track meeting recording. / FDBase 桌面端需要屏幕与系统音频录制权限以采集会议软件的系统声音（双轨内录）。
+    NSAudioCaptureUsageDescription: FDBase Desktop uses macOS CoreAudio Process Tap to capture system audio (such as remote meeting participants) for dual-track meeting recording without requiring screen recording access. / FDBase 桌面端使用 macOS CoreAudio 音频采集权限以录制会议软件的系统声音（双轨内录），无需屏幕录制权限。
     NSBonjourServices:
       - _fdbase._tcp
   target:
@@ -73,6 +78,12 @@ dmg:
       path: /Applications
 
 win:
+  signExts:
+    - ".exe"
+    - ".dll"
+  extraResources:
+    - from: ../edge/target/release/fdbase-edge.exe
+      to: bin/fdbase-edge.exe
   target:
     - target: nsis
       arch:
@@ -87,6 +98,9 @@ nsis:
 linux:
   icon: build/icon.png
   category: Office
+  extraResources:
+    - from: ../edge/target/release/fdbase-edge
+      to: bin/fdbase-edge
   target:
     - target: AppImage
       arch:
