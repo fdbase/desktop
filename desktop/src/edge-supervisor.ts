@@ -103,9 +103,10 @@ export class EdgeSupervisor {
   get isRunning(): boolean { return Boolean(this.child && this.child.exitCode === null && !this.shuttingDown); }
   get endpoint(): string | null { return this.socketPath; }
   get sidecarVersion(): string | undefined { return this.healthInfo?.sidecar_version; }
-  onEvent(listener: (ev: EdgeEventMessage) => void): () => void { this.eventListeners.add(listener); return () => this.eventListeners.delete(listener); }
-  onAudioLevel(listener: (frame: RecordingLevelFrame) => void): () => void { this.audioLevelListeners.add(listener); return () => this.audioLevelListeners.delete(listener); }
-  onLocalRunEvent(listener: (ev: LocalRunEvent) => void): () => void { this.localRunEventListeners.add(listener); return () => this.localRunEventListeners.delete(listener); }
+  private subscribe<T>(set: Set<(v: T) => void>, listener: (v: T) => void): () => void { set.add(listener); return () => set.delete(listener); }
+  onEvent(listener: (ev: EdgeEventMessage) => void): () => void { return this.subscribe(this.eventListeners, listener); }
+  onAudioLevel(listener: (frame: RecordingLevelFrame) => void): () => void { return this.subscribe(this.audioLevelListeners, listener); }
+  onLocalRunEvent(listener: (ev: LocalRunEvent) => void): () => void { return this.subscribe(this.localRunEventListeners, listener); }
 
   async start(): Promise<EdgeHealthResponse> {
     if (this.isRunning && this.healthInfo) return this.healthInfo;
@@ -317,9 +318,8 @@ export class EdgeSupervisor {
   }
 
   private cleanupSse(): void {
-    if (this.sseReconnectTimer) { clearTimeout(this.sseReconnectTimer); this.sseReconnectTimer = null; }
-    if (this.audioLevelTimer) { clearTimeout(this.audioLevelTimer); this.audioLevelTimer = null; }
-    if (this.localRunEventTimer) { clearTimeout(this.localRunEventTimer); this.localRunEventTimer = null; }
+    for (const t of [this.sseReconnectTimer, this.audioLevelTimer, this.localRunEventTimer]) if (t) clearTimeout(t);
+    this.sseReconnectTimer = this.audioLevelTimer = this.localRunEventTimer = null;
     this.pendingAudioLevel = null;
     this.pendingLocalRunEvents = [];
     if (this.sseReq) { try { this.sseReq.destroy(); } catch { /* ignore */ } this.sseReq = null; }
