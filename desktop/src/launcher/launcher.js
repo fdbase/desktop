@@ -992,8 +992,6 @@
       topbarPrefsBtn.classList.remove("hidden");
     } else if (currentView === "preferences") {
       topbarTitle.textContent = t.topbarPrefs;
-      topbarLauncherBtn.textContent = t.connectWorkspace;
-      topbarLauncherBtn.classList.remove("hidden");
       topbarDoneBtn.textContent = t.done;
       topbarDoneBtn.classList.remove("hidden");
     } else if (currentView === "pair") {
@@ -1044,7 +1042,8 @@
     document.getElementById("offline-prefs-btn").textContent = t.preferences;
     document.getElementById("offline-switch-btn").textContent = t.switchServer;
     document.getElementById("offline-retry-btn").textContent = t.retry;
-    document.getElementById("prefs-add-server-btn").textContent = t.connectWorkspace;
+    const addSrvBtn = document.getElementById("prefs-add-server-btn");
+    if (addSrvBtn) addSrvBtn.textContent = t.connectWorkspace;
     updateTopbar();
     buildPrefsNav();
   }
@@ -3620,7 +3619,7 @@
     const returned = await shellApi.returnToServer().catch(() => false);
     if (!returned) await initLauncherView();
   });
-  document.getElementById("prefs-add-server-btn").addEventListener("click", () => {
+  document.getElementById("prefs-add-server-btn")?.addEventListener("click", () => {
     void initLauncherView();
   });
 
