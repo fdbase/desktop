@@ -50,7 +50,7 @@ if (fs.existsSync(launcherSrc)) {
   copyDirRecursive(launcherSrc, launcherDest);
 }
 
-// 3. Sync shared Tone UI design system CSS & editorial brand hero artwork from web -> dist/launcher/
+// 3. Sync shared Tone UI design system CSS, self-hosted fonts & editorial brand hero artwork from web -> dist/launcher/
 const webRoot = path.resolve(desktopRoot, "..", "web");
 const syncedAssets = [
   [path.join(webRoot, "public", "brand-hero-light.jpg"), "brand-hero-light.jpg"],
@@ -58,11 +58,15 @@ const syncedAssets = [
   [path.join(webRoot, "src", "styles", "tone-tokens.css"), "tone-tokens.css"],
   [path.join(webRoot, "src", "styles", "tone-theme-override.css"), "tone-theme-override.css"],
   [path.join(webRoot, "src", "components", "fabric-visuals", "fabric-motion.css"), "fabric-motion.css"],
+  [path.join(webRoot, "node_modules", "@fontsource-variable", "instrument-sans", "files", "instrument-sans-latin-wght-normal.woff2"), path.join("fonts", "instrument-sans.woff2")],
+  [path.join(webRoot, "node_modules", "inter-ui", "variable", "InterVariable.woff2"), path.join("fonts", "inter-variable.woff2")],
+  [path.join(webRoot, "node_modules", "@ibm", "plex-mono", "fonts", "split", "woff2", "IBMPlexMono-Regular-Latin1.woff2"), path.join("fonts", "ibm-plex-mono.woff2")],
 ];
-for (const [srcAsset, destName] of syncedAssets) {
+for (const [srcAsset, destRel] of syncedAssets) {
   if (fs.existsSync(srcAsset)) {
-    fs.mkdirSync(launcherDest, { recursive: true });
-    fs.copyFileSync(srcAsset, path.join(launcherDest, destName));
+    const destPath = path.join(launcherDest, destRel);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.copyFileSync(srcAsset, destPath);
   }
 }
 

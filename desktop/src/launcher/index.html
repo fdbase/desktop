@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+      content="default-src 'self' fdb-app:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none';"
     />
     <title>FDBase</title>
     <style>
@@ -69,7 +69,7 @@
         />
         <div class="brand-panel-veil"></div>
 
-        <!-- Subtle Swiss Architectural Drafting Frame & Handshake Pulse Overlay -->
+        <!-- Calm Concentric Handshake Pulse Overlay (hidden at rest, activates during probe/connect) -->
         <svg
           class="brand-stage-overlay"
           viewBox="0 0 680 860"
@@ -77,12 +77,6 @@
           preserveAspectRatio="xMidYMid slice"
           aria-hidden="true"
         >
-          <g class="brand-reg-marks" stroke="currentColor" stroke-width="1" stroke-linecap="round">
-            <path d="M28 116V104H40" />
-            <path d="M640 104H652V116" />
-            <path d="M28 744V756H40" />
-            <path d="M640 756H652V744" />
-          </g>
           <g class="brand-pulse-group">
             <circle class="brand-pulse-ring-1" cx="340" cy="436" r="142" stroke-width="1.25" />
             <circle class="brand-pulse-ring-2" cx="340" cy="436" r="184" stroke-width="1" stroke-dasharray="4 7" />
@@ -90,44 +84,42 @@
         </svg>
 
         <div class="brand-lockup">
-          <div class="brand-tile">
-            <svg
-              id="brand-fdbase-mark"
-              class="fdbase-mark"
-              data-state="idle"
-              viewBox="0 0 320 320"
-              fill="none"
-              aria-hidden="true"
-            >
-              <g transform="translate(-96 -96)">
-                <path
-                  class="fdb-outer"
-                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                  fill="currentColor"
-                />
-                <path
-                  class="fdb-outline fdb-mark-outline-draw"
-                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                  stroke="currentColor"
-                  stroke-width="6"
-                  stroke-linejoin="round"
-                  opacity="0.28"
-                />
-                <path
-                  class="fdb-orbit"
-                  d="M 246 352 A 106 106 0 0 1 352 246"
-                  stroke="var(--tone-accent-solid)"
-                  stroke-width="12"
-                  stroke-linecap="round"
-                />
-                <path
-                  class="fdb-core fdb-mark-core-breathe"
-                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                  fill="var(--tone-accent-solid)"
-                />
-              </g>
-            </svg>
-          </div>
+          <svg
+            id="brand-fdbase-mark"
+            class="fdbase-mark brand-mark-lg"
+            data-state="idle"
+            viewBox="0 0 320 320"
+            fill="none"
+            aria-hidden="true"
+          >
+            <g transform="translate(-96 -96)">
+              <path
+                class="fdb-outer"
+                d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                fill="currentColor"
+              />
+              <path
+                class="fdb-outline fdb-mark-outline-draw"
+                d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                stroke="currentColor"
+                stroke-width="6"
+                stroke-linejoin="round"
+                opacity="0.28"
+              />
+              <path
+                class="fdb-orbit"
+                d="M 246 352 A 106 106 0 0 1 352 246"
+                stroke="var(--tone-accent-solid)"
+                stroke-width="12"
+                stroke-linecap="round"
+              />
+              <path
+                class="fdb-core fdb-mark-core-breathe"
+                d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                fill="var(--tone-accent-solid)"
+              />
+            </g>
+          </svg>
           <span class="brand-wordmark">FDBase</span>
         </div>
 
@@ -143,65 +135,33 @@
       <div class="stage-pane" id="stage-pane">
         <div class="stage-center">
           <div class="mobile-brand-lockup" aria-hidden="true">
-            <div class="brand-tile brand-tile-sm">
-              <svg class="fdbase-mark" viewBox="0 0 320 320" fill="none">
-                <g transform="translate(-96 -96)">
-                  <path
-                    d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                    fill="currentColor"
-                  />
-                  <path
-                    class="fdb-mark-core-breathe"
-                    d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                    fill="var(--tone-accent-solid)"
-                  />
-                </g>
-              </svg>
-            </div>
+            <svg class="fdbase-mark brand-mark-lg" viewBox="0 0 320 320" fill="none">
+              <g transform="translate(-96 -96)">
+                <path
+                  d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
+                  fill="currentColor"
+                />
+                <path
+                  class="fdb-mark-core-breathe"
+                  d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
+                  fill="var(--tone-accent-solid)"
+                />
+              </g>
+            </svg>
             <span class="brand-wordmark">FDBase</span>
           </div>
 
-          <!-- View 1: Launcher -->
+          <!-- View 1: Launcher (Pure Architectural Canvas — Zero Outer Card Nesting, Tone UI P0-04) -->
           <section id="view-launcher" class="stage" aria-labelledby="launcher-title">
-            <div class="tone-card connect-card" data-slot="card">
+            <div class="connect-stage">
               <!-- State A: Form Entry -->
               <div id="connect-form-stage">
                 <div class="connect-card-head">
-                  <div class="connect-title-group">
-                    <div class="connect-title-emblem" aria-hidden="true">
-                      <svg
-                        id="card-fdbase-mark"
-                        class="fdbase-mark"
-                        data-state="idle"
-                        viewBox="0 0 320 320"
-                        fill="none"
-                      >
-                        <g transform="translate(-96 -96)">
-                          <path
-                            d="M 106 160 C 106 130.18 130.18 106 160 106 L 352 106 C 381.82 106 406 130.18 406 160 L 406 224 L 352 224 A 128 128 0 0 0 224 352 L 224 406 L 160 406 C 130.18 406 106 381.82 106 352 Z"
-                            fill="currentColor"
-                          />
-                          <path
-                            class="fdb-orbit"
-                            d="M 246 352 A 106 106 0 0 1 352 246"
-                            stroke="var(--tone-accent-solid)"
-                            stroke-width="12"
-                            stroke-linecap="round"
-                          />
-                          <path
-                            class="fdb-core fdb-mark-core-breathe"
-                            d="M 268 352 A 84 84 0 0 1 352 268 L 406 268 L 406 352 C 406 381.82 381.82 406 352 406 L 268 406 Z"
-                            fill="var(--tone-accent-solid)"
-                          />
-                        </g>
-                      </svg>
-                    </div>
-                    <h1 id="launcher-title">连接工作台</h1>
-                  </div>
+                  <h1 id="launcher-title">连接工作台</h1>
 
                   <div
                     id="launcher-mode-seg"
-                    class="tone-seg-track"
+                    class="tone-seg-floating"
                     role="radiogroup"
                     aria-label="连接方式"
                   >
@@ -300,15 +260,15 @@
                   <!-- Tone UI Inline Alert / TLS Pinning / Version Gate -->
                   <div id="probe-diagnostic" class="hidden" aria-live="polite"></div>
 
-                  <!-- ToneStatefulButton -->
+                  <!-- ToneStatefulButton (label first, trailing optical icon like tonenote.chendahuang.com) -->
                   <button
                     id="connect-btn"
                     class="primary tone-stateful-btn connect-submit-btn"
                     data-status="idle"
                     type="submit"
                   >
-                    <span id="connect-btn-icon" class="stateful-icon" aria-hidden="true"></span>
                     <span id="connect-btn-label">连接工作台</span>
+                    <span id="connect-btn-icon" class="stateful-icon" aria-hidden="true"></span>
                   </button>
                 </form>
 

@@ -1,65 +1,75 @@
 /* FDBase Desktop Shell — Authentic Tone UI v1.3 (SSOT via tone-tokens.css + tone-theme-override.css) */
 
+@font-face {
+  font-family: "Instrument Sans Variable";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/instrument-sans.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "InterVariable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/fonts/inter-variable.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono.woff2") format("woff2");
+}
+
 :root,
 :root[data-theme="light"],
 :root[data-theme="dark"],
 .dark {
-  --bg: var(--tone-bg, #ffffff);
-  --surface: var(--tone-bg-subtle, #fafafa);
-  --surface-hover: var(--tone-bg-hover, rgba(9, 9, 11, 0.04));
-  --surface-active: var(--tone-bg-active, rgba(9, 9, 11, 0.08));
-  --surface-card: var(--tone-bg-card, #ffffff);
-  --border: var(--tone-border, #e8e8eb);
-  --border-strong: var(--tone-border-strong, #d4d4d8);
-  --border-control: var(--tone-border-control, #8c8c91);
-  --ink: var(--tone-ink, #09090b);
-  --ink-secondary: var(--tone-ink-secondary, #323236);
-  --ink-muted: var(--tone-ink-muted, #505056);
-  --ink-faint: var(--tone-ink-faint, #64646b);
-  --primary: var(--tone-primary, #09090b);
-  --primary-hover: var(--tone-primary-hover, #27272a);
-  --ink-on-primary: var(--tone-ink-on-primary, #ffffff);
-  --brand-accent: var(--tone-accent-solid, #006fca);
-  --ring: var(--tone-ring, rgba(0, 111, 202, 0.28));
-  --ok: var(--tone-success, #1a7e64);
-  --warn: var(--tone-warning, #b87700);
-  --err: var(--tone-danger, #ce2d32);
-  --switch-off: var(--tone-switch-track, #d4d4d8);
-  --switch-thumb: var(--tone-switch-thumb-checked, #ffffff);
-  --kbd-bg: var(--tone-bg-subtle, #fafafa);
-  --radius-sm: var(--tone-radius-sm, 6px);
-  --radius-md: var(--tone-radius-md, 10px);
-  --radius-lg: var(--tone-radius-lg, 16px);
-  --radius-pill: var(--tone-radius-pill, 9999px);
-  --shadow-xs: var(--tone-shadow-xs, 0 1px 2px rgba(9, 9, 11, 0.05));
-  --shadow-sm: var(--tone-shadow-sm, 0 1px 3px rgba(9, 9, 11, 0.06));
-  --shadow-card: var(--tone-shadow-card, 0 1px 2px rgba(9, 9, 11, 0.035), 0 1px 3px -1px rgba(9, 9, 11, 0.025));
-  --shadow-float: var(--tone-shadow-popover, 0 2px 6px -1px rgba(9, 9, 11, 0.05), 0 12px 28px -8px rgba(9, 9, 11, 0.11));
-  --ease-out: var(--tone-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  --bg: var(--tone-bg);
+  --surface: var(--tone-bg-subtle);
+  --surface-hover: var(--tone-bg-hover);
+  --surface-active: var(--tone-bg-active);
+  --surface-card: var(--tone-bg-card);
+  --border: var(--tone-border);
+  --border-strong: var(--tone-border-strong);
+  --border-control: var(--tone-border-control);
+  --ink: var(--tone-ink);
+  --ink-secondary: var(--tone-ink-secondary);
+  --ink-muted: var(--tone-ink-muted);
+  --ink-faint: var(--tone-ink-faint);
+  --primary: var(--tone-primary);
+  --primary-hover: var(--tone-primary-hover);
+  --ink-on-primary: var(--tone-ink-on-primary);
+  --brand-accent: var(--tone-accent-solid);
+  --ring: var(--tone-ring);
+  --ok: var(--tone-success);
+  --warn: var(--tone-warning);
+  --err: var(--tone-danger);
+  --switch-off: var(--tone-switch-track);
+  --switch-thumb: var(--tone-switch-thumb-checked);
+  --kbd-bg: var(--tone-bg-subtle);
+  --radius-sm: var(--tone-radius-sm);
+  --radius-md: var(--tone-radius-md);
+  --radius-lg: var(--tone-radius-lg);
+  --radius-pill: var(--tone-radius-pill);
+  --shadow-xs: var(--tone-shadow-xs);
+  --shadow-sm: var(--tone-shadow-sm);
+  --shadow-card: var(--tone-shadow-card);
+  --shadow-float: var(--tone-shadow-popover);
+  --ease-out: var(--tone-ease-out);
   --spring-snappy: linear(0, 0.0251, 0.0873, 0.1709, 0.2645, 0.3605, 0.4533, 0.5399, 0.6182, 0.6874, 0.7475, 0.7987, 0.8417, 0.8773, 0.9065, 0.9299, 0.9486, 0.9633, 0.9746, 0.9832, 0.9896, 0.9944, 0.9977, 1, 1);
   --spring-press: linear(0, 0.0673, 0.2155, 0.3875, 0.551, 0.6902, 0.8, 0.8812, 0.9377, 0.9746, 0.9967, 1.0086, 1.0138, 1.0147, 1.0135, 1.0112, 1.0086, 1.0063, 1);
   --spring-fluid: linear(0, 0.0251, 0.087, 0.17, 0.2626, 0.3572, 0.4486, 0.5337, 0.6107, 0.6789, 0.7381, 0.7888, 0.8315, 0.8671, 0.8964, 0.9203, 0.9395, 0.9548, 0.9668, 0.9761, 0.9833, 0.9888, 0.9928, 0.9958, 1);
   --topbar-h: 38px;
-}
-
-:root {
   --brand-veil: linear-gradient(
     to bottom,
-    rgba(255, 255, 255, 0.52) 0%,
-    rgba(255, 255, 255, 0) 26%,
-    rgba(255, 255, 255, 0) 70%,
-    rgba(255, 255, 255, 0.72) 100%
-  );
-}
-
-:root[data-theme="dark"],
-.dark {
-  --brand-veil: linear-gradient(
-    to bottom,
-    rgba(10, 10, 11, 0.56) 0%,
-    rgba(10, 10, 11, 0) 26%,
-    rgba(10, 10, 11, 0) 70%,
-    rgba(10, 10, 11, 0.78) 100%
+    color-mix(in srgb, var(--tone-bg) 52%, transparent) 0%,
+    transparent 26%,
+    transparent 70%,
+    color-mix(in srgb, var(--tone-bg) 72%, transparent) 100%
   );
 }
 
@@ -72,9 +82,9 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--tone-bg, #ffffff);
-  color: var(--tone-ink, #09090b);
-  font-family: var(--tone-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif);
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+  font-family: var(--tone-font-sans);
   font-size: 14px;
   line-height: 1.5;
   font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1;
@@ -245,10 +255,6 @@ body.prefs-mode .stage-pane {
   z-index: 1;
 }
 
-.brand-reg-marks {
-  color: var(--tone-stage-frame-mark, rgba(9, 9, 11, 0.14));
-}
-
 .brand-pulse-group {
   opacity: 0;
   transition: opacity 280ms var(--ease-out);
@@ -264,14 +270,14 @@ body.prefs-mode .stage-pane {
 }
 
 .brand-pulse-ring-1 {
-  stroke: var(--tone-accent-solid, #006fca);
+  stroke: var(--tone-accent-solid);
   transform-box: fill-box;
   transform-origin: center;
   animation: fabric-pulse-ring 2.6s var(--ease-out) infinite;
 }
 
 .brand-pulse-ring-2 {
-  stroke: var(--tone-accent-solid, #006fca);
+  stroke: var(--tone-accent-solid);
   opacity: 0.34;
   transform-box: fill-box;
   transform-origin: center;
@@ -280,7 +286,7 @@ body.prefs-mode .stage-pane {
 
 .brand-panel[data-state="success"] .brand-pulse-ring-1,
 .brand-panel[data-state="success"] .brand-pulse-ring-2 {
-  stroke: var(--tone-success, #1a7e64);
+  stroke: var(--tone-success);
 }
 
 .brand-lockup {
@@ -288,33 +294,14 @@ body.prefs-mode .stage-pane {
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   padding: 46px 28px 20px;
+  color: var(--tone-ink);
   -webkit-app-region: drag;
 }
 
 body.platform-nonmac .brand-lockup {
   padding-top: 24px;
-}
-
-.brand-tile {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--tone-radius-md, 10px);
-  corner-shape: var(--tone-corner-shape, superellipse(1.75));
-  background: var(--tone-bg-surface, #ffffff);
-  border: 1px solid var(--tone-border, #e8e8eb);
-  box-shadow: var(--tone-shadow-xs);
-  color: var(--tone-ink, #09090b);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.brand-tile-sm {
-  width: 32px;
-  height: 32px;
 }
 
 /* Official FdbaseMark animated states (mirrors web/src/components/FdbaseMark.tsx) */
@@ -323,6 +310,11 @@ body.platform-nonmac .brand-lockup {
   height: 20px;
   display: block;
   flex-shrink: 0;
+}
+
+.brand-mark-lg {
+  width: 24px;
+  height: 24px;
 }
 
 .fdbase-mark .fdb-orbit {
@@ -346,21 +338,21 @@ body.platform-nonmac .brand-lockup {
 
 .fdbase-mark[data-state="success"] .fdb-orbit {
   opacity: 0.78;
-  stroke: var(--tone-success, #1a7e64);
+  stroke: var(--tone-success);
   stroke-dasharray: none;
   animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
 }
 
 .fdbase-mark[data-state="success"] .fdb-core {
-  fill: var(--tone-success, #1a7e64);
+  fill: var(--tone-success);
   animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
 }
 
 .brand-wordmark {
-  font-family: var(--tone-font-display, var(--tone-font-sans));
+  font-family: var(--tone-font-display);
   font-size: 16px;
   font-weight: 600;
-  letter-spacing: -0.022em;
+  letter-spacing: var(--tone-tracking-heading);
   color: var(--tone-ink);
 }
 
@@ -380,30 +372,33 @@ body.platform-nonmac .brand-lockup {
   gap: 8px;
   height: 30px;
   padding: 0 12px;
-  border-radius: var(--tone-radius-pill, 9999px);
+  border-radius: var(--tone-radius-pill);
   corner-shape: superellipse(1.06);
 }
 
 .brand-status-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--tone-success, #1a7e64);
+  background: var(--tone-ink-faint);
   flex-shrink: 0;
   transition: background-color 200ms var(--ease-out);
 }
 
 .brand-panel[data-state="probing"] .brand-status-dot,
 .brand-panel[data-state="connecting"] .brand-status-dot {
-  background: var(--tone-accent-solid, #006fca);
-  animation: launcher-pulse-calm 1.4s ease-in-out infinite;
+  background: var(--tone-accent-solid);
+}
+
+.brand-panel[data-state="success"] .brand-status-dot {
+  background: var(--tone-success);
 }
 
 .brand-meta {
   font-size: 12px;
   font-weight: 500;
   color: var(--tone-ink-secondary);
-  letter-spacing: -0.005em;
+  letter-spacing: var(--tone-tracking-body);
 }
 
 /* --- Right Focused Stage Column --- */
@@ -422,9 +417,9 @@ body.platform-nonmac .brand-lockup {
 
 .stage-center {
   width: 100%;
-  max-width: 440px;
+  max-width: 400px;
   margin: auto 0;
-  padding-bottom: 24px;
+  padding-bottom: 28px;
 }
 
 .mobile-brand-lockup {
@@ -810,27 +805,26 @@ kbd {
   box-shadow: var(--shadow-sm);
 }
 
-/* --- Tone Segmented Control (Track + Sliding Spring Pill Thumb) --- */
+/* --- Zero-Track Floating ToneSegmentedControl (EXACT match to tonenote.chendahuang.com & LoginView) --- */
 
-.tone-seg-track {
+.tone-seg-floating {
   position: relative;
   display: inline-grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
-  padding: 3px;
-  border-radius: var(--tone-radius-pill, 9999px);
-  corner-shape: superellipse(1.06);
-  background: var(--tone-control-track, rgba(9, 9, 11, 0.055));
-  box-shadow: var(--tone-input-trough);
+  gap: 2px;
+  padding: 0;
+  border-radius: var(--tone-radius-pill);
+  background: transparent;
   flex-shrink: 0;
 }
 
 .seg-thumb {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  height: calc(100% - 6px);
-  border-radius: var(--tone-radius-pill, 9999px);
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: var(--tone-radius-pill);
   corner-shape: superellipse(1.06);
   pointer-events: none;
   transition:
@@ -843,16 +837,16 @@ kbd {
   position: relative;
   z-index: 1;
   width: 100%;
-  height: 28px;
+  height: 30px;
   padding: 0 12px;
   border: 0;
-  border-radius: var(--tone-radius-pill, 9999px);
+  border-radius: var(--tone-radius-pill);
   background: transparent;
   color: var(--tone-ink-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   box-shadow: none;
-  transition: color 140ms var(--ease-out);
+  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out);
 }
 
 .seg-label-grid {
@@ -879,6 +873,10 @@ kbd {
   color: var(--tone-ink);
 }
 
+.tone-seg-item[aria-checked="false"]:hover:not(:disabled) {
+  background: var(--tone-bg-hover);
+}
+
 .tone-seg-item:active:not(:disabled) {
   background: transparent;
   transform: none;
@@ -889,10 +887,10 @@ kbd {
   font-weight: 600;
 }
 
-/* --- Launcher Connect Card (Tone UI v1.3, aligned with LoginView) --- */
+/* --- Launcher Architectural Stage (Zero Outer Card Nesting — Tone UI P0-04) --- */
 
-.connect-card {
-  padding: 26px 28px 24px;
+.connect-stage {
+  width: 100%;
 }
 
 .connect-card-head {
@@ -900,55 +898,35 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 22px;
-}
-
-.connect-title-group {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.connect-title-emblem {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  corner-shape: var(--tone-corner-shape, superellipse(1.75));
-  background: var(--tone-bg-subtle);
-  border: 1px solid var(--tone-border);
-  color: var(--tone-ink);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.connect-title-emblem .fdbase-mark {
-  width: 17px;
-  height: 17px;
+  margin-bottom: 24px;
 }
 
 .connect-card-head h1 {
   margin: 0;
-  font-family: var(--tone-font-display, var(--tone-font-sans));
-  font-size: 18px;
+  font-family: var(--tone-font-display);
+  font-size: 22px;
   font-weight: 600;
-  letter-spacing: var(--tone-tracking-heading, -0.02em);
-  line-height: 1.3;
+  letter-spacing: var(--tone-tracking-display);
+  line-height: 1.25;
   color: var(--tone-ink);
 }
 
 .connect-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
 }
 
 .connect-field {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
+}
+
+.connect-field .field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tone-ink-secondary);
 }
 
 @keyframes tone-error-shake {
@@ -1051,15 +1029,15 @@ kbd {
   width: 100%;
   height: 40px;
   border: 1px solid transparent;
-  border-radius: var(--tone-radius-md, 10px);
-  corner-shape: var(--tone-corner-shape, superellipse(1.75));
+  border-radius: var(--tone-radius-md);
+  corner-shape: var(--tone-corner-shape);
   background: var(--tone-primary);
   color: var(--tone-ink-on-primary);
   box-shadow: var(--tone-bevel-primary);
   font-size: 14px;
   font-weight: 500;
-  letter-spacing: -0.005em;
-  gap: 8px;
+  letter-spacing: var(--tone-tracking-body);
+  gap: 7px;
   transition:
     background-color 140ms var(--ease-out),
     box-shadow 140ms var(--ease-out),
@@ -1078,19 +1056,19 @@ kbd {
 }
 
 .tone-stateful-btn[data-status="success"] {
-  background: var(--tone-success-solid, #1a7e64);
-  color: var(--tone-ink-on-success, #ffffff);
+  background: var(--tone-success-solid);
+  color: var(--tone-ink-on-success);
   box-shadow: var(--tone-bevel-solid);
 }
 
 .tone-stateful-btn[data-status="error"] {
-  background: var(--tone-danger-solid, #ce2d32);
-  color: var(--tone-ink-on-danger, #ffffff);
+  background: var(--tone-danger-solid);
+  color: var(--tone-ink-on-danger);
   box-shadow: var(--tone-bevel-solid);
 }
 
 .tone-stateful-btn[data-status="error"]:hover:not(:disabled) {
-  background: var(--tone-danger-solid-hover, #bc1423);
+  background: var(--tone-danger-solid-hover);
 }
 
 .stateful-icon {
@@ -1100,6 +1078,11 @@ kbd {
   width: 15px;
   height: 15px;
   flex-shrink: 0;
+  transition: transform 160ms var(--ease-out);
+}
+
+.tone-stateful-btn[data-status="idle"]:hover:not(:disabled) .stateful-icon {
+  transform: translateX(2px);
 }
 
 @keyframes tone-spin {
@@ -1129,29 +1112,27 @@ kbd {
   animation: tone-check-draw 260ms var(--ease-out) both;
 }
 
-/* Live Probe / Verified Server Preview Banner */
+/* Live Probe / Verified Server Preview Banner (Calm Architectural Neutral Surface, Zero Pastel Wash) */
 .probe-banner {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--tone-radius-md, 10px);
-  corner-shape: var(--tone-corner-shape, superellipse(1.75));
+  padding: 9px 12px;
+  border-radius: var(--tone-radius-md);
+  corner-shape: var(--tone-corner-shape);
   background: var(--tone-bg-subtle);
   border: 1px solid var(--tone-border);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--tone-ink-secondary);
 }
 
 .probe-banner.is-verified {
-  background: var(--tone-success-soft, #e9f8f2);
-  border-color: var(--tone-success-border, #bcdfd2);
+  border-color: var(--tone-success-border);
   color: var(--tone-ink);
 }
 
 .probe-banner.is-warn {
-  background: var(--tone-warning-soft, #fef2e3);
-  border-color: var(--tone-warning-border, #eed1ae);
+  border-color: var(--tone-warning-border);
   color: var(--tone-ink);
 }
 
@@ -1273,15 +1254,15 @@ kbd {
   flex-shrink: 0;
 }
 
-/* --- Authentic Tone UI Inline Alert Surface (Zero Left Stripe, Zero Nested Card Bloat) --- */
+/* --- Authentic Tone UI Inline Alert Surface (.tone-alert-surface: Neutral Paper, Zero Pastel Wash, Zero Left Stripe) --- */
 
 .tone-inline-alert {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 11px 13px;
-  border-radius: 12px;
-  corner-shape: var(--tone-corner-shape, superellipse(1.75));
+  padding: 11px 14px;
+  border-radius: var(--tone-radius-lg);
+  corner-shape: var(--tone-corner-shape);
   border: 1px solid var(--tone-border);
   background: var(--tone-bg-subtle);
   color: var(--tone-ink);
@@ -1289,12 +1270,10 @@ kbd {
 
 .tone-inline-alert[data-tone="destructive"] {
   border-color: var(--tone-danger-border);
-  background: var(--tone-danger-soft);
 }
 
 .tone-inline-alert[data-tone="warning"] {
   border-color: var(--tone-warning-border);
-  background: var(--tone-warning-soft);
 }
 
 .tone-alert-main {
@@ -1397,8 +1376,8 @@ kbd {
 }
 
 .fp-code {
-  font-family: var(--tone-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11.5px;
+  font-family: var(--tone-font-mono);
+  font-size: 12px;
   line-height: 1.5;
   color: var(--tone-ink);
   word-break: break-word;
@@ -1435,25 +1414,25 @@ kbd {
 }
 
 .connect-ritual[data-state="success"] .ritual-beam {
-  stroke: var(--tone-success, #1a7e64);
+  stroke: var(--tone-success);
   stroke-dasharray: none;
   animation: none;
 }
 
 .connect-ritual[data-state="success"] .ritual-center-halo,
 .connect-ritual[data-state="success"] .ritual-target-ring {
-  stroke: var(--tone-success, #1a7e64);
+  stroke: var(--tone-success);
   animation: none;
   opacity: 0.35;
 }
 
 .connect-ritual[data-state="success"] .ritual-mark-core {
-  fill: var(--tone-success, #1a7e64);
+  fill: var(--tone-success);
   animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
 }
 
 .connect-ritual[data-state="success"] .ritual-mark-orbit {
-  stroke: var(--tone-success, #1a7e64);
+  stroke: var(--tone-success);
   stroke-dasharray: none;
   animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
 }
@@ -1520,11 +1499,11 @@ kbd {
 }
 
 .ritual-step[data-state="active"] .ritual-step-indicator {
-  color: var(--tone-accent-solid, #006fca);
+  color: var(--tone-accent-solid);
 }
 
 .ritual-step[data-state="done"] .ritual-step-indicator {
-  color: var(--tone-success, #1a7e64);
+  color: var(--tone-success);
 }
 
 .ritual-step-label {

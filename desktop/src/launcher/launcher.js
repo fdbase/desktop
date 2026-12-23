@@ -1335,7 +1335,7 @@
     const activeBtn = launcherMode === "pair" ? modePairBtn : modeUrlBtn;
     const w = activeBtn.offsetWidth;
     if (!w) return;
-    const offset = activeBtn.offsetLeft - 3;
+    const offset = activeBtn.offsetLeft;
     modeThumbEl.style.width = `${w}px`;
     modeThumbEl.style.transform = `translateX(${offset}px)`;
     modeThumbEl.style.opacity = "1";
@@ -1479,6 +1479,7 @@
     }
 
     renderEmptyGuide();
+    syncSegmentedThumb();
     requestAnimationFrame(syncSegmentedThumb);
     if (opts && opts.focus) {
       urlInput.focus();

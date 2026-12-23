@@ -52,7 +52,7 @@ const TOP_CHROME_HEIGHT = 36;
 const QUICK_CAPTURE_ACCELERATOR = "Alt+Space";
 const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
 const ALLOWED_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write", "media"]);
-const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".json": "application/json; charset=utf-8" };
+const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".json": "application/json; charset=utf-8" };
 
 export const resolveWindowBackgroundColor = (dark = false): string => (dark ? TONE_WINDOW_BG_DARK : TONE_WINDOW_BG_LIGHT);
 export const serverPartitionForId = (serverId: string): string => `persist:fdbase-srv-${serverId}`;
