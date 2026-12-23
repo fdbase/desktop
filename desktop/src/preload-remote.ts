@@ -25,10 +25,14 @@ import type {
   LocalCapabilities,
   LocalCapabilitiesPatch,
   NodeBindingStatus,
+  NotifyNativeInput,
   OidcLoginResult,
   RespondLocalPermissionInput,
+  RetrySpooledAudioResult,
+  SaveSpooledAudioInput,
   SelectAllowedRootResult,
   ServerMetaIPC,
+  SpooledAudioEntry,
   StartLocalRunRequest,
   StartLocalRunResult,
   SyncCompanionInput,
@@ -115,6 +119,11 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   CACHE_AND_OPEN_FILE: "fdbase:files:cache-and-open",
   GET_FILE_CACHE_STATS: "fdbase:files:cache-stats",
   CLEAR_FILE_CACHE: "fdbase:files:cache-clear",
+  SPOOL_MEETING_AUDIO: "fdbase:meetings:spool-audio",
+  LIST_SPOOLED_AUDIO: "fdbase:meetings:spool-list",
+  RETRY_SPOOLED_AUDIO: "fdbase:meetings:spool-retry",
+  DELETE_SPOOLED_AUDIO: "fdbase:meetings:spool-delete",
+  NOTIFY_NATIVE: "fdbase:notify:native",
   EVENT_DEEP_LINK: "fdbase:event:deep-link",
   EVENT_COMPUTE_STATE: "fdbase:event:compute-state",
   EVENT_TASK_EXECUTOR_STATE: "fdbase:event:executor-state",
@@ -158,6 +167,11 @@ export interface FDBaseRemoteDesktopBridge {
   readonly cacheAndOpenFile: (input: CacheAndOpenFileInput) => Promise<CacheAndOpenFileResult>;
   readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
   readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
+  readonly spoolMeetingAudio: (input: SaveSpooledAudioInput) => Promise<SpooledAudioEntry>;
+  readonly listSpooledAudio: () => Promise<readonly SpooledAudioEntry[]>;
+  readonly retrySpooledAudio: (id: string) => Promise<RetrySpooledAudioResult>;
+  readonly deleteSpooledAudio: (id: string) => Promise<boolean>;
+  readonly notifyNative: (payload: NotifyNativeInput) => Promise<boolean>;
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;
@@ -404,6 +418,80 @@ export function createRemotePreloadBridge(ipcRenderer: IpcRendererLike): FDBaseR
       ipcRenderer.invoke(REMOTE_IPC_CHANNELS.GET_FILE_CACHE_STATS) as Promise<FileCacheStatsIPC>,
     clearFileCache: () =>
       ipcRenderer.invoke(REMOTE_IPC_CHANNELS.CLEAR_FILE_CACHE) as Promise<ClearFileCacheResultIPC>,
+    spoolMeetingAudio: (input: SaveSpooledAudioInput) => {
+      try {
+        if (!input || typeof input !== "object") {
+          throw new Error("spoolMeetingAudio requires an input object");
+        }
+        const title = validateNonEmptyString(input.title, "title");
+        const mimeType = validateNonEmptyString(input.mimeType, "mimeType");
+        const audioBase64 = validateNonEmptyString(input.audioBase64, "audioBase64");
+        return ipcRenderer.invoke(REMOTE_IPC_CHANNELS.SPOOL_MEETING_AUDIO, {
+          ...(typeof input.id === "string" && input.id.trim() ? { id: input.id.trim() } : {}),
+          title,
+          ...(typeof input.spaceSlug === "string" && input.spaceSlug.trim()
+            ? { spaceSlug: input.spaceSlug.trim() }
+            : {}),
+          mimeType,
+          audioBase64,
+          ...(typeof input.durationMs === "number" && Number.isFinite(input.durationMs)
+            ? { durationMs: input.durationMs }
+            : {}),
+          ...(input.captureMode === "system_and_mic" || input.captureMode === "mic"
+            ? { captureMode: input.captureMode }
+            : {}),
+        }) as Promise<SpooledAudioEntry>;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    listSpooledAudio: () =>
+      ipcRenderer.invoke(REMOTE_IPC_CHANNELS.LIST_SPOOLED_AUDIO) as Promise<
+        readonly SpooledAudioEntry[]
+      >,
+    retrySpooledAudio: (id: string) => {
+      try {
+        const cleanId = validateNonEmptyString(id, "id");
+        return ipcRenderer.invoke(
+          REMOTE_IPC_CHANNELS.RETRY_SPOOLED_AUDIO,
+          cleanId,
+        ) as Promise<RetrySpooledAudioResult>;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    deleteSpooledAudio: (id: string) => {
+      try {
+        const cleanId = validateNonEmptyString(id, "id");
+        return ipcRenderer.invoke(
+          REMOTE_IPC_CHANNELS.DELETE_SPOOLED_AUDIO,
+          cleanId,
+        ) as Promise<boolean>;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    notifyNative: (payload: NotifyNativeInput) => {
+      try {
+        if (!payload || typeof payload !== "object") {
+          throw new Error("notifyNative requires a payload object");
+        }
+        const title = validateNonEmptyString(payload.title, "title");
+        const body = validateNonEmptyString(payload.body, "body");
+        return ipcRenderer.invoke(REMOTE_IPC_CHANNELS.NOTIFY_NATIVE, {
+          title,
+          body,
+          ...(typeof payload.routePath === "string" && payload.routePath.trim()
+            ? { routePath: payload.routePath.trim() }
+            : {}),
+          ...(typeof payload.tag === "string" && payload.tag.trim()
+            ? { tag: payload.tag.trim() }
+            : {}),
+        }) as Promise<boolean>;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
     onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => {
       const wrapped = (_event: unknown, payload: unknown) => {
         if (payload && typeof payload === "object" && "routePath" in payload) {

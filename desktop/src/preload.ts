@@ -16,11 +16,15 @@ import type {
   LocalCapabilities,
   LocalCapabilitiesPatch,
   NodeBindingStatus,
+  NotifyNativeInput,
   OidcLoginResult,
   RespondLocalPermissionInput,
+  RetrySpooledAudioResult,
+  SaveSpooledAudioInput,
   SelectAllowedRootResult,
   ServerMetaIPC,
   ServerTrustLevel,
+  SpooledAudioEntry,
   StartLocalRunRequest,
   StartLocalRunResult,
   SyncCompanionInput,
@@ -70,6 +74,11 @@ export const IPC_CHANNELS = Object.freeze({
   CACHE_AND_OPEN_FILE: REMOTE_IPC_CHANNELS.CACHE_AND_OPEN_FILE,
   GET_FILE_CACHE_STATS: REMOTE_IPC_CHANNELS.GET_FILE_CACHE_STATS,
   CLEAR_FILE_CACHE: REMOTE_IPC_CHANNELS.CLEAR_FILE_CACHE,
+  SPOOL_MEETING_AUDIO: REMOTE_IPC_CHANNELS.SPOOL_MEETING_AUDIO,
+  LIST_SPOOLED_AUDIO: REMOTE_IPC_CHANNELS.LIST_SPOOLED_AUDIO,
+  RETRY_SPOOLED_AUDIO: REMOTE_IPC_CHANNELS.RETRY_SPOOLED_AUDIO,
+  DELETE_SPOOLED_AUDIO: REMOTE_IPC_CHANNELS.DELETE_SPOOLED_AUDIO,
+  NOTIFY_NATIVE: REMOTE_IPC_CHANNELS.NOTIFY_NATIVE,
   EVENT_DEEP_LINK: REMOTE_IPC_CHANNELS.EVENT_DEEP_LINK,
   EVENT_COMPUTE_STATE: REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE,
   EVENT_TASK_EXECUTOR_STATE: REMOTE_IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE,
@@ -131,6 +140,11 @@ export interface FDBaseDesktopBridge {
   readonly cacheAndOpenFile: (input: CacheAndOpenFileInput) => Promise<CacheAndOpenFileResult>;
   readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
   readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
+  readonly spoolMeetingAudio: (input: SaveSpooledAudioInput) => Promise<SpooledAudioEntry>;
+  readonly listSpooledAudio: () => Promise<readonly SpooledAudioEntry[]>;
+  readonly retrySpooledAudio: (id: string) => Promise<RetrySpooledAudioResult>;
+  readonly deleteSpooledAudio: (id: string) => Promise<boolean>;
+  readonly notifyNative: (payload: NotifyNativeInput) => Promise<boolean>;
   readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
   readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
   readonly onTaskExecutorState: (listener: (snapshot: TaskExecutorStatusIPC) => void) => () => void;

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Post-compile build helper for FDBase Desktop:
- * 1. Promotes CommonJS preload bundles to `dist/preload-shell.cjs` and `dist/preload-remote.cjs`
- *    so Electron `sandbox: true` loads them synchronously without ESM failures (ADR-03).
+ * 1. Promotes CommonJS preload bundles to `dist/preload-shell.cjs`, `dist/preload-remote.cjs`,
+ *    and `dist/preload-quick-capture.cjs` so Electron `sandbox: true` loads them synchronously
+ *    without ESM failures (ADR-03).
  * 2. Copies static `fdb-app://shell` launcher assets from `src/launcher/` to `dist/launcher/`.
  */
 import fs from "node:fs";
@@ -28,7 +29,7 @@ function copyDirRecursive(srcDir, destDir) {
 }
 
 // 1. Promote CJS preload scripts -> .cjs
-const preloadNames = ["preload-shell", "preload-remote"];
+const preloadNames = ["preload-shell", "preload-remote", "preload-quick-capture"];
 for (const name of preloadNames) {
   const compiledJs = path.join(preloadTmpDir, `${name}.js`);
   const targetCjs = path.join(distDir, `${name}.cjs`);
@@ -49,4 +50,4 @@ if (fs.existsSync(launcherSrc)) {
   copyDirRecursive(launcherSrc, launcherDest);
 }
 
-console.log("copy-assets: promoted preload-{shell,remote}.cjs and synced dist/launcher/");
+console.log("copy-assets: promoted preload-{shell,remote,quick-capture}.cjs and synced dist/launcher/");

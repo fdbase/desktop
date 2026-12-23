@@ -5,6 +5,8 @@
  * synchronously without ESM failures (ADR-03).
  */
 import type {
+  AddWatchFolderShellInput,
+  AddWatchFolderShellResult,
   AllowedRootsSnapshot,
   ChromeActionInput,
   ChromeStateIPC,
@@ -34,6 +36,8 @@ import type {
   ServerCertInspectionResult,
   ServerComputeSummaryIPC,
   ShellRouteEventIPC,
+  WatchFolderConfig,
+  WatchFolderSyncResult,
 } from "./ipc-types.js";
 import type { DesktopAppInfo } from "./preload.js";
 import type {
@@ -80,6 +84,11 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   REVEAL_PATH: "fdbase:shell:reveal-path",
   GET_FILE_CACHE_STATS: "fdbase:files:cache-stats",
   CLEAR_FILE_CACHE: "fdbase:files:cache-clear",
+  LIST_WATCH_FOLDERS: "fdbase:shell:watch-folders:list",
+  ADD_WATCH_FOLDER: "fdbase:shell:watch-folders:add",
+  REMOVE_WATCH_FOLDER: "fdbase:shell:watch-folders:remove",
+  TOGGLE_WATCH_FOLDER: "fdbase:shell:watch-folders:toggle",
+  SYNC_WATCH_FOLDER_NOW: "fdbase:shell:watch-folders:sync-now",
   FIND_IN_PAGE: "fdbase:shell:find:query",
   STOP_FIND_IN_PAGE: "fdbase:shell:find:stop",
   CHROME_ACTION: "fdbase:shell:chrome:action",
@@ -153,6 +162,11 @@ export interface FDBaseShellBridge {
   readonly revealPath: (targetPath: string) => Promise<boolean>;
   readonly getFileCacheStats: () => Promise<FileCacheStatsIPC>;
   readonly clearFileCache: () => Promise<ClearFileCacheResultIPC>;
+  readonly listWatchFolders: (serverId?: string) => Promise<WatchFolderConfig[]>;
+  readonly addWatchFolder: (input: AddWatchFolderShellInput) => Promise<AddWatchFolderShellResult>;
+  readonly removeWatchFolder: (id: string) => Promise<boolean>;
+  readonly toggleWatchFolder: (id: string, enabled: boolean) => Promise<WatchFolderConfig>;
+  readonly syncWatchFolderNow: (id: string) => Promise<WatchFolderSyncResult>;
   readonly findInPage: (text: string, options?: FindInPageOptions) => Promise<boolean>;
   readonly stopFindInPage: () => Promise<boolean>;
   readonly onFindResult: (listener: (result: FindInPageResultIPC) => void) => () => void;
@@ -461,6 +475,59 @@ export function createShellPreloadBridge(ipcRenderer: IpcRendererLike): FDBaseSh
       ipcRenderer.invoke(SHELL_IPC_CHANNELS.GET_FILE_CACHE_STATS) as Promise<FileCacheStatsIPC>,
     clearFileCache: () =>
       ipcRenderer.invoke(SHELL_IPC_CHANNELS.CLEAR_FILE_CACHE) as Promise<ClearFileCacheResultIPC>,
+    listWatchFolders: (serverId?: string) =>
+      ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.LIST_WATCH_FOLDERS,
+        typeof serverId === "string" && serverId.trim() ? serverId.trim() : undefined,
+      ) as Promise<WatchFolderConfig[]>,
+    addWatchFolder: (input: AddWatchFolderShellInput) => {
+      if (!input || typeof input !== "object" || typeof input.serverId !== "string" || !input.serverId.trim()) {
+        return Promise.reject(new Error("addWatchFolder requires a valid serverId"));
+      }
+      const spaceSlug = typeof input.spaceSlug === "string" ? input.spaceSlug.trim() : "";
+      if (!spaceSlug) {
+        return Promise.reject(new Error("addWatchFolder requires a valid spaceSlug"));
+      }
+      return ipcRenderer.invoke(SHELL_IPC_CHANNELS.ADD_WATCH_FOLDER, {
+        serverId: input.serverId.trim(),
+        spaceSlug,
+        ...(typeof input.remotePrefix === "string" && input.remotePrefix.trim()
+          ? { remotePrefix: input.remotePrefix.trim() }
+          : {}),
+        ...(typeof input.localDir === "string" && input.localDir.trim()
+          ? { localDir: input.localDir.trim() }
+          : {}),
+        ...(input.enabled !== undefined ? { enabled: Boolean(input.enabled) } : {}),
+      }) as Promise<AddWatchFolderShellResult>;
+    },
+    removeWatchFolder: (id: string) => {
+      if (typeof id !== "string" || !id.trim()) {
+        return Promise.reject(new Error("watch folder id must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.REMOVE_WATCH_FOLDER,
+        id.trim(),
+      ) as Promise<boolean>;
+    },
+    toggleWatchFolder: (id: string, enabled: boolean) => {
+      if (typeof id !== "string" || !id.trim()) {
+        return Promise.reject(new Error("watch folder id must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.TOGGLE_WATCH_FOLDER,
+        id.trim(),
+        Boolean(enabled),
+      ) as Promise<WatchFolderConfig>;
+    },
+    syncWatchFolderNow: (id: string) => {
+      if (typeof id !== "string" || !id.trim()) {
+        return Promise.reject(new Error("watch folder id must be a non-empty string"));
+      }
+      return ipcRenderer.invoke(
+        SHELL_IPC_CHANNELS.SYNC_WATCH_FOLDER_NOW,
+        id.trim(),
+      ) as Promise<WatchFolderSyncResult>;
+    },
   });
 }
 

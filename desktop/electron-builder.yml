@@ -41,6 +41,8 @@ mac:
     LSMinimumSystemVersion: "12.0"
     NSHighResolutionCapable: true
     NSLocalNetworkUsageDescription: FDBase Desktop discovers and connects to FDBase servers and local inference runtimes on your local network.
+    NSMicrophoneUsageDescription: FDBase Desktop uses your microphone to record meetings for transcription and AI summaries. / FDBase 桌面端需要访问麦克风以录制会议音频并生成转写与纪要。
+    NSScreenCaptureUsageDescription: FDBase Desktop uses macOS ScreenCaptureKit to capture system audio (such as remote meeting participants) for dual-track meeting recording. / FDBase 桌面端需要屏幕与系统音频录制权限以采集会议软件的系统声音（双轨内录）。
     NSBonjourServices:
       - _fdbase._tcp
   target:

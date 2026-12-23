@@ -839,6 +839,9 @@ export class ServerManager {
       if (typeof parsed.preferences["showTopChrome"] === "boolean") {
         loadedPrefs["showTopChrome"] = parsed.preferences["showTopChrome"];
       }
+      if (typeof parsed.preferences["quickCaptureEnabled"] === "boolean") {
+        loadedPrefs["quickCaptureEnabled"] = parsed.preferences["quickCaptureEnabled"];
+      }
       this.preferences = loadedPrefs as unknown as DesktopAppPreferences;
     }
   }
@@ -1070,6 +1073,9 @@ export class ServerManager {
     }
     if (typeof patchRec["showTopChrome"] === "boolean") {
       nextRec["showTopChrome"] = patchRec["showTopChrome"];
+    }
+    if (typeof patchRec["quickCaptureEnabled"] === "boolean") {
+      nextRec["quickCaptureEnabled"] = patchRec["quickCaptureEnabled"];
     }
     this.preferences = nextRec as unknown as DesktopAppPreferences;
     this.save();

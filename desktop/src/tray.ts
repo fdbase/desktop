@@ -24,6 +24,8 @@ export interface TrayMenuState {
 
 export interface TrayMenuActions {
   readonly onOpenWorkbench: () => void;
+  readonly onOpenQuickCapture?: () => void;
+  readonly onStartMeetingRecording?: () => void;
   readonly onOpenServerLauncher?: () => void;
   readonly onOpenPreferences?: () => void;
   readonly onOpenLocalDiscovery?: () => void;
@@ -173,6 +175,24 @@ export function buildTrayMenuTemplate(
       label: isZh ? "打开工作台" : "Open Workbench",
       click: () => actions.onOpenWorkbench(),
     },
+    ...(actions.onOpenQuickCapture
+      ? [
+          {
+            id: "quick-capture",
+            label: isZh ? "快速速记 (⌥Space)" : "Quick Capture (⌥Space)",
+            click: () => actions.onOpenQuickCapture?.(),
+          },
+        ]
+      : []),
+    ...(actions.onStartMeetingRecording
+      ? [
+          {
+            id: "start-meeting-recording",
+            label: isZh ? "开始会议录音" : "Start Meeting Recording",
+            click: () => actions.onStartMeetingRecording?.(),
+          },
+        ]
+      : []),
     {
       id: "switch-server",
       label: isZh ? "切换服务器" : "Switch Server",

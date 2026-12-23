@@ -15,6 +15,12 @@ import type {
   WebContentsView,
   WindowOpenHandlerResponse,
 } from "electron";
+import {
+  MeetingAudioSpool,
+  type RetrySpooledAudioResult,
+  type SaveSpooledAudioInput,
+  type SpooledAudioEntry,
+} from "./audio-spool.js";
 import { SharedCredentialStore } from "./companion/credentials.js";
 import {
   ALL_COMPANION_TARGET_IDS,
@@ -41,6 +47,8 @@ import type {
 } from "./harness/types.js";
 import {
   DEFAULT_LOCAL_CAPABILITY_FLAGS,
+  type AddWatchFolderShellInput,
+  type AddWatchFolderShellResult,
   type BindNodeCredentialsInput,
   type ChromeActionInput,
   type ChromeStateIPC,
@@ -60,11 +68,16 @@ import {
   type LocalCapabilities,
   type LocalCapabilitiesPatch,
   type NodeBindingStatus,
+  type NotifyNativeInput,
   type OfflineShellState,
   type OidcLoginResult,
   type PairPreviewInfo,
   type PendingPairState,
   type ProbeServerOptions,
+  type QuickCaptureClipboardIPC,
+  type QuickCaptureContextIPC,
+  type QuickCaptureSubmitInput,
+  type QuickCaptureSubmitResult,
   type RespondLocalPermissionInput,
   type SelectAllowedRootResult,
   type ServerCapabilitiesConfigIPC,
@@ -81,6 +94,7 @@ import {
 import { discoverLocalIntelligence } from "./local-discovery.js";
 import { DesktopOidcLoopbackManager } from "./oidc-loopback.js";
 import { IPC_CHANNELS, type DesktopAppInfo } from "./preload.js";
+import { QUICK_CAPTURE_IPC_CHANNELS } from "./preload-quick-capture.js";
 import { SHELL_IPC_CHANNELS, type ShellCompanionConfigIPC } from "./preload-shell.js";
 import {
   buildSecureWebPreferences,
@@ -116,6 +130,14 @@ import {
   type TrayDiscoverySummary,
   type TrayLike,
 } from "./tray.js";
+import {
+  uploadFileToSpaceVFS,
+  WATCH_FOLDERS_FILENAME,
+  WatchFolderManager,
+  type SpaceUploadFetchLike,
+  type WatchFolderConfig,
+  type WatchFolderSyncResult,
+} from "./watch-folder.js";
 
 export { createSpkiPinnedFetch };
 
@@ -135,6 +157,11 @@ const MIN_WINDOW_HEIGHT = 640;
 const MIN_ZOOM_FACTOR = 0.5;
 const MAX_ZOOM_FACTOR = 2.0;
 const MAX_DIAGNOSTIC_EVENTS = 200;
+const QUICK_CAPTURE_ACCELERATOR = "Alt+Space";
+const QUICK_CAPTURE_WIDTH = 580;
+const QUICK_CAPTURE_HEIGHT = 220;
+const DEFAULT_NOTIFICATION_RATE_LIMIT_MS = 5_000;
+const CONTROL_CHAR_STRIP_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 const ALLOWED_SERVER_PERMISSIONS = new Set([
   "notifications",
   "clipboard-sanitized-write",
@@ -242,6 +269,22 @@ export interface SessionPartitionLike {
         ) => boolean)
       | null,
   ): void;
+  setDisplayMediaRequestHandler?(
+    handler:
+      | ((
+          request: {
+            readonly frame?: { readonly url?: string } | null;
+            readonly audioRequested?: boolean;
+            readonly videoRequested?: boolean;
+          },
+          callback: (streams: {
+            readonly video?: unknown;
+            readonly audio?: "loopback" | "loopbackWithMute" | unknown;
+          }) => void,
+        ) => void)
+      | null,
+    options?: { readonly useSystemPicker?: boolean },
+  ): void;
 }
 
 export interface SessionApiLike {
@@ -271,6 +314,41 @@ export interface PowerSaveBlockerLike {
 
 export interface PowerMonitorLike {
   on(event: "suspend" | "resume", listener: () => void): unknown;
+}
+
+export interface GlobalShortcutApiLike {
+  register(accelerator: string, callback: () => void): boolean;
+  unregister(accelerator: string): void;
+  unregisterAll?(): void;
+  isRegistered?(accelerator: string): boolean;
+}
+
+export interface DesktopCapturerSourceLike {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface DesktopCapturerApiLike {
+  getSources(options: {
+    readonly types: readonly ("screen" | "window")[];
+    readonly thumbnailSize?: { readonly width: number; readonly height: number };
+  }): Promise<readonly DesktopCapturerSourceLike[]>;
+}
+
+export interface NotificationLike {
+  on(event: "click" | "close" | "show", listener: () => void): unknown;
+  show(): void;
+  close?(): void;
+}
+
+export interface NotificationConstructorLike {
+  new (options: { readonly title: string; readonly body: string; readonly silent?: boolean }): NotificationLike;
+  isSupported?(): boolean;
+}
+
+export interface ClipboardImageLike {
+  isEmpty(): boolean;
+  toDataURL(): string;
 }
 
 export interface ElectronRuntimeLike {
@@ -312,8 +390,13 @@ export interface ElectronRuntimeLike {
   };
   readonly nativeTheme?: NativeThemeLike;
   readonly screen?: ScreenApiLike;
+  readonly globalShortcut?: GlobalShortcutApiLike;
+  readonly desktopCapturer?: DesktopCapturerApiLike;
+  readonly Notification?: NotificationConstructorLike;
   readonly clipboard?: {
     writeText(text: string): void;
+    readText?(): string;
+    readImage?(): ClipboardImageLike | null;
   };
   readonly safeStorage: {
     isEncryptionAvailable(): boolean;
@@ -363,7 +446,11 @@ export interface DesktopAppOptions {
   readonly preloadPath?: string;
   readonly shellPreloadPath?: string;
   readonly remotePreloadPath?: string;
+  readonly quickCapturePreloadPath?: string;
   readonly launcherDir?: string;
+  readonly audioSpoolMaxBytes?: number;
+  readonly watchFolderDebounceMs?: number;
+  readonly notificationRateLimitMs?: number;
   /** @deprecated Legacy HTTP daemon is disabled; single outbound Reverse WS is controlled per server. */
   readonly autoStartComputeNode?: boolean;
   readonly seedDefaultLocalServer?: boolean;
@@ -623,9 +710,15 @@ export class FDBaseDesktopApp {
   private readonly companionSync: CompanionSyncManager;
   private readonly sharedCredentials: SharedCredentialStore;
   private readonly fileCache: LocalFileCache;
+  private readonly audioSpool: MeetingAudioSpool;
+  private readonly watchFolderManager: WatchFolderManager;
   private readonly trayController: DesktopTrayController;
+  private readonly notificationRateLimitMs: number;
+  private readonly notificationLastShownAt = new Map<string, number>();
 
   private mainWindow: BrowserWindow | null = null;
+  private quickCaptureWindow: BrowserWindow | null = null;
+  private quickCaptureShortcutRegistered = false;
   private baseWindow: BaseWindow | null = null;
   private shellView: WebContentsView | null = null;
   private chromeView: WebContentsView | null = null;
@@ -781,6 +874,40 @@ export class FDBaseDesktopApp {
       baseDir: path.join(this.userDataDir, "file-cache"),
     });
 
+    this.audioSpool = new MeetingAudioSpool({
+      baseDir: path.join(this.userDataDir, "audio-spool"),
+      ...(options.audioSpoolMaxBytes ? { maxRecordingBytes: options.audioSpoolMaxBytes } : {}),
+    });
+
+    this.watchFolderManager = new WatchFolderManager({
+      configPath: path.join(this.userDataDir, WATCH_FOLDERS_FILENAME),
+      uploader: async (serverId, spaceSlug, relPath, _filename, buffer, mimeType) => {
+        const srv = this.serverManager.getServer(serverId);
+        if (!srv) {
+          throw new Error(`Server "${serverId}" not found`);
+        }
+        await uploadFileToSpaceVFS({
+          serverOrigin: srv.url,
+          spaceSlug,
+          relPath,
+          buffer,
+          mimeType,
+          fetchImpl: this.createSpaceUploadFetchAdapter(serverId),
+        });
+      },
+      ...(options.watchFolderDebounceMs !== undefined
+        ? { debounceMs: options.watchFolderDebounceMs }
+        : {}),
+      logger: (level, message) => {
+        this.recordDiagnosticEvent(level, "watch-folder", message);
+      },
+    });
+
+    this.notificationRateLimitMs = Math.max(
+      0,
+      Math.floor(options.notificationRateLimitMs ?? DEFAULT_NOTIFICATION_RATE_LIMIT_MS),
+    );
+
     if (this.electron.nativeTheme) {
       try {
         this.electron.nativeTheme.themeSource = this.getEffectiveThemeSource();
@@ -798,6 +925,12 @@ export class FDBaseDesktopApp {
       },
       {
         onOpenWorkbench: () => this.showOrCreateWindow(),
+        onOpenQuickCapture: () => {
+          void this.openQuickCapture();
+        },
+        onStartMeetingRecording: () => {
+          void this.startMeetingRecording();
+        },
         onOpenServerLauncher: () => {
           void this.openServerLauncher("/");
         },
@@ -854,6 +987,8 @@ export class FDBaseDesktopApp {
       this.installApplicationMenu();
       this.trayController.init(this.getTrayState());
       this.showOrCreateWindow();
+      this.watchFolderManager.startAll();
+      this.syncQuickCaptureShortcut();
 
       const active = this.serverManager.getActiveServer();
       if (active) {
@@ -888,6 +1023,14 @@ export class FDBaseDesktopApp {
 
   getOidcManager(): DesktopOidcLoopbackManager {
     return this.oidcManager;
+  }
+
+  getAudioSpool(): MeetingAudioSpool {
+    return this.audioSpool;
+  }
+
+  getWatchFolderManager(): WatchFolderManager {
+    return this.watchFolderManager;
   }
 
   getDeviceId(): string {
@@ -999,6 +1142,8 @@ export class FDBaseDesktopApp {
     this.recordDiagnosticEvent("info", "server", `Removed server ${serverId}`);
     await this.harnessManager.cancelRunsByServer(serverId, "Server removed");
     this.syncReplayer.clearServer(serverId);
+    this.watchFolderManager.stopForServer(serverId);
+    this.audioSpool.clearServer(serverId);
     this.disconnectReverseWsForServer(serverId);
     this.computeEnabledByServer.delete(serverId);
     this.computeErrorByServer.delete(serverId);
@@ -1018,6 +1163,7 @@ export class FDBaseDesktopApp {
       partSession?.setCertificateVerifyProc?.(null);
       partSession?.setPermissionRequestHandler?.(null);
       partSession?.setPermissionCheckHandler?.(null);
+      partSession?.setDisplayMediaRequestHandler?.(null);
       await partSession?.clearStorageData?.();
     } catch {
       // Non-fatal in test mocks.
@@ -1364,6 +1510,7 @@ export class FDBaseDesktopApp {
     await this.harnessManager.cancelRunsByServer(serverId, "Authentication revoked");
     this.clearPendingNoncesForServer(serverId);
     this.syncReplayer.clearServer(serverId);
+    this.watchFolderManager.stopForServer(serverId);
     this.disconnectReverseWsForServer(serverId);
     this.computeEnabledByServer.set(serverId, false);
     this.syncPowerSaveBlocker();
@@ -1412,6 +1559,9 @@ export class FDBaseDesktopApp {
     }
     this.oidcManager.cancelAll("FDBase Desktop shutting down");
     this.syncReplayer.dispose();
+    this.watchFolderManager.stopAll();
+    this.unregisterQuickCaptureShortcut();
+    this.destroyQuickCaptureWindow();
     this.releasePowerSaveBlocker();
     for (const serverId of [...this.wsClients.keys()]) {
       this.disconnectReverseWsForServer(serverId);
@@ -2070,6 +2220,40 @@ export class FDBaseDesktopApp {
     partSession.setPermissionCheckHandler?.((_wc, permission, requestingOrigin) => {
       return isPermitted(permission, requestingOrigin);
     });
+    if (partSession.setDisplayMediaRequestHandler && this.electron.desktopCapturer) {
+      const desktopCapturer = this.electron.desktopCapturer;
+      const platform = this.options.platform ?? process.platform;
+      partSession.setDisplayMediaRequestHandler((request, callback) => {
+        const current = this.serverManager.getServer(serverId);
+        const frameUrl = request?.frame?.url ?? "";
+        if (
+          !current ||
+          !isSecureOriginForLocalTools(current.url) ||
+          !frameUrl ||
+          !isAllowedNavigation(frameUrl, current.url)
+        ) {
+          callback({});
+          return;
+        }
+        void desktopCapturer
+          .getSources({ types: ["screen"] })
+          .then((sources) => {
+            const primary = sources[0];
+            if (!primary) {
+              callback({});
+              return;
+            }
+            if (platform === "darwin") {
+              callback({ video: primary, audio: "loopback" });
+            } else {
+              callback({ video: primary });
+            }
+          })
+          .catch(() => {
+            callback({});
+          });
+      });
+    }
   }
 
   private attachPartitionTlsPinning(server: ServerSummary): void {
@@ -2853,6 +3037,12 @@ export class FDBaseDesktopApp {
       } else if (cleanPath === "/chrome.js") {
         filePath = path.join(launcherDir, "chrome.js");
         contentType = "application/javascript; charset=utf-8";
+      } else if (cleanPath === "/quick-capture" || cleanPath === "/quick-capture.html") {
+        filePath = path.join(launcherDir, "quick-capture.html");
+        contentType = "text/html; charset=utf-8";
+      } else if (cleanPath === "/quick-capture.js") {
+        filePath = path.join(launcherDir, "quick-capture.js");
+        contentType = "application/javascript; charset=utf-8";
       } else {
         return new Response("Not Found", { status: 404 });
       }
@@ -2886,6 +3076,31 @@ export class FDBaseDesktopApp {
 
   private createPartitionFetchAdapter(): ServerPartitionFetch {
     return (serverId, url, init) => this.fetchForServerPartition(serverId, url, init);
+  }
+
+  private createSpaceUploadFetchAdapter(serverId: string): SpaceUploadFetchLike {
+    return async (url, init) => {
+      const partSession = this.electron.session?.fromPartition(serverPartitionForId(serverId));
+      const reqInit: RequestInit = {
+        method: init?.method ?? "GET",
+        credentials: "include",
+        ...(init?.headers ? { headers: init.headers } : {}),
+        ...(init?.body !== undefined
+          ? {
+              body: typeof init.body === "string" ? init.body : new Uint8Array(init.body),
+            }
+          : {}),
+      };
+      const resp = partSession?.fetch
+        ? await partSession.fetch(url, reqInit)
+        : await this.fetchImpl(url, reqInit);
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        text: () => resp.text(),
+        json: () => resp.json(),
+      };
+    };
   }
 
   private async fetchForServerPartition(
@@ -3068,6 +3283,15 @@ export class FDBaseDesktopApp {
               onEvent: (ev) => {
                 emitEvent(ev.type, ev);
                 if (ev.type === "permission_request") {
+                  if (!this.isMainWindowFocused()) {
+                    const isZh = this.isZhLocale();
+                    this.showNativeNotification(serverId, {
+                      title: isZh ? "FDBase · 本地工具待审批" : "FDBase · Local Approval Needed",
+                      body: ev.title ?? ev.description ?? ev.toolName,
+                      routePath: "/approvals",
+                      tag: `hitl-${ev.runId}`,
+                    });
+                  }
                   void client
                     .sendPermissionRequest({
                       run_id: ev.runId,
@@ -3201,6 +3425,15 @@ export class FDBaseDesktopApp {
 
     // 2. Zero-trust HITL permission arbitration.
     if (event.type === "permission_request") {
+      if (!this.isMainWindowFocused()) {
+        const isZh = this.isZhLocale();
+        this.showNativeNotification(serverId, {
+          title: isZh ? "FDBase · 本地工具待审批" : "FDBase · Local Approval Needed",
+          body: event.title ?? event.description ?? event.toolName,
+          routePath: "/approvals",
+          tag: `hitl-${event.runId}`,
+        });
+      }
       const trustLevel = server?.trustLevel ?? "standard";
       if (trustLevel === "standard") {
         // Standard mode: Electron Main arbitrates natively via OS dialog (NEVER auto-approved by remote JS!).
@@ -3431,8 +3664,16 @@ export class FDBaseDesktopApp {
       }
       this.isQuitting = true;
       this.syncReplayer.dispose();
+      this.watchFolderManager.stopAll();
+      this.unregisterQuickCaptureShortcut();
+      this.destroyQuickCaptureWindow();
       this.oidcManager.cancelAll();
       this.trayController.destroy();
+    });
+
+    this.electron.app.on("will-quit", () => {
+      this.watchFolderManager.stopAll();
+      this.unregisterQuickCaptureShortcut();
     });
 
     this.electron.nativeTheme?.on?.("updated", () => {
@@ -3691,6 +3932,203 @@ export class FDBaseDesktopApp {
       const senderUrl = event.senderFrame?.url ?? "";
       return this.fileCache.clear(isShellAppOrigin(senderUrl) ? undefined : srv?.id);
     });
+
+    // --- Meeting Audio Spool & Native Notification Center (Remote Server IPC) ---
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.SPOOL_MEETING_AUDIO,
+      (event, rawInput): SpooledAudioEntry => {
+        const srv = assertServerSender(event);
+        if (!rawInput || typeof rawInput !== "object") {
+          throw new Error("Invalid spoolMeetingAudio payload");
+        }
+        return this.audioSpool.saveRecording(srv.id, rawInput as SaveSpooledAudioInput);
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.LIST_SPOOLED_AUDIO,
+      (event): readonly SpooledAudioEntry[] => {
+        const srv = assertServerSender(event);
+        return this.audioSpool.listRecordings(srv.id);
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.RETRY_SPOOLED_AUDIO,
+      async (event, rawId): Promise<RetrySpooledAudioResult> => {
+        const srv = assertServerSender(event);
+        if (typeof rawId !== "string" || !rawId.trim()) {
+          return { ok: false, id: "", error: "Invalid recording id" };
+        }
+        return this.retrySpooledAudioForServer(srv, rawId.trim());
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.DELETE_SPOOLED_AUDIO,
+      (event, rawId): boolean => {
+        const srv = assertServerSender(event);
+        if (typeof rawId !== "string" || !rawId.trim()) {
+          return false;
+        }
+        return this.audioSpool.deleteRecording(srv.id, rawId.trim());
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      IPC_CHANNELS.NOTIFY_NATIVE,
+      (event, rawPayload): boolean => {
+        const srv = assertServerSender(event);
+        if (!rawPayload || typeof rawPayload !== "object") {
+          return false;
+        }
+        return this.showNativeNotification(srv.id, rawPayload as NotifyNativeInput);
+      },
+    );
+
+    // --- Watch Folder Shell IPC (Domain A privileged shell only) ---
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.LIST_WATCH_FOLDERS,
+      (event, serverId): WatchFolderConfig[] => {
+        assertShellSender(event);
+        return this.watchFolderManager.list(
+          typeof serverId === "string" && serverId.trim() ? serverId.trim() : undefined,
+        );
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.ADD_WATCH_FOLDER,
+      async (event, rawInput): Promise<AddWatchFolderShellResult> => {
+        assertShellSender(event);
+        if (!rawInput || typeof rawInput !== "object") {
+          throw new Error("Invalid watch folder input");
+        }
+        const input = rawInput as AddWatchFolderShellInput;
+        const serverId = typeof input.serverId === "string" ? input.serverId.trim() : "";
+        const spaceSlug = typeof input.spaceSlug === "string" ? input.spaceSlug.trim() : "";
+        if (!serverId || !this.serverManager.getServer(serverId)) {
+          throw new Error(`Server "${serverId}" not found`);
+        }
+        if (!spaceSlug) {
+          throw new Error("spaceSlug is required");
+        }
+        let localDir = typeof input.localDir === "string" && input.localDir.trim()
+          ? input.localDir.trim()
+          : "";
+        if (!localDir) {
+          if (!this.electron.dialog) {
+            return { canceled: true, folders: this.watchFolderManager.list(serverId) };
+          }
+          const isZh = this.isZhLocale();
+          const dialogOpts = {
+            title: isZh ? "选择热同步目录" : "Select Watch Folder",
+            properties: ["openDirectory" as const],
+          };
+          const parentWin =
+            this.baseWindow && !this.baseWindow.isDestroyed()
+              ? this.baseWindow
+              : this.mainWindow && !this.mainWindow.isDestroyed()
+                ? this.mainWindow
+                : null;
+          const picked = parentWin
+            ? await this.electron.dialog.showOpenDialog(parentWin, dialogOpts)
+            : await this.electron.dialog.showOpenDialog(dialogOpts);
+          const selected = !picked.canceled ? picked.filePaths[0]?.trim() : "";
+          if (!selected) {
+            return { canceled: true, folders: this.watchFolderManager.list(serverId) };
+          }
+          localDir = selected;
+        }
+        const folder = this.watchFolderManager.add({
+          serverId,
+          localDir,
+          spaceSlug,
+          ...(typeof input.remotePrefix === "string" && input.remotePrefix.trim()
+            ? { remotePrefix: input.remotePrefix.trim() }
+            : {}),
+          ...(input.enabled !== undefined ? { enabled: Boolean(input.enabled) } : {}),
+        });
+        return {
+          canceled: false,
+          folder,
+          folders: this.watchFolderManager.list(serverId),
+        };
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.REMOVE_WATCH_FOLDER,
+      (event, id): boolean => {
+        assertShellSender(event);
+        if (typeof id !== "string" || !id.trim()) {
+          throw new Error("Invalid watch folder id");
+        }
+        return this.watchFolderManager.remove(id.trim());
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.TOGGLE_WATCH_FOLDER,
+      (event, id, enabled): WatchFolderConfig => {
+        assertShellSender(event);
+        if (typeof id !== "string" || !id.trim()) {
+          throw new Error("Invalid watch folder id");
+        }
+        const updated = this.watchFolderManager.setEnabled(id.trim(), Boolean(enabled));
+        if (!updated) {
+          throw new Error(`Watch folder "${id.trim()}" not found`);
+        }
+        return updated;
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      SHELL_IPC_CHANNELS.SYNC_WATCH_FOLDER_NOW,
+      async (event, id): Promise<WatchFolderSyncResult> => {
+        assertShellSender(event);
+        if (typeof id !== "string" || !id.trim()) {
+          throw new Error("Invalid watch folder id");
+        }
+        return this.watchFolderManager.syncNow(id.trim());
+      },
+    );
+
+    // --- Global Quick Capture Floating Window IPC (Domain A shell origin only) ---
+    this.electron.ipcMain.handle(
+      QUICK_CAPTURE_IPC_CHANNELS.GET_CONTEXT,
+      (event): QuickCaptureContextIPC => {
+        assertShellSender(event);
+        return this.buildQuickCaptureContext();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      QUICK_CAPTURE_IPC_CHANNELS.READ_CLIPBOARD,
+      (event): QuickCaptureClipboardIPC => {
+        assertShellSender(event);
+        return this.readQuickCaptureClipboard();
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      QUICK_CAPTURE_IPC_CHANNELS.SUBMIT,
+      async (event, rawInput): Promise<QuickCaptureSubmitResult> => {
+        assertShellSender(event);
+        if (!rawInput || typeof rawInput !== "object") {
+          return { ok: false, error: "Invalid quick capture payload" };
+        }
+        return this.handleQuickCaptureSubmit(rawInput as QuickCaptureSubmitInput);
+      },
+    );
+
+    this.electron.ipcMain.handle(
+      QUICK_CAPTURE_IPC_CHANNELS.HIDE,
+      (event): boolean => {
+        assertShellSender(event);
+        return this.hideQuickCapture();
+      },
+    );
 
     // --- Shell-only server CRUD, pairing, offline recovery & Domain A Preferences ---
     this.electron.ipcMain.handle(IPC_CHANNELS.LIST_SERVERS, (event) => {
@@ -4049,6 +4487,7 @@ export class FDBaseDesktopApp {
         this.syncWindowBackgroundColor();
         this.syncActiveViewBounds();
         this.broadcastChromeState();
+        this.syncQuickCaptureShortcut();
         try {
           this.electron.app.setLoginItemSettings?.({ openAtLogin: updated.launchAtLogin });
         } catch {
@@ -4988,12 +5427,17 @@ export class FDBaseDesktopApp {
       );
     };
 
-    // 1. Any configured server's allowedRoots
+    // 1. Any configured server's allowedRoots or watch folders
     for (const srv of this.serverManager.listServers()) {
       for (const root of this.serverManager.getServerAllowedRoots(srv.id)) {
         if (matchesOrInside(root)) {
           return true;
         }
+      }
+    }
+    for (const folder of this.watchFolderManager.list()) {
+      if (matchesOrInside(folder.localDir)) {
+        return true;
       }
     }
 
@@ -5097,6 +5541,495 @@ export class FDBaseDesktopApp {
     if (active) {
       this.sendToServerView(active.id, IPC_CHANNELS.EVENT_TASK_EXECUTOR_STATE, snapshot);
     }
+  }
+
+  // --- Native Superpowers: Meeting Audio Spool, Quick Capture, Native Notifications ---
+
+  private isMainWindowFocused(): boolean {
+    if (this.baseWindow && !this.baseWindow.isDestroyed()) {
+      const bw = this.baseWindow as BaseWindow & { isFocused?: () => boolean };
+      return Boolean(bw.isFocused?.());
+    }
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      const mw = this.mainWindow as BrowserWindow & { isFocused?: () => boolean };
+      return Boolean(mw.isFocused?.());
+    }
+    return false;
+  }
+
+  async startMeetingRecording(): Promise<boolean> {
+    const active = this.serverManager.getActiveServer();
+    if (!active) {
+      await this.openServerLauncher("/");
+      return false;
+    }
+    return this.navigateServerViewToHashRoute(active.id, "#/meetings?record=1");
+  }
+
+  async navigateServerViewToHashRoute(serverId: string, hashRoute: string): Promise<boolean> {
+    const server = this.serverManager.getServer(serverId);
+    if (!server) {
+      return false;
+    }
+    const cleanRoute = sanitizeSafeHashRoute(hashRoute);
+    if (!cleanRoute) {
+      return false;
+    }
+    const targetUrl = `${server.url}/${cleanRoute}`;
+    if (!isAllowedNavigation(targetUrl, server.url)) {
+      return false;
+    }
+    if (this.serverManager.getActiveServer()?.id !== server.id) {
+      this.serverManager.setActiveServer(server.id);
+    }
+    if (this.useMultiViewArchitecture()) {
+      const win = this.showOrCreateBaseWindow();
+      win.setTitle(this.serverWindowTitle(server));
+      const view = this.getOrCreateServerView(server);
+      this.attachView(view, "server");
+      await view.webContents.loadURL(targetUrl);
+      this.broadcastChromeState();
+      return true;
+    }
+    const win = this.showOrCreateLegacyBrowserWindow();
+    win.setTitle(this.serverWindowTitle(server));
+    this.activeViewMode = "server";
+    await win.loadURL(targetUrl);
+    return true;
+  }
+
+  showNativeNotification(serverId: string, payload: NotifyNativeInput): boolean {
+    if (!this.electron.Notification) {
+      return false;
+    }
+    if (
+      typeof this.electron.Notification.isSupported === "function" &&
+      !this.electron.Notification.isSupported()
+    ) {
+      return false;
+    }
+    const cleanTitle = sanitizeNotificationText(payload?.title, 120);
+    const cleanBody = sanitizeNotificationText(payload?.body, 300);
+    if (!cleanTitle || !cleanBody) {
+      return false;
+    }
+    const cleanTag = sanitizeNotificationText(payload?.tag, 64);
+    const rateKey = `${serverId}:${cleanTag || cleanTitle}`;
+    const now = Date.now();
+    const lastShown = this.notificationLastShownAt.get(rateKey);
+    if (
+      this.notificationRateLimitMs > 0 &&
+      lastShown !== undefined &&
+      now - lastShown < this.notificationRateLimitMs
+    ) {
+      return false;
+    }
+    this.notificationLastShownAt.set(rateKey, now);
+
+    const safeRoute = sanitizeSafeHashRoute(payload?.routePath);
+    try {
+      const notif = new this.electron.Notification({
+        title: cleanTitle,
+        body: cleanBody,
+      });
+      notif.on("click", () => {
+        if (safeRoute) {
+          void this.navigateServerViewToHashRoute(serverId, safeRoute);
+        } else {
+          this.showOrCreateWindow();
+        }
+      });
+      notif.show();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async resolveDefaultSpaceSlug(serverId: string, serverOrigin: string): Promise<string> {
+    try {
+      const resp = await this.fetchForServerPartition(serverId, `${serverOrigin}/api/v1/spaces`, {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok && resp.text) {
+        const raw = await resp.text();
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            items?: Array<{ slug?: string; kind?: string }>;
+          };
+          const items = Array.isArray(parsed.items) ? parsed.items : [];
+          const personal = items.find(
+            (s) => s && s.kind === "personal" && typeof s.slug === "string" && s.slug.trim(),
+          );
+          if (personal?.slug) {
+            return personal.slug.trim();
+          }
+          const first = items.find((s) => s && typeof s.slug === "string" && s.slug.trim());
+          if (first?.slug) {
+            return first.slug.trim();
+          }
+        }
+      }
+    } catch {
+      // Fallback below.
+    }
+    return "all";
+  }
+
+  private async retrySpooledAudioForServer(
+    server: ServerSummary,
+    recordingId: string,
+  ): Promise<RetrySpooledAudioResult> {
+    const loaded = this.audioSpool.readRecordingBytes(server.id, recordingId);
+    if (!loaded) {
+      return { ok: false, id: recordingId, error: "Spooled recording not found" };
+    }
+    const { entry, buffer } = loaded;
+    const targetSlug =
+      entry.spaceSlug && entry.spaceSlug !== "all"
+        ? entry.spaceSlug
+        : await this.resolveDefaultSpaceSlug(server.id, server.url);
+    const uploadUrl = `${server.url}/api/v1/spaces/${encodeURIComponent(targetSlug)}/meetings/transcribe`;
+    try {
+      const resp = await this.fetchForServerPartition(server.id, uploadUrl, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          title: entry.title,
+          filename: entry.filename,
+          mime_type: entry.mimeType,
+          audio_base64: buffer.toString("base64"),
+          source: "audio_ingest",
+          consent_ack: true,
+          retention_policy: "keep",
+          auto_enhance: true,
+          async: true,
+        }),
+      });
+      if (!resp.ok) {
+        const detail = (await resp.text?.().catch(() => "")) ?? "";
+        return {
+          ok: false,
+          id: entry.id,
+          error: `Upload failed (HTTP ${resp.status})${detail ? `: ${detail.slice(0, 160)}` : ""}`,
+        };
+      }
+      let meeting: unknown;
+      try {
+        const text = (await resp.text?.()) ?? "";
+        if (text) {
+          const parsed = JSON.parse(text) as { meeting?: unknown };
+          meeting = parsed && typeof parsed === "object" && "meeting" in parsed ? parsed.meeting : parsed;
+        }
+      } catch {
+        // 2xx ACK is sufficient even if body is empty.
+      }
+      this.audioSpool.deleteRecording(server.id, entry.id);
+      return { ok: true, id: entry.id, ...(meeting !== undefined ? { meeting } : {}) };
+    } catch (err) {
+      return {
+        ok: false,
+        id: entry.id,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private isQuickCaptureEnabled(): boolean {
+    return this.serverManager.getAppPreferences().quickCaptureEnabled !== false;
+  }
+
+  syncQuickCaptureShortcut(): boolean {
+    const gs = this.electron.globalShortcut;
+    if (!gs) {
+      return false;
+    }
+    const enabled = this.isQuickCaptureEnabled();
+    if (!enabled) {
+      this.unregisterQuickCaptureShortcut();
+      return false;
+    }
+    if (this.quickCaptureShortcutRegistered && gs.isRegistered?.(QUICK_CAPTURE_ACCELERATOR) !== false) {
+      return true;
+    }
+    try {
+      const ok = gs.register(QUICK_CAPTURE_ACCELERATOR, () => {
+        void this.toggleQuickCapture();
+      });
+      this.quickCaptureShortcutRegistered = Boolean(ok);
+      return this.quickCaptureShortcutRegistered;
+    } catch {
+      this.quickCaptureShortcutRegistered = false;
+      return false;
+    }
+  }
+
+  private unregisterQuickCaptureShortcut(): void {
+    const gs = this.electron.globalShortcut;
+    if (!gs) {
+      return;
+    }
+    if (this.quickCaptureShortcutRegistered || gs.isRegistered?.(QUICK_CAPTURE_ACCELERATOR)) {
+      try {
+        gs.unregister(QUICK_CAPTURE_ACCELERATOR);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    this.quickCaptureShortcutRegistered = false;
+  }
+
+  private readQuickCaptureClipboard(): QuickCaptureClipboardIPC {
+    const text = this.electron.clipboard?.readText?.() ?? "";
+    let imageDataUrl: string | undefined;
+    try {
+      const img = this.electron.clipboard?.readImage?.();
+      if (img && !img.isEmpty()) {
+        const dataUrl = img.toDataURL();
+        if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+          imageDataUrl = dataUrl;
+        }
+      }
+    } catch {
+      // Ignore clipboard image decode errors.
+    }
+    return {
+      ...(text.trim() ? { text } : {}),
+      ...(imageDataUrl ? { imageDataUrl } : {}),
+    };
+  }
+
+  private buildQuickCaptureContext(): QuickCaptureContextIPC {
+    const active = this.serverManager.getActiveServer();
+    const clip = this.readQuickCaptureClipboard();
+    return {
+      serverName: active ? this.serverWindowTitle(active) : "",
+      serverOrigin: active?.url ?? "",
+      themeSource: this.getEffectiveThemeSource(),
+      shouldUseDarkColors: this.electron.nativeTheme?.shouldUseDarkColors ?? false,
+      locale: this.electron.app.getLocale?.() ?? "en",
+      hasClipboardText: Boolean(clip.text),
+      hasClipboardImage: Boolean(clip.imageDataUrl),
+    };
+  }
+
+  private ensureQuickCaptureWindow(): BrowserWindow {
+    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) {
+      return this.quickCaptureWindow;
+    }
+    const preloadPath = this.options.quickCapturePreloadPath ?? defaultQuickCapturePreloadPath();
+    const primaryArea = this.electron.screen?.getPrimaryDisplay?.()?.workArea;
+    const x = primaryArea
+      ? Math.round(primaryArea.x + Math.max(0, (primaryArea.width - QUICK_CAPTURE_WIDTH) / 2))
+      : undefined;
+    const y = primaryArea
+      ? Math.round(primaryArea.y + Math.max(48, Math.round(primaryArea.height * 0.22)))
+      : undefined;
+
+    const win = new this.electron.BrowserWindow({
+      width: QUICK_CAPTURE_WIDTH,
+      height: QUICK_CAPTURE_HEIGHT,
+      ...(x !== undefined ? { x } : {}),
+      ...(y !== undefined ? { y } : {}),
+      frame: false,
+      resizable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      show: false,
+      backgroundColor: this.getWindowBackgroundColor(),
+      webPreferences: buildSecureWebPreferences(preloadPath, SHELL_VIEW_PARTITION),
+    });
+    this.quickCaptureWindow = win;
+    this.attachShellNavigationGuards(win.webContents as unknown as WebContentsLike);
+    win.on("blur", () => {
+      if (this.quickCaptureWindow === win && !win.isDestroyed()) {
+        win.hide();
+      }
+    });
+    win.on("closed", () => {
+      if (this.quickCaptureWindow === win) {
+        this.quickCaptureWindow = null;
+      }
+    });
+    void win.loadURL(`${SHELL_APP_ORIGIN}/quick-capture.html`);
+    return win;
+  }
+
+  async openQuickCapture(): Promise<boolean> {
+    const win = this.ensureQuickCaptureWindow();
+    const ctx = this.buildQuickCaptureContext();
+    win.show();
+    win.focus();
+    try {
+      win.webContents.send(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, ctx);
+    } catch {
+      // Ignore if renderer is not ready yet; it also fetches GET_CONTEXT on load.
+    }
+    return true;
+  }
+
+  async toggleQuickCapture(): Promise<boolean> {
+    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) {
+      const winWithVis = this.quickCaptureWindow as BrowserWindow & { isVisible?: () => boolean };
+      if (winWithVis.isVisible?.()) {
+        this.quickCaptureWindow.hide();
+        return false;
+      }
+    }
+    return this.openQuickCapture();
+  }
+
+  hideQuickCapture(): boolean {
+    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) {
+      this.quickCaptureWindow.hide();
+      return true;
+    }
+    return false;
+  }
+
+  private destroyQuickCaptureWindow(): void {
+    if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) {
+      try {
+        this.quickCaptureWindow.destroy?.();
+      } catch {
+        this.quickCaptureWindow.hide();
+      }
+    }
+    this.quickCaptureWindow = null;
+  }
+
+  private async handleQuickCaptureSubmit(
+    input: QuickCaptureSubmitInput,
+  ): Promise<QuickCaptureSubmitResult> {
+    const isZh = this.isZhLocale();
+    const active = this.serverManager.getActiveServer();
+    if (!active) {
+      return {
+        ok: false,
+        error: isZh ? "请先连接一个 FDBase 工作台" : "Connect an FDBase workspace first",
+      };
+    }
+
+    const mode = input.mode;
+    const rawText = typeof input.text === "string" ? input.text.trim() : "";
+    const includeImage = Boolean(input.includeImage);
+    const clip = includeImage ? this.readQuickCaptureClipboard() : {};
+    if (!rawText && !clip.imageDataUrl) {
+      return {
+        ok: false,
+        error: isZh ? "请输入内容或附带剪贴板截图" : "Enter text or attach a clipboard screenshot",
+      };
+    }
+
+    if (mode === "agent") {
+      this.hideQuickCapture();
+      const promptRoute = `#/hub?prompt=${encodeURIComponent(rawText || (isZh ? "请帮我处理刚捕获的内容" : "Help me process this capture"))}`;
+      await this.navigateServerViewToHashRoute(active.id, promptRoute);
+      return {
+        ok: true,
+        message: isZh ? "已发送至 AI 员工" : "Sent to AI Employee",
+      };
+    }
+
+    const requestedSlug =
+      typeof input.spaceSlug === "string" && input.spaceSlug.trim() ? input.spaceSlug.trim() : "";
+    const spaceSlug =
+      requestedSlug && requestedSlug !== "all"
+        ? requestedSlug
+        : await this.resolveDefaultSpaceSlug(active.id, active.url);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const dateStamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const timeCompact = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const timeDisplay = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+
+    if (mode === "task") {
+      const relPath = `quick-notes/tasks-${dateStamp}.md`;
+      const taskLine = `- [ ] ${rawText.replace(/\r?\n/g, " ")} (${timeDisplay})`;
+      let existingContent = "";
+      try {
+        const readUrl = `${active.url}/api/v1/spaces/${encodeURIComponent(spaceSlug)}/file?path=${encodeURIComponent(relPath)}`;
+        const readResp = await this.fetchForServerPartition(active.id, readUrl, {
+          method: "GET",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+        });
+        if (readResp.ok && readResp.text) {
+          const parsed = JSON.parse(await readResp.text()) as { content?: string };
+          if (typeof parsed.content === "string") {
+            existingContent = parsed.content;
+          }
+        }
+      } catch {
+        // Start a new daily tasks file.
+      }
+      const header = `# Quick Tasks (${dateStamp})\n\n`;
+      const nextContent = existingContent.trim()
+        ? `${existingContent.trimEnd()}\n${taskLine}\n`
+        : `${header}${taskLine}\n`;
+      const putUrl = `${active.url}/api/v1/spaces/${encodeURIComponent(spaceSlug)}/file`;
+      const putResp = await this.fetchForServerPartition(active.id, putUrl, {
+        method: "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ path: relPath, content: nextContent }),
+      });
+      if (!putResp.ok) {
+        const detail = (await putResp.text?.().catch(() => "")) ?? "";
+        return {
+          ok: false,
+          error: `HTTP ${putResp.status}${detail ? `: ${detail.slice(0, 140)}` : ""}`,
+        };
+      }
+      this.hideQuickCapture();
+      this.showNativeNotification(active.id, {
+        title: isZh ? "FDBase · 待办已记录" : "FDBase · Task Saved",
+        body: rawText.slice(0, 160),
+        routePath: "/files",
+        tag: "quick-capture-task",
+      });
+      return {
+        ok: true,
+        message: isZh ? `已保存至 ${relPath}` : `Saved to ${relPath}`,
+      };
+    }
+
+    // Default: mode === "note" -> save timestamped Markdown note in quick-notes/YYYY-MM-DD-HHmmss.md
+    const relPath = `quick-notes/${dateStamp}-${timeCompact}.md`;
+    const cleanTitle =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim()
+        : `${isZh ? "快速速记" : "Quick Note"} ${dateStamp} ${timeDisplay}`;
+    const lines = [`# ${cleanTitle}`, "", `> Captured at ${now.toISOString()}`, ""];
+    if (rawText) {
+      lines.push(rawText, "");
+    }
+    if (clip.imageDataUrl) {
+      lines.push(`![Clipboard Screenshot](${clip.imageDataUrl})`, "");
+    }
+    const content = lines.join("\n");
+    const putUrl = `${active.url}/api/v1/spaces/${encodeURIComponent(spaceSlug)}/file`;
+    const putResp = await this.fetchForServerPartition(active.id, putUrl, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ path: relPath, content }),
+    });
+    if (!putResp.ok) {
+      const detail = (await putResp.text?.().catch(() => "")) ?? "";
+      return {
+        ok: false,
+        error: `HTTP ${putResp.status}${detail ? `: ${detail.slice(0, 140)}` : ""}`,
+      };
+    }
+    this.hideQuickCapture();
+    return {
+      ok: true,
+      message: isZh ? `已保存至 ${relPath}` : `Saved to ${relPath}`,
+    };
   }
 }
 
@@ -5226,8 +6159,44 @@ function defaultShellPreloadPath(): string {
   return path.join(currentModuleDir(), "preload-shell.cjs");
 }
 
+function sanitizeNotificationText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  return raw.replace(CONTROL_CHAR_STRIP_RE, " ").trim().slice(0, maxLen);
+}
+
+export function sanitizeSafeHashRoute(rawRoutePath: unknown): string | null {
+  if (typeof rawRoutePath !== "string") {
+    return null;
+  }
+  const trimmed = rawRoutePath.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 512 ||
+    CONTROL_CHAR_STRIP_RE.test(trimmed) ||
+    trimmed.includes("://") ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    /[\s<>"'`]/.test(trimmed)
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("#/")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return `#${trimmed}`;
+  }
+  return null;
+}
+
 function defaultRemotePreloadPath(): string {
   return path.join(currentModuleDir(), "preload-remote.cjs");
+}
+
+function defaultQuickCapturePreloadPath(): string {
+  return path.join(currentModuleDir(), "preload-quick-capture.cjs");
 }
 
 function defaultLauncherDir(): string {
@@ -5316,6 +6285,9 @@ export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> 
     nativeImage: electron.nativeImage,
     nativeTheme: electron.nativeTheme,
     screen: electron.screen,
+    globalShortcut: electron.globalShortcut,
+    desktopCapturer: electron.desktopCapturer,
+    Notification: electron.Notification as unknown as NotificationConstructorLike,
     clipboard: electron.clipboard,
     safeStorage: electron.safeStorage,
     shell: electron.shell,

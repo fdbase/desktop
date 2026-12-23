@@ -1,4 +1,10 @@
 import type {
+  AudioCaptureMode,
+  RetrySpooledAudioResult,
+  SaveSpooledAudioInput,
+  SpooledAudioEntry,
+} from "./audio-spool.js";
+import type {
   DiscoveredCliAgent,
   DiscoveredLocalModelServer,
   LocalCliAgentId,
@@ -6,14 +12,26 @@ import type {
   LocalIntelligenceDiscoveryResult,
   LocalModelEngineId,
 } from "./local-discovery.js";
+import type {
+  AddWatchFolderInput,
+  WatchFolderConfig,
+  WatchFolderSyncResult,
+} from "./watch-folder.js";
 
 export type {
+  AddWatchFolderInput,
+  AudioCaptureMode,
   DiscoveredCliAgent,
   DiscoveredLocalModelServer,
   LocalCliAgentId,
   LocalCliAgentProtocol,
   LocalIntelligenceDiscoveryResult,
   LocalModelEngineId,
+  RetrySpooledAudioResult,
+  SaveSpooledAudioInput,
+  SpooledAudioEntry,
+  WatchFolderConfig,
+  WatchFolderSyncResult,
 };
 
 export interface IpcRendererEventLike {
@@ -178,6 +196,7 @@ export interface DesktopAppPreferences {
   readonly minimizeToTray: boolean;
   readonly themeSource?: ThemeSourcePreference;
   readonly showTopChrome?: boolean;
+  readonly quickCaptureEnabled?: boolean;
 }
 
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
@@ -472,4 +491,62 @@ export interface ClearFileCacheResultIPC {
   readonly ok: boolean;
   readonly clearedFiles: number;
   readonly freedBytes: number;
+}
+
+// --- Native Notification Center ---
+
+export interface NotifyNativeInput {
+  readonly title: string;
+  readonly body: string;
+  readonly routePath?: string;
+  readonly tag?: string;
+}
+
+// --- Watch Folder Shell IPC ---
+
+export interface AddWatchFolderShellInput {
+  readonly serverId: string;
+  readonly spaceSlug: string;
+  readonly remotePrefix?: string;
+  readonly localDir?: string;
+  readonly enabled?: boolean;
+}
+
+export interface AddWatchFolderShellResult {
+  readonly canceled: boolean;
+  readonly folder?: WatchFolderConfig;
+  readonly folders: readonly WatchFolderConfig[];
+}
+
+// --- Global Quick Capture Floating Window IPC ---
+
+export type QuickCaptureMode = "note" | "agent" | "task";
+
+export interface QuickCaptureContextIPC {
+  readonly serverName: string;
+  readonly serverOrigin: string;
+  readonly themeSource: ThemeSourcePreference;
+  readonly shouldUseDarkColors: boolean;
+  readonly locale: string;
+  readonly hasClipboardText: boolean;
+  readonly hasClipboardImage: boolean;
+}
+
+export interface QuickCaptureClipboardIPC {
+  readonly text?: string;
+  readonly imageDataUrl?: string;
+}
+
+export interface QuickCaptureSubmitInput {
+  readonly mode: QuickCaptureMode;
+  readonly text: string;
+  readonly title?: string;
+  readonly spaceSlug?: string;
+  readonly includeImage?: boolean;
+}
+
+export interface QuickCaptureSubmitResult {
+  readonly ok: boolean;
+  readonly message?: string;
+  readonly error?: string;
 }

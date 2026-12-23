@@ -185,6 +185,23 @@
       revealInFinder: "在访达中显示",
       rootRemoved: "已移出授权目录",
       reAddDirectory: "重新添加…",
+      watchFoldersSection: "热目录自动同步 (Watch Folder)",
+      watchFoldersDesc: "监听本机文件夹变更并自动增量上传至指定资料空间（跳过 .git / .env / 密钥与 >50MB 文件）",
+      watchFolderSpacePlaceholder: "目标空间 slug（如 personal）",
+      watchFolderPrefixPlaceholder: "远端目录前缀（可选，如 inbox）",
+      addWatchFolder: "添加热目录",
+      noWatchFolders: "尚未配置热同步目录",
+      watchFolderSyncNow: "立即同步",
+      watchFolderSyncing: "同步中…",
+      watchFolderWatching: "监听中",
+      watchFolderPaused: "已暂停",
+      watchFolderSyncedCount: "已同步",
+      watchFolderFilesUnit: "个文件",
+      watchFolderRemoved: "已移除热目录",
+      watchFolderSyncResult: "同步完成",
+      quickCaptureToggle: "全局快捷键 ⌥Space 快速速记",
+      quickCaptureDesc: "在任意应用按 ⌥Space（Win/Linux 为 Alt+Space）呼出悬浮速记栏，一键存入资料库或问 AI 员工",
+      scQuickCapture: "全局快速速记",
       companionBinaryMissing: "未在 PATH 中找到 fdbase 可执行文件，外部工具可能无法自动拉起网关。",
       recentEventsLabel: "最近诊断事件",
       rescan: "重新探测",
@@ -410,6 +427,23 @@
       revealInFinder: "Reveal in Finder",
       rootRemoved: "Directory removed",
       reAddDirectory: "Re-add…",
+      watchFoldersSection: "Watch Folders (Auto Sync)",
+      watchFoldersDesc: "Watch local folders and incrementally upload new or changed files to a target space (ignores .git, .env, keys, and files >50 MB)",
+      watchFolderSpacePlaceholder: "Target space slug (e.g. personal)",
+      watchFolderPrefixPlaceholder: "Remote prefix (optional, e.g. inbox)",
+      addWatchFolder: "Add Watch Folder",
+      noWatchFolders: "No watch folders configured for this workspace",
+      watchFolderSyncNow: "Sync Now",
+      watchFolderSyncing: "Syncing…",
+      watchFolderWatching: "Watching",
+      watchFolderPaused: "Paused",
+      watchFolderSyncedCount: "Synced",
+      watchFolderFilesUnit: "files",
+      watchFolderRemoved: "Watch folder removed",
+      watchFolderSyncResult: "Sync complete",
+      quickCaptureToggle: "Global ⌥Space Quick Capture",
+      quickCaptureDesc: "Press ⌥Space (Alt+Space on Win/Linux) anywhere to capture notes, tasks, or prompts",
+      scQuickCapture: "Global Quick Capture",
       companionBinaryMissing: "fdbase CLI binary was not found on PATH; external tools may fail to launch the gateway.",
       recentEventsLabel: "Recent diagnostic events",
       rescan: "Re-scan",
@@ -2810,6 +2844,213 @@
       }
     }
     panel.appendChild(rootsGrp);
+
+    // Section 4: Hot Folder Incremental Sync (Watch Folder)
+    if (typeof shellApi.listWatchFolders === "function") {
+      const wfHeader = document.createElement("div");
+      wfHeader.className = "group-title";
+      const wfLabel = document.createElement("span");
+      wfLabel.textContent = t.watchFoldersSection;
+      wfHeader.appendChild(wfLabel);
+      panel.appendChild(wfHeader);
+
+      const wfGrp = document.createElement("div");
+      wfGrp.className = "settings-group";
+
+      // Add watch folder form row
+      const addRow = document.createElement("div");
+      addRow.className = "settings-row stack";
+      const addDesc = document.createElement("div");
+      addDesc.className = "row-sub";
+      addDesc.style.marginTop = "0";
+      addDesc.textContent = t.watchFoldersDesc;
+      addRow.appendChild(addDesc);
+
+      const addControls = document.createElement("div");
+      addControls.style.display = "flex";
+      addControls.style.flexWrap = "wrap";
+      addControls.style.gap = "8px";
+      addControls.style.alignItems = "center";
+
+      const spaceInput = document.createElement("input");
+      spaceInput.type = "text";
+      spaceInput.value = "personal";
+      spaceInput.placeholder = t.watchFolderSpacePlaceholder;
+      spaceInput.style.flex = "1 1 150px";
+      spaceInput.style.minWidth = "130px";
+
+      const prefixInput = document.createElement("input");
+      prefixInput.type = "text";
+      prefixInput.value = "";
+      prefixInput.placeholder = t.watchFolderPrefixPlaceholder;
+      prefixInput.style.flex = "1 1 150px";
+      prefixInput.style.minWidth = "130px";
+
+      const addWfBtn = document.createElement("button");
+      addWfBtn.type = "button";
+      addWfBtn.className = "compact primary";
+      addWfBtn.appendChild(createSvgIcon("plus", "sm"));
+      addWfBtn.appendChild(document.createTextNode(t.addWatchFolder));
+      addWfBtn.addEventListener("click", async () => {
+        const spaceSlug = spaceInput.value.trim() || "personal";
+        const remotePrefix = prefixInput.value.trim();
+        addWfBtn.disabled = true;
+        try {
+          const res = await shellApi.addWatchFolder({
+            serverId: selectedCapServerId,
+            spaceSlug,
+            ...(remotePrefix ? { remotePrefix } : {}),
+          });
+          if (res && !res.canceled) {
+            showToast(tr().saved, { kind: "ok" });
+            await renderPrefsCapabilitiesPanel();
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+        } finally {
+          addWfBtn.disabled = false;
+        }
+      });
+
+      addControls.appendChild(spaceInput);
+      addControls.appendChild(prefixInput);
+      addControls.appendChild(addWfBtn);
+      addRow.appendChild(addControls);
+      wfGrp.appendChild(addRow);
+
+      const watchFolders = await shellApi.listWatchFolders(selectedCapServerId).catch(() => []);
+      if (!Array.isArray(watchFolders) || watchFolders.length === 0) {
+        const emptyWf = document.createElement("div");
+        emptyWf.className = "empty-inline";
+        emptyWf.textContent = t.noWatchFolders;
+        wfGrp.appendChild(emptyWf);
+      } else {
+        for (const wf of watchFolders) {
+          const wfRow = document.createElement("div");
+          wfRow.className = "settings-row";
+
+          const copy = document.createElement("div");
+          copy.className = "row-copy";
+
+          const topLine = document.createElement("div");
+          topLine.className = "row-label";
+          topLine.style.flexWrap = "wrap";
+
+          const dirBtn = document.createElement("button");
+          dirBtn.type = "button";
+          dirBtn.className = "path-btn mono-path";
+          dirBtn.style.paddingLeft = "0";
+          dirBtn.title = t.revealInFinder;
+          dirBtn.textContent = wf.localDir;
+          dirBtn.addEventListener("click", () => {
+            if (typeof shellApi.revealPath === "function") {
+              void shellApi.revealPath(wf.localDir).catch(() => {});
+            }
+          });
+          topLine.appendChild(dirBtn);
+
+          const spaceBadge = document.createElement("span");
+          spaceBadge.className = "badge mono";
+          spaceBadge.textContent = wf.remotePrefix
+            ? `${wf.spaceSlug}/${wf.remotePrefix}`
+            : wf.spaceSlug;
+          topLine.appendChild(spaceBadge);
+
+          const statusBadge = document.createElement("span");
+          statusBadge.className = wf.lastError
+            ? "badge err"
+            : wf.enabled
+              ? "badge ok"
+              : "badge";
+          statusBadge.textContent = wf.enabled ? t.watchFolderWatching : t.watchFolderPaused;
+          topLine.appendChild(statusBadge);
+
+          copy.appendChild(topLine);
+
+          const metaLine = document.createElement("div");
+          metaLine.className = "row-sub tabular";
+          const metaParts = [
+            `${t.watchFolderSyncedCount} ${wf.syncedCount || 0} ${t.watchFolderFilesUnit}`,
+          ];
+          if (wf.lastSyncedAt) {
+            metaParts.push(formatDateShort(wf.lastSyncedAt));
+          }
+          if (wf.lastError) {
+            metaParts.push(wf.lastError);
+          }
+          metaLine.textContent = metaParts.join(" · ");
+          copy.appendChild(metaLine);
+
+          const acts = document.createElement("div");
+          acts.className = "row-actions";
+
+          const syncNowBtn = document.createElement("button");
+          syncNowBtn.type = "button";
+          syncNowBtn.className = "compact";
+          syncNowBtn.textContent = t.watchFolderSyncNow;
+          syncNowBtn.addEventListener("click", async () => {
+            syncNowBtn.disabled = true;
+            syncNowBtn.textContent = tr().watchFolderSyncing;
+            try {
+              const syncRes = await shellApi.syncWatchFolderNow(wf.id);
+              const detail = syncRes
+                ? `${tr().watchFolderSyncResult} (+${syncRes.uploaded} / ${syncRes.skipped} skipped${syncRes.failed ? ` / ${syncRes.failed} failed` : ""})`
+                : tr().watchFolderSyncResult;
+              showToast(detail, { kind: syncRes && syncRes.failed > 0 ? "warn" : "ok" });
+              await renderPrefsCapabilitiesPanel();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              syncNowBtn.disabled = false;
+              syncNowBtn.textContent = tr().watchFolderSyncNow;
+            }
+          });
+          acts.appendChild(syncNowBtn);
+
+          const sw = document.createElement("button");
+          sw.type = "button";
+          sw.className = "switch";
+          sw.setAttribute("role", "switch");
+          sw.setAttribute("aria-checked", String(Boolean(wf.enabled)));
+          sw.addEventListener("click", async () => {
+            const nextEnabled = sw.getAttribute("aria-checked") !== "true";
+            sw.disabled = true;
+            try {
+              await shellApi.toggleWatchFolder(wf.id, nextEnabled);
+              showToast(tr().saved, { kind: "ok" });
+              await renderPrefsCapabilitiesPanel();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              sw.disabled = false;
+            }
+          });
+          acts.appendChild(sw);
+
+          const rmWfBtn = document.createElement("button");
+          rmWfBtn.type = "button";
+          rmWfBtn.className = "icon-btn danger-icon";
+          rmWfBtn.setAttribute("aria-label", t.removeRootAria);
+          rmWfBtn.title = t.removeRootAria;
+          rmWfBtn.appendChild(createSvgIcon("trash", "sm"));
+          rmWfBtn.addEventListener("click", async () => {
+            rmWfBtn.disabled = true;
+            try {
+              await shellApi.removeWatchFolder(wf.id);
+              showToast(tr().watchFolderRemoved, { kind: "ok" });
+              await renderPrefsCapabilitiesPanel();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : tr().actionFailed, { kind: "err" });
+              rmWfBtn.disabled = false;
+            }
+          });
+          acts.appendChild(rmWfBtn);
+
+          wfRow.appendChild(copy);
+          wfRow.appendChild(acts);
+          wfGrp.appendChild(wfRow);
+        }
+      }
+      panel.appendChild(wfGrp);
+    }
   }
 
   async function renderPrefsEnginesPanel(forceScan) {
@@ -3310,6 +3551,17 @@
         },
       ).row,
     );
+    behGrp.appendChild(
+      createSettingsToggleRow(
+        t.quickCaptureToggle,
+        t.quickCaptureDesc,
+        prefs.quickCaptureEnabled !== false,
+        async (nextVal) => {
+          await shellApi.setAppPreferences({ quickCaptureEnabled: nextVal });
+          showToast(tr().saved, { kind: "ok" });
+        },
+      ).row,
+    );
     panel.appendChild(behGrp);
 
     // 2. Appearance & Language
@@ -3393,6 +3645,7 @@
     const isMac = !(appInfo && appInfo.platform && appInfo.platform !== "darwin");
     const mod = isMac ? "⌘" : "Ctrl+";
     const shortcuts = [
+      [t.scQuickCapture, isMac ? "⌥Space" : "Alt+Space"],
       [t.scPrefs, `${mod},`],
       [t.scSwitcher, `${mod}⇧S`],
       [t.scQuick, `${mod}1–9`],
