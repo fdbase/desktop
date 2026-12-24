@@ -261,12 +261,12 @@ body.prefs-mode .stage-pane {
   opacity: 0.24;
   transform-box: fill-box;
   transform-origin: center;
-  transition: opacity 320ms var(--ease-out), transform 520ms var(--ease-out), stroke 260ms var(--ease-out);
+  transition: opacity 200ms var(--ease-out), transform 240ms var(--ease-out), stroke 200ms var(--ease-out);
 }
 
 .brand-caliper-ring {
   opacity: 0;
-  transition: opacity 360ms var(--ease-out);
+  transition: opacity 200ms var(--ease-out);
 }
 
 .brand-panel[data-focus="true"] .brand-caliper-marks {
@@ -291,7 +291,7 @@ body.prefs-mode .stage-pane {
 
 .brand-pulse-group {
   opacity: 0;
-  transition: opacity 280ms var(--ease-out);
+  transition: opacity 200ms var(--ease-out);
 }
 
 .brand-panel[data-state="probing"] .brand-pulse-group,
@@ -401,12 +401,12 @@ body.platform-nonmac .brand-lockup {
   opacity: 0.78;
   stroke: var(--tone-success);
   stroke-dasharray: none;
-  animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
+  animation: fdb-mark-success-settle 240ms var(--spring-snappy) both;
 }
 
 .fdbase-mark[data-state="success"] .fdb-core {
   fill: var(--tone-success);
-  animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
+  animation: fdb-mark-success-settle 240ms var(--spring-snappy) both;
 }
 
 .brand-wordmark {
@@ -448,7 +448,7 @@ body.platform-nonmac .brand-lockup {
 .colophon-reticle .reticle-ring {
   transform-box: fill-box;
   transform-origin: center;
-  transition: transform 420ms var(--ease-out);
+  transition: transform 220ms var(--ease-out);
 }
 
 .colophon-reticle .reticle-core {
@@ -532,6 +532,7 @@ body.platform-nonmac .brand-lockup {
   font-family: var(--tone-font-mono);
   font-size: 12px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.05em;
   line-height: 1;
   color: var(--tone-ink-muted);
@@ -546,19 +547,19 @@ body.platform-nonmac .brand-lockup {
 }
 
 .brand-colophon-ver:focus-visible {
-  outline: 2px solid var(--tone-ring);
-  outline-offset: 3px;
+  outline: none;
+  box-shadow: var(--tone-shadow-focus);
 }
 
 .colophon-ver-arrow {
   width: 11px;
   height: 11px;
-  opacity: 0.45;
-  transition: transform 180ms var(--ease-out), opacity 180ms var(--ease-out);
+  color: var(--tone-ink-faint);
+  transition: transform 180ms var(--ease-out), color 180ms var(--ease-out);
 }
 
 .brand-colophon-ver:hover .colophon-ver-arrow {
-  opacity: 0.92;
+  color: var(--tone-ink);
   transform: translate(1.5px, -1.5px);
 }
 
@@ -588,8 +589,9 @@ body.platform-nonmac .brand-lockup {
 .stage-center {
   width: 100%;
   max-width: 400px;
-  margin: auto 0;
-  padding-bottom: 28px;
+  margin: 0;
+  padding-top: clamp(24px, 7vh, 68px);
+  padding-bottom: 32px;
 }
 
 .mobile-brand-lockup {
@@ -656,15 +658,20 @@ select {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 30px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2364646b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--tone-ink-muted) 50%),
+    linear-gradient(135deg, var(--tone-ink-muted) 50%, transparent 50%);
   background-repeat: no-repeat;
-  background-position: right 10px center;
+  background-position:
+    calc(100% - 16px) 50%,
+    calc(100% - 11px) 50%;
+  background-size: 5px 5px, 5px 5px;
   cursor: pointer;
 }
 
 :focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary);
+  box-shadow: var(--tone-shadow-focus);
 }
 
 input[type="url"]:focus-visible,
@@ -708,8 +715,18 @@ button:active:not(:disabled) {
 }
 
 button:disabled {
-  opacity: 0.45;
+  background: var(--tone-bg-disabled);
+  border-color: var(--tone-border);
+  color: var(--tone-ink-faint);
+  box-shadow: none;
   cursor: not-allowed;
+}
+
+button.ghost:disabled,
+button.icon-btn:disabled {
+  background: transparent;
+  border-color: transparent;
+  color: var(--tone-ink-faint);
 }
 
 button.primary {
@@ -815,21 +832,7 @@ kbd {
   border-radius: 50%;
   flex-shrink: 0;
   background: var(--ink-faint);
-  transition: background-color 160ms var(--ease-out), opacity 160ms var(--ease-out);
-}
-
-@keyframes launcher-pulse-calm {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
-}
-
-.dot.is-pulsing {
-  animation: launcher-pulse-calm 2.2s ease-in-out infinite;
+  transition: background-color 160ms var(--ease-out);
 }
 
 .dot.ok,
@@ -869,9 +872,9 @@ kbd {
 }
 
 .badge.active {
-  border-color: var(--primary);
-  color: var(--ink);
-  background: var(--surface-card);
+  border-color: var(--tone-border-strong);
+  color: var(--ink-secondary);
+  background: var(--surface);
 }
 
 .badge.ok {
@@ -1119,7 +1122,7 @@ kbd {
 }
 
 .is-error-shake {
-  animation: tone-error-shake 340ms var(--ease-out);
+  animation: tone-error-shake 240ms var(--ease-out);
 }
 
 .input-shell {
@@ -1237,6 +1240,18 @@ kbd {
   box-shadow: var(--tone-bevel-solid);
 }
 
+.tone-stateful-btn.is-demoted {
+  background: var(--surface-card);
+  color: var(--ink);
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+
+.tone-stateful-btn.is-demoted:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-control);
+}
+
 .tone-stateful-btn[data-status="error"]:hover:not(:disabled) {
   background: var(--tone-danger-solid-hover);
 }
@@ -1279,7 +1294,7 @@ kbd {
 .tone-check-path {
   stroke-dasharray: 24;
   stroke-dashoffset: 0;
-  animation: tone-check-draw 260ms var(--ease-out) both;
+  animation: tone-check-draw 220ms var(--ease-out) both;
 }
 
 /* Live Probe / Verified Server Preview Banner (Calm Architectural Neutral Surface, Zero Pastel Wash) */
@@ -1540,7 +1555,7 @@ kbd {
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
-  border: 1px solid var(--tone-border);
+  border: none;
   border-radius: var(--tone-radius-sm, 6px);
   background: var(--tone-bg-surface);
 }
@@ -1598,13 +1613,13 @@ kbd {
 
 .connect-ritual[data-state="success"] .ritual-mark-core {
   fill: var(--tone-success);
-  animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
+  animation: fdb-mark-success-settle 240ms var(--spring-snappy) both;
 }
 
 .connect-ritual[data-state="success"] .ritual-mark-orbit {
   stroke: var(--tone-success);
   stroke-dasharray: none;
-  animation: fdb-mark-success-settle 380ms var(--spring-snappy) both;
+  animation: fdb-mark-success-settle 240ms var(--spring-snappy) both;
 }
 
 .ritual-header {
@@ -1760,8 +1775,8 @@ kbd {
 }
 
 .local-instance-card:focus-visible {
-  outline: 2px solid var(--tone-ring);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--tone-accent);
 }
 
 .list-surface:has(.local-instance-card:hover) {
@@ -1769,23 +1784,21 @@ kbd {
 }
 
 .instance-glyph {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--tone-radius-md);
-  corner-shape: var(--tone-corner-shape);
-  border: 1px solid var(--tone-border);
+  border: none;
   background: var(--tone-bg-subtle);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+  transition: background-color 180ms var(--ease-out);
 }
 
 .local-instance-card:hover .instance-glyph,
 .server-item:hover .instance-glyph {
-  border-color: var(--tone-border-strong);
-  background: var(--tone-bg-card);
+  background: var(--tone-bg-hover);
 }
 
 .instance-monolith-svg {
@@ -1986,13 +1999,23 @@ kbd {
   display: flex;
   align-items: center;
   gap: 2px;
-  opacity: 0.72;
-  transition: opacity 120ms var(--ease-out);
 }
 
-.server-item:hover .server-hover-actions,
-.server-item:focus-within .server-hover-actions {
-  opacity: 1;
+.server-hover-actions .icon-btn {
+  color: var(--tone-ink-faint);
+}
+
+.server-item:hover .server-hover-actions .icon-btn,
+.server-item:focus-within .server-hover-actions .icon-btn {
+  color: var(--tone-ink-muted);
+}
+
+.server-hover-actions .icon-btn:hover:not(:disabled) {
+  color: var(--tone-ink);
+}
+
+.server-hover-actions .icon-btn.danger-icon:hover:not(:disabled) {
+  color: var(--err);
 }
 
 .inline-confirm {
@@ -2140,8 +2163,8 @@ kbd {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
+  border: none;
+  border-radius: var(--tone-radius-md);
   background: var(--surface);
   font-size: 12px;
   color: var(--ink-secondary);
@@ -2432,7 +2455,7 @@ kbd {
 .trust-option {
   height: auto;
   padding: 12px 14px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: var(--surface);
   display: flex;
@@ -2447,7 +2470,7 @@ kbd {
 .trust-option[aria-pressed="true"] {
   border-color: var(--primary);
   background: var(--surface-card);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-xs);
 }
 
 .trust-option-title {
@@ -2583,6 +2606,26 @@ details.l2-disclosure summary .svg-icon {
 
 details.l2-disclosure[open] summary .svg-icon {
   transform: rotate(180deg);
+}
+
+.paper-card details.l2-disclosure,
+.tone-inline-alert details.l2-disclosure {
+  border: none;
+  border-top: 1px solid var(--tone-border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.paper-card details.l2-disclosure summary,
+.tone-inline-alert details.l2-disclosure summary {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.paper-card .l2-disclosure-body,
+.tone-inline-alert .l2-disclosure-body {
+  padding: 6px 0 2px;
+  border-top: none;
 }
 
 .l2-disclosure-body {
@@ -2732,7 +2775,52 @@ details.l2-disclosure[open] summary .svg-icon {
   }
 }
 
-/* --- Reduced Motion (Tone UI P1-09) --- */
+/* --- G2 Concentric Squircle Geometry (Tone UI v1.3 P0-04) --- */
+
+@supports (corner-shape: squircle) {
+  input[type="url"],
+  input[type="text"],
+  select,
+  button,
+  kbd,
+  .tone-stateful-btn,
+  .probe-banner,
+  .quick-local-btn,
+  .tone-inline-alert,
+  .fp-block,
+  .list-surface,
+  .instance-glyph,
+  .paper-card,
+  .offline-reason-box,
+  .offline-retry-bar,
+  .diag-events-list,
+  .prefs-nav-btn,
+  .settings-group,
+  .trust-option,
+  .notice-bar,
+  .chip,
+  details.l2-disclosure,
+  .toast {
+    corner-shape: superellipse(1.75);
+  }
+
+  .badge,
+  .tone-switch,
+  .segmented,
+  .seg-btn,
+  .tone-seg-floating,
+  .seg-thumb,
+  .tone-seg-item {
+    corner-shape: superellipse(1.06);
+  }
+
+  .dot,
+  .tone-switch-thumb {
+    corner-shape: round;
+  }
+}
+
+/* --- Reduced Motion & Instant Mode (Tone UI P1-09) --- */
 
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -2748,4 +2836,12 @@ details.l2-disclosure[open] summary .svg-icon {
   .server-main-btn:active:not(:disabled) {
     transform: none !important;
   }
+}
+
+:where([data-tone-motion="instant"]),
+:where([data-tone-motion="instant"]) * {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
 }

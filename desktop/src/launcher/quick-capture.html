@@ -122,7 +122,7 @@
       .qc-btn:focus-visible,
       .qc-icon-btn:focus-visible {
         outline: none;
-        box-shadow: 0 0 0 2px var(--tone-bg), 0 0 0 4px var(--tone-primary);
+        box-shadow: var(--tone-shadow-focus);
       }
 
       .qc-meta {
@@ -209,7 +209,7 @@
       .qc-attachment {
         height: 36px;
         padding: 4px 6px 4px 4px;
-        border: 1px solid var(--tone-border);
+        border: none;
         border-radius: var(--tone-radius-md);
         background: var(--tone-bg-subtle);
         display: flex;
@@ -226,7 +226,7 @@
         width: 28px;
         height: 28px;
         border-radius: var(--tone-radius-sm);
-        border: 1px solid var(--tone-border);
+        border: none;
         object-fit: cover;
         background: var(--tone-bg);
         flex-shrink: 0;
@@ -356,7 +356,9 @@
       }
 
       .qc-btn:disabled {
-        opacity: 0.42;
+        background: var(--tone-bg-disabled);
+        border-color: var(--tone-border);
+        color: var(--tone-ink-faint);
         cursor: not-allowed;
       }
 
@@ -398,6 +400,21 @@
         display: none !important;
       }
 
+      @supports (corner-shape: squircle) {
+        .qc-card,
+        .qc-mode-pill,
+        .qc-kbd,
+        .qc-attachment,
+        .qc-attachment-thumb,
+        .qc-icon-btn,
+        .qc-btn {
+          corner-shape: superellipse(1.75);
+        }
+        .qc-dot {
+          corner-shape: round;
+        }
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .qc-card.qc-enter,
         .qc-attachment:not(.hidden) {
@@ -414,6 +431,12 @@
         .qc-icon-btn:active:not(:disabled) {
           transform: none !important;
         }
+      }
+
+      :where([data-tone-motion="instant"]),
+      :where([data-tone-motion="instant"]) * {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
       }
     </style>
   </head>
@@ -454,7 +477,7 @@
         </div>
         <div class="qc-meta">
           <span id="qc-server-label" class="qc-server">FDBase</span>
-          <kbd id="qc-esc-hint" class="qc-kbd" title="Esc">Esc</kbd>
+          <kbd id="qc-esc-hint" class="qc-kbd" title="Esc" aria-hidden="true">Esc</kbd>
         </div>
       </header>
 
@@ -501,7 +524,7 @@
         <div class="qc-footer-right">
           <span id="qc-shortcut-hint" class="qc-shortcut-hint">⌘↵</span>
           <button id="qc-submit-btn" class="qc-btn qc-btn-primary" type="button" disabled>
-            保存
+            保存记录
           </button>
         </div>
       </footer>

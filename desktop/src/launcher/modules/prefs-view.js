@@ -777,15 +777,23 @@ export function createPrefsController(deps) {
       spaceInput.type = "text";
       spaceInput.value = "personal";
       spaceInput.placeholder = t.watchFolderSpacePlaceholder;
+      spaceInput.setAttribute("aria-label", t.watchFolderSpacePlaceholder);
       spaceInput.style.flex = "1 1 150px";
       spaceInput.style.minWidth = "130px";
+      spaceInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !isImeActive(e)) spaceInput.blur();
+      });
 
       const prefixInput = document.createElement("input");
       prefixInput.type = "text";
       prefixInput.value = "";
       prefixInput.placeholder = t.watchFolderPrefixPlaceholder;
+      prefixInput.setAttribute("aria-label", t.watchFolderPrefixPlaceholder);
       prefixInput.style.flex = "1 1 150px";
       prefixInput.style.minWidth = "130px";
+      prefixInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !isImeActive(e)) prefixInput.blur();
+      });
 
       const addWfBtn = document.createElement("button");
       addWfBtn.type = "button";
@@ -908,8 +916,8 @@ export function createPrefsController(deps) {
           const rmWfBtn = document.createElement("button");
           rmWfBtn.type = "button";
           rmWfBtn.className = "icon-btn danger-icon";
-          rmWfBtn.setAttribute("aria-label", t.removeRootAria);
-          rmWfBtn.title = t.removeRootAria;
+          rmWfBtn.setAttribute("aria-label", t.removeWatchFolderAria);
+          rmWfBtn.title = t.removeWatchFolderAria;
           rmWfBtn.appendChild(createSvgIcon("trash", "sm"));
           rmWfBtn.addEventListener("click", async () => {
             rmWfBtn.disabled = true;
@@ -1018,6 +1026,7 @@ export function createPrefsController(deps) {
       const details = document.createElement("details");
       details.className = "fold-section";
       const summary = document.createElement("summary");
+      summary.className = "tabular";
       summary.appendChild(createSvgIcon("chevron-down", "sm"));
       summary.appendChild(document.createTextNode(`${t.notInstalledHarnesses} (${missingAgents.length})`));
       details.appendChild(summary);
@@ -1631,10 +1640,10 @@ export function createPrefsController(deps) {
       const updCopy = document.createElement("div");
       updCopy.className = "row-copy";
       const updLbl = document.createElement("div");
-      updLbl.className = "row-label";
+      updLbl.className = "row-label tabular";
       updLbl.textContent = `${t.version}${resolvedAppInfo ? ` v${resolvedAppInfo.version}` : ""}`;
       const updSub = document.createElement("div");
-      updSub.className = "row-sub";
+      updSub.className = "row-sub tabular";
       updateStatusSubEl = updSub;
       updCopy.appendChild(updLbl);
       updCopy.appendChild(updSub);
@@ -1701,7 +1710,7 @@ export function createPrefsController(deps) {
         cacheLbl.className = "row-label";
         cacheLbl.textContent = t.localFileCache;
         const cacheSub = document.createElement("div");
-        cacheSub.className = "row-sub";
+        cacheSub.className = "row-sub tabular";
         cacheSub.textContent = formatFileCacheStatsText(cacheStats);
         cacheCopy.appendChild(cacheLbl);
         cacheCopy.appendChild(cacheSub);
@@ -1761,7 +1770,7 @@ export function createPrefsController(deps) {
     if (typeof shellApi.exportDiagnostics === "function") {
       const expBtn = document.createElement("button");
       expBtn.type = "button";
-      expBtn.className = "compact primary";
+      expBtn.className = "compact";
       expBtn.textContent = t.exportDiagnostics;
       expBtn.addEventListener("click", async () => {
         expBtn.disabled = true;
@@ -1803,6 +1812,7 @@ export function createPrefsController(deps) {
         const details = document.createElement("details");
         details.className = "fold-section";
         const summary = document.createElement("summary");
+        summary.className = "tabular";
         summary.appendChild(createSvgIcon("chevron-down", "sm"));
         summary.appendChild(document.createTextNode(`${t.recentEventsLabel} (${events.length})`));
         details.appendChild(summary);

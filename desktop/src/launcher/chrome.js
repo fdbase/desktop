@@ -13,6 +13,12 @@
   const computeLabel = document.getElementById("chrome-compute-label");
   const prefsBtn = document.getElementById("chrome-prefs-btn");
 
+  let imeComposing = false;
+
+  function isImeActive(e) {
+    return Boolean(imeComposing || (e && (e.isComposing || e.keyCode === 229)));
+  }
+
   function applyTheme(themeSource, shouldUseDark) {
     if (themeSource === "light" || themeSource === "dark") {
       document.documentElement.setAttribute("data-theme", themeSource);
@@ -44,15 +50,29 @@
     applyTheme(state.themeSource, state.shouldUseDarkColors);
 
     const mod = isMac ? "⌘" : "Ctrl+";
+    const backLabel = isZh ? "后退" : "Back";
+    const fwdLabel = isZh ? "前进" : "Forward";
+    const reloadLabel = isZh ? "刷新工作台" : "Reload workspace";
+    const prefsLabel = isZh ? "偏好设置" : "Preferences";
+    const switchLabel = isZh ? "切换工作台" : "Switch workspace";
+    const computeAria = isZh ? "管理本机协作设置" : "Manage local collaboration settings";
+
     backBtn.disabled = !state.canGoBack;
     fwdBtn.disabled = !state.canGoForward;
-    backBtn.title = isZh ? `后退 (${mod}[)` : `Back (${mod}[)`;
-    fwdBtn.title = isZh ? `前进 (${mod}])` : `Forward (${mod}])`;
-    reloadBtn.title = isZh ? `刷新 (${mod}R)` : `Reload (${mod}R)`;
-    prefsBtn.title = isZh ? `偏好设置 (${mod},)` : `Preferences (${mod},)`;
+    backBtn.setAttribute("aria-label", backLabel);
+    fwdBtn.setAttribute("aria-label", fwdLabel);
+    reloadBtn.setAttribute("aria-label", reloadLabel);
+    prefsBtn.setAttribute("aria-label", prefsLabel);
+    serverBtn.setAttribute("aria-label", switchLabel);
+    computeBtn.setAttribute("aria-label", computeAria);
+
+    backBtn.title = `${backLabel} (${mod}[)`;
+    fwdBtn.title = `${fwdLabel} (${mod}])`;
+    reloadBtn.title = `${reloadLabel} (${mod}R)`;
+    prefsBtn.title = `${prefsLabel} (${mod},)`;
 
     serverTitleEl.textContent = resolveServerTitle(state.serverTitle, isZh);
-    serverBtn.title = isZh ? `切换工作台 (${mod}⇧S)` : `Switch workspace (${mod}⇧S)`;
+    serverBtn.title = `${switchLabel} (${mod}⇧S)`;
 
     if (state.envColor) {
       envDot.className = `dot ${state.envColor}`;
@@ -66,12 +86,12 @@
       computeBtn.classList.remove("hidden");
       computeDot.className = "dot ok";
       computeLabel.textContent = isZh ? "本机协作中" : "Running locally";
-      computeBtn.title = isZh ? "查看本机协作设置" : "Manage local assistant settings";
+      computeBtn.title = computeAria;
     } else if (state.computeEnabled && (state.wsState === "connecting" || state.wsState === "backoff")) {
       computeBtn.classList.remove("hidden");
-      computeDot.className = "dot warn is-pulsing";
+      computeDot.className = "dot warn";
       computeLabel.textContent = isZh ? "本机协作重连中" : "Reconnecting";
-      computeBtn.title = isZh ? "查看本机协作设置" : "Manage local assistant settings";
+      computeBtn.title = computeAria;
     } else {
       computeBtn.classList.add("hidden");
     }
@@ -89,12 +109,29 @@
     reloadBtn.classList.remove("is-reloading");
     void reloadBtn.offsetWidth;
     reloadBtn.classList.add("is-reloading");
-    window.setTimeout(() => reloadBtn.classList.remove("is-reloading"), 380);
+    window.setTimeout(() => reloadBtn.classList.remove("is-reloading"), 250);
     sendAction(e.shiftKey ? "force-reload" : "reload");
   });
   serverBtn.addEventListener("click", () => sendAction("open-launcher"));
   computeBtn.addEventListener("click", () => sendAction("open-prefs"));
   prefsBtn.addEventListener("click", () => sendAction("open-prefs"));
+
+  document.addEventListener("compositionstart", () => {
+    imeComposing = true;
+  });
+  document.addEventListener("compositionend", () => {
+    imeComposing = false;
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && isImeActive(e)) {
+      e.preventDefault();
+      return;
+    }
+    if (isImeActive(e)) return;
+    if (e.key === "Escape" && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  });
 
   if (shellApi) {
     if (typeof shellApi.onChromeState === "function") {
