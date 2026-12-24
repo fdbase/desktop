@@ -2,17 +2,7 @@
  * Sandboxed least-privilege preload script for remote FDBase server views (`dist/preload-remote.cjs`).
  * NEVER exposes cross-server CRUD, `addAllowedRoot`, or base64 `spoolMeetingAudio`.
  */
-import type {
-  AllowedRootsSnapshot, AudioDeviceInfo, BindNodeCredentialsInput, CacheOpenFileInput,
-  CacheOpenFileResult, CompanionStatus, CompanionSyncInput, CompanionSyncResult,
-  ComputeNodeSnapshot, ContextBridgeLike, DesktopAppInfo, DesktopUpdateState, FileCacheStats, IpcRendererLike,
-  LocalCapabilities, LocalCapabilitiesPatch, LocalIntelligenceDiscoveryResult,
-  LocalPermissionResponseInput, LocalRunEvent, LocalRunStartInput, LocalRunStartResult,
-  LocalRunSyncStatus, NativeRecordingStartInput, NativeRecordingStatus, NativeRecordingStopResult,
-  NodeBindingStatus, NotifyNativeInput, OidcLoginResult, RecordingLevelFrame,
-  SelectAllowedRootResult, ServerMetaIPC, ServerSummary, SpooledAudioEntry,
-  UpdateCheckOptions, UpdateInstallResult,
-} from "./ipc-types.js";
+import type * as T from "./ipc-types.js";
 import type { ParsedFDBDeepLink } from "./security.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
@@ -25,7 +15,7 @@ function validateRootArg(dirPath: string): string {
   if (CONTROL_CHAR_RE.test(t) || t.split(/[\\/]+/).some((s) => s === "..")) throw new Error("[INVALID_INPUT] dirPath");
   return t;
 }
-function sanitizeCaps(raw: unknown): LocalCapabilitiesPatch {
+function sanitizeCaps(raw: unknown): T.LocalCapabilitiesPatch {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("[INVALID_INPUT] patch");
   const o = raw as Record<string, unknown>;
   return {
@@ -56,134 +46,107 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   EVENT_RECORDING_LEVEL: "fdbase:event:recording-level", EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state", EVENT_UPDATE_STATE: "fdbase:event:update-state",
 } as const);
 
-export interface FDBaseRemoteDesktopBridge {
-  readonly getAppInfo: () => Promise<DesktopAppInfo>;
-  readonly getActiveServer: () => Promise<ServerSummary | null>;
-  readonly getServerMeta: () => Promise<ServerMetaIPC | null>;
-  readonly openServerLauncher: () => Promise<boolean>;
-  readonly showServerSwitcher: () => Promise<boolean>;
-  readonly openDesktopPreferences: () => Promise<boolean>;
-  readonly startOIDCLogin: (providerSlug: string) => Promise<OidcLoginResult>;
-  readonly redeemManualOidcCode: (code: string) => Promise<OidcLoginResult>;
-  readonly getComputeNodeStatus: () => Promise<ComputeNodeSnapshot>;
-  readonly setComputeNodeEnabled: (enabled: boolean) => Promise<ComputeNodeSnapshot>;
-  readonly listAllowedRoots: () => Promise<AllowedRootsSnapshot>;
-  readonly removeAllowedRoot: (dirPath: string) => Promise<AllowedRootsSnapshot>;
-  readonly selectAllowedRoot: () => Promise<SelectAllowedRootResult>;
-  readonly getLocalCapabilities: () => Promise<LocalCapabilities>;
-  readonly setLocalCapabilities: (patch: LocalCapabilitiesPatch) => Promise<LocalCapabilities>;
-  readonly discoverLocalIntelligence: () => Promise<LocalIntelligenceDiscoveryResult>;
-  readonly bindNodeCredentials: (input: BindNodeCredentialsInput) => Promise<NodeBindingStatus>;
-  readonly getNodeBindingStatus: () => Promise<NodeBindingStatus>;
-  readonly startLocalRun: (input: LocalRunStartInput) => Promise<LocalRunStartResult>;
-  readonly steerLocalRun: (runId: string, prompt: string) => Promise<boolean>;
-  readonly cancelLocalRun: (runId: string, reason?: string) => Promise<boolean>;
-  readonly respondLocalPermission: (input: LocalPermissionResponseInput) => Promise<boolean>;
-  readonly onLocalRunEvent: (listener: (ev: LocalRunEvent) => void) => () => void;
-  readonly onLocalRunSyncStatus: (listener: (st: LocalRunSyncStatus) => void) => () => void;
-  readonly getCompanionStatus: () => Promise<CompanionStatus>;
-  readonly syncCompanion: (input?: CompanionSyncInput) => Promise<CompanionSyncResult>;
-  readonly unsyncCompanion: (targets?: readonly string[]) => Promise<CompanionSyncResult>;
-  readonly cacheAndOpenFile: (input: CacheOpenFileInput) => Promise<CacheOpenFileResult>;
-  readonly getFileCacheStats: () => Promise<FileCacheStats>;
-  readonly clearFileCache: () => Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>;
-  readonly getAudioDevices: () => Promise<readonly AudioDeviceInfo[]>;
-  readonly startNativeRecording: (input?: NativeRecordingStartInput) => Promise<NativeRecordingStatus>;
-  readonly stopNativeRecording: () => Promise<NativeRecordingStopResult>;
-  readonly onRecordingLevel: (listener: (frame: RecordingLevelFrame) => void) => () => void;
-  readonly listSpooledAudio: () => Promise<readonly SpooledAudioEntry[]>;
-  readonly retrySpooledAudio: (id: string) => Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: import("./ipc-types.js").DesktopErrorCode; readonly rawDetail?: string; readonly error?: string }>;
-  readonly deleteSpooledAudio: (id: string) => Promise<boolean>;
-  readonly openExternal: (url: string) => Promise<boolean>;
-  readonly notifyNative: (payload: NotifyNativeInput) => Promise<boolean>;
-  readonly onDeepLink: (listener: (link: ParsedFDBDeepLink) => void) => () => void;
-  readonly onComputeNodeState: (listener: (snapshot: ComputeNodeSnapshot) => void) => () => void;
-  readonly onTopChromeChange: (listener: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void) => () => void;
-  readonly getUpdateState: () => Promise<DesktopUpdateState>;
-  readonly checkForUpdates: (opts?: UpdateCheckOptions) => Promise<DesktopUpdateState>;
-  readonly downloadUpdate: () => Promise<DesktopUpdateState>;
-  readonly installUpdate: () => Promise<UpdateInstallResult>;
-  readonly onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
-}
-
-export function createRemotePreloadBridge(ipc: IpcRendererLike): FDBaseRemoteDesktopBridge {
-  const safe = <T>(fn: () => Promise<T>): Promise<T> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
-  const sub = <T>(ch: string, key: string, fn: (p: T) => void) => {
-    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as T); };
+export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
+  const safe = <R>(fn: () => Promise<R>): Promise<R> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
+  const sub = <P>(ch: string, key: string, fn: (p: P) => void): (() => void) => {
+    if (typeof fn !== "function") return () => {};
+    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as P); };
     ipc.on(ch, w);
     return () => ipc.removeListener(ch, w);
   };
   const C = REMOTE_IPC_CHANNELS;
-  return Object.freeze<FDBaseRemoteDesktopBridge>({
-    getAppInfo: () => ipc.invoke(C.GET_APP_INFO) as Promise<DesktopAppInfo>,
-    getActiveServer: () => ipc.invoke(C.GET_ACTIVE_SERVER) as Promise<ServerSummary | null>,
-    getServerMeta: () => ipc.invoke(C.GET_SERVER_META) as Promise<ServerMetaIPC | null>,
+  return Object.freeze({
+    getAppInfo: () => ipc.invoke(C.GET_APP_INFO) as Promise<T.DesktopAppInfo>,
+    getActiveServer: () => ipc.invoke(C.GET_ACTIVE_SERVER) as Promise<T.ServerSummary | null>,
+    getServerMeta: () => ipc.invoke(C.GET_SERVER_META) as Promise<T.ServerMetaIPC | null>,
     openServerLauncher: () => ipc.invoke(C.OPEN_SERVER_LAUNCHER) as Promise<boolean>,
     showServerSwitcher: () => ipc.invoke(C.OPEN_SERVER_LAUNCHER) as Promise<boolean>,
     openDesktopPreferences: () => ipc.invoke(C.OPEN_DESKTOP_PREFERENCES) as Promise<boolean>,
-    startOIDCLogin: (s) => safe(() => ipc.invoke(C.START_OIDC_LOGIN, reqStr(s, "providerSlug")) as Promise<OidcLoginResult>),
-    redeemManualOidcCode: (c) => safe(() => ipc.invoke(C.REDEEM_OIDC_CODE, reqStr(c, "code")) as Promise<OidcLoginResult>),
-    getComputeNodeStatus: () => ipc.invoke(C.GET_COMPUTE_STATUS) as Promise<ComputeNodeSnapshot>,
-    setComputeNodeEnabled: (e) => ipc.invoke(C.SET_COMPUTE_ENABLED, Boolean(e)) as Promise<ComputeNodeSnapshot>,
-    listAllowedRoots: () => ipc.invoke(C.LIST_ALLOWED_ROOTS) as Promise<AllowedRootsSnapshot>,
-    removeAllowedRoot: (d) => safe(() => ipc.invoke(C.REMOVE_ALLOWED_ROOT, validateRootArg(d)) as Promise<AllowedRootsSnapshot>),
-    selectAllowedRoot: () => ipc.invoke(C.SELECT_ALLOWED_ROOT) as Promise<SelectAllowedRootResult>,
-    getLocalCapabilities: () => ipc.invoke(C.GET_LOCAL_CAPABILITIES) as Promise<LocalCapabilities>,
-    setLocalCapabilities: (p) => safe(() => ipc.invoke(C.SET_LOCAL_CAPABILITIES, sanitizeCaps(p)) as Promise<LocalCapabilities>),
-    discoverLocalIntelligence: () => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE) as Promise<LocalIntelligenceDiscoveryResult>,
-    bindNodeCredentials: (i) => safe(() => ipc.invoke(C.BIND_NODE_CREDENTIALS, { slug: reqStr(i?.slug, "slug"), nodeToken: reqStr(i?.nodeToken, "nodeToken") }) as Promise<NodeBindingStatus>),
-    getNodeBindingStatus: () => ipc.invoke(C.GET_NODE_BINDING_STATUS) as Promise<NodeBindingStatus>,
-    startLocalRun: (i) => safe(() => ipc.invoke(C.START_LOCAL_RUN, { ...i, runId: reqStr(i?.runId, "runId"), engine: reqStr(i?.engine, "engine"), prompt: reqStr(i?.prompt, "prompt") }) as Promise<LocalRunStartResult>),
-    steerLocalRun: (r, p) => safe(() => ipc.invoke(C.STEER_LOCAL_RUN, reqStr(r, "runId"), reqStr(p, "prompt")) as Promise<boolean>),
-    cancelLocalRun: (r, reason) => safe(() => ipc.invoke(C.CANCEL_LOCAL_RUN, reqStr(r, "runId"), reason) as Promise<boolean>),
-    respondLocalPermission: (i) => safe(() => ipc.invoke(C.RESPOND_LOCAL_PERMISSION, { ...i, runId: reqStr(i?.runId, "runId"), requestId: reqStr(i?.requestId, "requestId") }) as Promise<boolean>),
-    onLocalRunEvent: (fn) => sub(C.EVENT_LOCAL_RUN_EVENT, "runId", fn),
-    onLocalRunSyncStatus: (fn) => sub(C.EVENT_LOCAL_RUN_SYNC_STATUS, "runId", fn),
-    getCompanionStatus: () => ipc.invoke(C.GET_COMPANION_STATUS) as Promise<CompanionStatus>,
-    syncCompanion: (i) => ipc.invoke(C.SYNC_COMPANION, i ?? {}) as Promise<CompanionSyncResult>,
-    unsyncCompanion: (t) => ipc.invoke(C.UNSYNC_COMPANION, t) as Promise<CompanionSyncResult>,
-    cacheAndOpenFile: (i) => safe(() => { if (i?.sha256 !== undefined && !/^[0-9a-f]{64}$/i.test(String(i.sha256))) throw new Error("[INVALID_INPUT] sha256"); return ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<CacheOpenFileResult>; }),
-    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<FileCacheStats>,
+    startOIDCLogin: (s: string) => safe(() => ipc.invoke(C.START_OIDC_LOGIN, reqStr(s, "providerSlug")) as Promise<T.OidcLoginResult>),
+    redeemManualOidcCode: (c: string) => safe(() => ipc.invoke(C.REDEEM_OIDC_CODE, reqStr(c, "code")) as Promise<T.OidcLoginResult>),
+    getComputeNodeStatus: () => ipc.invoke(C.GET_COMPUTE_STATUS) as Promise<T.ComputeNodeSnapshot>,
+    setComputeNodeEnabled: (e: boolean) => ipc.invoke(C.SET_COMPUTE_ENABLED, Boolean(e)) as Promise<T.ComputeNodeSnapshot>,
+    listAllowedRoots: () => ipc.invoke(C.LIST_ALLOWED_ROOTS) as Promise<T.AllowedRootsSnapshot>,
+    removeAllowedRoot: (d: string) => safe(() => ipc.invoke(C.REMOVE_ALLOWED_ROOT, validateRootArg(d)) as Promise<T.AllowedRootsSnapshot>),
+    selectAllowedRoot: () => ipc.invoke(C.SELECT_ALLOWED_ROOT) as Promise<T.SelectAllowedRootResult>,
+    getLocalCapabilities: () => ipc.invoke(C.GET_LOCAL_CAPABILITIES) as Promise<T.LocalCapabilities>,
+    setLocalCapabilities: (p: T.LocalCapabilitiesPatch) => safe(() => ipc.invoke(C.SET_LOCAL_CAPABILITIES, sanitizeCaps(p)) as Promise<T.LocalCapabilities>),
+    discoverLocalIntelligence: () => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE) as Promise<T.LocalIntelligenceDiscoveryResult>,
+    bindNodeCredentials: (i: T.BindNodeCredentialsInput) => safe(() => ipc.invoke(C.BIND_NODE_CREDENTIALS, { slug: reqStr(i?.slug, "slug"), nodeToken: reqStr(i?.nodeToken, "nodeToken") }) as Promise<T.NodeBindingStatus>),
+    getNodeBindingStatus: () => ipc.invoke(C.GET_NODE_BINDING_STATUS) as Promise<T.NodeBindingStatus>,
+    startLocalRun: (i: T.LocalRunStartInput) => safe(() => ipc.invoke(C.START_LOCAL_RUN, {
+      runId: reqStr(i?.runId, "runId"), engine: reqStr(i?.engine, "engine"), prompt: reqStr(i?.prompt, "prompt"),
+      ...(typeof i?.conversationId === "string" ? { conversationId: i.conversationId } : {}),
+      ...(typeof i?.cwd === "string" ? { cwd: i.cwd } : {}),
+      ...(i?.billingMode ? { billingMode: i.billingMode } : {}),
+      ...(i?.allowPersonalCliOptIn !== undefined ? { allowPersonalCliOptIn: Boolean(i.allowPersonalCliOptIn) } : {}),
+      ...(typeof i?.leaseEpoch === "number" ? { leaseEpoch: i.leaseEpoch } : {}),
+      ...(typeof i?.externalMessageId === "string" ? { externalMessageId: i.externalMessageId } : {}),
+      ...(typeof i?.timeoutMs === "number" ? { timeoutMs: i.timeoutMs } : {}),
+      ...(Array.isArray(i?.args) ? { args: i.args.filter((a): a is string => typeof a === "string") } : {}),
+    }) as Promise<T.LocalRunStartResult>),
+    steerLocalRun: (r: string, p: string) => safe(() => ipc.invoke(C.STEER_LOCAL_RUN, reqStr(r, "runId"), reqStr(p, "prompt")) as Promise<boolean>),
+    cancelLocalRun: (r: string, reason?: string) => safe(() => ipc.invoke(C.CANCEL_LOCAL_RUN, reqStr(r, "runId"), typeof reason === "string" ? reason : undefined) as Promise<boolean>),
+    respondLocalPermission: (i: T.LocalPermissionResponseInput) => safe(() => ipc.invoke(C.RESPOND_LOCAL_PERMISSION, {
+      runId: reqStr(i?.runId, "runId"), requestId: reqStr(i?.requestId, "requestId"), decision: i?.decision,
+      ...(typeof i?.nonce === "string" ? { nonce: i.nonce } : {}),
+      ...(typeof i?.reason === "string" ? { reason: i.reason } : {}),
+    }) as Promise<boolean>),
+    onLocalRunEvent: (fn: (ev: T.LocalRunEvent) => void) => sub<T.LocalRunEvent>(C.EVENT_LOCAL_RUN_EVENT, "runId", fn),
+    onLocalRunSyncStatus: (fn: (st: T.LocalRunSyncStatus) => void) => sub<T.LocalRunSyncStatus>(C.EVENT_LOCAL_RUN_SYNC_STATUS, "runId", fn),
+    getCompanionStatus: () => ipc.invoke(C.GET_COMPANION_STATUS) as Promise<T.CompanionStatus>,
+    syncCompanion: (i?: T.CompanionSyncInput) => ipc.invoke(C.SYNC_COMPANION, {
+      ...(Array.isArray(i?.targets) ? { targets: i.targets.filter((x): x is string => typeof x === "string") } : {}),
+      ...(typeof i?.patToken === "string" ? { patToken: i.patToken } : {}),
+      ...(typeof i?.tokenId === "string" ? { tokenId: i.tokenId } : {}),
+    }) as Promise<T.CompanionSyncResult>,
+    unsyncCompanion: (t?: readonly string[]) => ipc.invoke(C.UNSYNC_COMPANION, Array.isArray(t) ? t.filter((x): x is string => typeof x === "string") : undefined) as Promise<T.CompanionSyncResult>,
+    cacheAndOpenFile: (i: T.CacheOpenFileInput) => safe(() => {
+      if (i?.sha256 !== undefined && !/^[0-9a-f]{64}$/i.test(String(i.sha256))) throw new Error("[INVALID_INPUT] sha256");
+      return ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<T.CacheOpenFileResult>;
+    }),
+    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<T.FileCacheStats>,
     clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
-    getAudioDevices: () => ipc.invoke(C.GET_AUDIO_DEVICES) as Promise<readonly AudioDeviceInfo[]>,
-    startNativeRecording: (i) => ipc.invoke(C.START_NATIVE_RECORDING, {
+    getAudioDevices: () => ipc.invoke(C.GET_AUDIO_DEVICES) as Promise<readonly T.AudioDeviceInfo[]>,
+    startNativeRecording: (i?: T.NativeRecordingStartInput) => ipc.invoke(C.START_NATIVE_RECORDING, {
       ...(i?.title?.trim() ? { title: i.title.trim() } : {}),
       ...(i?.spaceSlug?.trim() ? { spaceSlug: i.spaceSlug.trim() } : {}),
       ...(i?.deviceName?.trim() ? { deviceName: i.deviceName.trim() } : {}),
       ...(i?.captureMode === "mic" || i?.captureMode === "system_and_mic" ? { captureMode: i.captureMode } : {}),
       ...(i?.encodeFlac !== undefined ? { encodeFlac: Boolean(i.encodeFlac) } : {}),
-    }) as Promise<NativeRecordingStatus>,
-    stopNativeRecording: () => ipc.invoke(C.STOP_NATIVE_RECORDING) as Promise<NativeRecordingStopResult>,
-    onRecordingLevel: (fn) => sub(C.EVENT_RECORDING_LEVEL, "rmsLinear", fn),
-    listSpooledAudio: () => ipc.invoke(C.LIST_SPOOLED_AUDIO) as Promise<readonly SpooledAudioEntry[]>,
-    retrySpooledAudio: (id) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly error?: string }>),
-    deleteSpooledAudio: (id) => safe(() => ipc.invoke(C.DELETE_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<boolean>),
-    openExternal: (u) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
-    notifyNative: (p) => safe(() => ipc.invoke(C.NOTIFY_NATIVE, {
-      title: reqStr(p?.title, "title"),
-      body: reqStr(p?.body, "body"),
+    }) as Promise<T.NativeRecordingStatus>,
+    stopNativeRecording: () => ipc.invoke(C.STOP_NATIVE_RECORDING) as Promise<T.NativeRecordingStopResult>,
+    onRecordingLevel: (fn: (frame: T.RecordingLevelFrame) => void) => sub<T.RecordingLevelFrame>(C.EVENT_RECORDING_LEVEL, "rmsLinear", fn),
+    listSpooledAudio: () => ipc.invoke(C.LIST_SPOOLED_AUDIO) as Promise<readonly T.SpooledAudioEntry[]>,
+    retrySpooledAudio: (id: string) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: T.DesktopErrorCode; readonly rawDetail?: string; readonly error?: string }>),
+    deleteSpooledAudio: (id: string) => safe(() => ipc.invoke(C.DELETE_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<boolean>),
+    openExternal: (u: string) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
+    notifyNative: (p: T.NotifyNativeInput) => safe(() => ipc.invoke(C.NOTIFY_NATIVE, {
+      title: reqStr(p?.title, "title"), body: reqStr(p?.body, "body"),
       ...(p?.routePath?.trim() ? { routePath: p.routePath.trim() } : {}),
       ...(p?.tag?.trim() ? { tag: p.tag.trim() } : {}),
       ...(p?.force ? { force: true } : {}),
     }) as Promise<boolean>),
-    onDeepLink: (fn) => sub(C.EVENT_DEEP_LINK, "routePath", fn),
-    onComputeNodeState: (fn) => sub(C.EVENT_COMPUTE_STATE, "state", fn),
-    onTopChromeChange: (fn) => sub(C.EVENT_TOP_CHROME_STATE, "hasTopChrome", fn),
-    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<DesktopUpdateState>,
-    checkForUpdates: (o) => ipc.invoke(C.UPDATE_CHECK, o) as Promise<DesktopUpdateState>,
-    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<DesktopUpdateState>,
-    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<UpdateInstallResult>,
-    onUpdateState: (fn) => sub(C.EVENT_UPDATE_STATE, "status", fn),
+    onDeepLink: (fn: (link: ParsedFDBDeepLink) => void) => sub<ParsedFDBDeepLink>(C.EVENT_DEEP_LINK, "routePath", fn),
+    onComputeNodeState: (fn: (snapshot: T.ComputeNodeSnapshot) => void) => sub<T.ComputeNodeSnapshot>(C.EVENT_COMPUTE_STATE, "state", fn),
+    onTopChromeChange: (fn: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void) => sub<{ readonly hasTopChrome: boolean; readonly isFullScreen: boolean }>(C.EVENT_TOP_CHROME_STATE, "hasTopChrome", fn),
+    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<T.DesktopUpdateState>,
+    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, o?.feedUrl !== undefined ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
+    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<T.DesktopUpdateState>,
+    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<T.UpdateInstallResult>,
+    onUpdateState: (fn: (state: T.DesktopUpdateState) => void) => sub<T.DesktopUpdateState>(C.EVENT_UPDATE_STATE, "status", fn),
   });
 }
 
-export function exposeRemoteBridge(cb: ContextBridgeLike, ipc: IpcRendererLike): FDBaseRemoteDesktopBridge {
+export type FDBaseRemoteDesktopBridge = ReturnType<typeof createRemotePreloadBridge>;
+
+export function exposeRemoteBridge(cb: T.ContextBridgeLike, ipc: T.IpcRendererLike): FDBaseRemoteDesktopBridge {
   const b = createRemotePreloadBridge(ipc);
   cb.exposeInMainWorld("fdbaseDesktop", b);
   return b;
 }
 
 if (typeof process !== "undefined" && Boolean(process.versions && "electron" in process.versions) && typeof require === "function") {
-  const e = require("electron") as { contextBridge: ContextBridgeLike; ipcRenderer: IpcRendererLike };
+  const e = require("electron") as { contextBridge: T.ContextBridgeLike; ipcRenderer: T.IpcRendererLike };
   exposeRemoteBridge(e.contextBridge, e.ipcRenderer);
 }

@@ -1,16 +1,7 @@
 /**
  * Sandboxed preload script exclusively for `fdb-app://shell` (`dist/preload-shell.cjs`).
  */
-import type {
-  AddServerInput, AddWatchFolderShellInput, AddWatchFolderShellResult, AllowedRootsSnapshot,
-  ChromeActionInput, ChromeStateIPC, CompanionConfigIPC, CompanionPolicyMode, CompanionSyncResult,
-  ContextBridgeLike, DesktopAppInfo, DesktopAppPreferences, DesktopAppPreferencesPatch, DesktopUpdateState,
-  DiagnosticsSnapshotIPC, FileCacheStats, IpcRendererLike, LocalCapabilities, LocalCapabilitiesPatch,
-  LocalIntelligenceDiscoveryResult, OfflineShellState, PendingPairState, ProbeServerOptions,
-  SelectAllowedRootResult, ServerCapabilitiesIPC, ServerCertInspectionResult, ServerComputeSummaryIPC,
-  ServerProbeResult, ServerSummary, ShellRouteEventIPC, UpdateCheckOptions, UpdateInstallResult,
-  UpdateServerInput, WatchFolderConfig, WatchFolderSyncResult,
-} from "./ipc-types.js";
+import type * as T from "./ipc-types.js";
 
 export const SHELL_IPC_CHANNELS = Object.freeze({
   GET_APP_INFO: "fdbase:app:info", LIST_SERVERS: "fdbase:servers:list", GET_ACTIVE_SERVER: "fdbase:servers:active",
@@ -32,137 +23,104 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   EVENT_CHROME_STATE: "fdbase:event:chrome-state", EVENT_SHELL_ROUTE: "fdbase:event:shell-route", EVENT_UPDATE_STATE: "fdbase:event:update-state",
 } as const);
 
-export interface FDBaseShellBridge {
-  readonly getAppInfo: () => Promise<DesktopAppInfo>;
-  readonly listServers: () => Promise<ServerSummary[]>;
-  readonly getActiveServer: () => Promise<ServerSummary | null>;
-  readonly addServer: (input: AddServerInput) => Promise<ServerSummary>;
-  readonly updateServer: (serverId: string, patch: UpdateServerInput) => Promise<ServerSummary>;
-  readonly removeServer: (serverId: string) => Promise<boolean>;
-  readonly switchServer: (serverId: string) => Promise<ServerSummary>;
-  readonly probeServer: (serverIdOrUrl: string, options?: ProbeServerOptions) => Promise<ServerProbeResult>;
-  readonly inspectServerCert: (origin: string) => Promise<ServerCertInspectionResult>;
-  readonly getPendingPair: () => Promise<PendingPairState | null>;
-  readonly openPairLink: (rawFdbUrl: string) => Promise<boolean>;
-  readonly confirmPair: () => Promise<ServerSummary | null>;
-  readonly cancelPair: () => Promise<boolean>;
-  readonly getOfflineState: () => Promise<OfflineShellState | null>;
-  readonly retryActiveServer: () => Promise<boolean>;
-  readonly returnToServer: () => Promise<boolean>;
-  readonly setServerLocalCapabilities: (serverId: string, patch: LocalCapabilitiesPatch) => Promise<LocalCapabilities>;
-  readonly selectServerAllowedRoot: (serverId: string) => Promise<SelectAllowedRootResult>;
-  readonly removeServerAllowedRoot: (serverId: string, dirPath: string) => Promise<AllowedRootsSnapshot>;
-  readonly getServerCapabilities: (serverId: string) => Promise<ServerCapabilitiesIPC>;
-  readonly setServerComputeEnabled: (serverId: string, enabled: boolean) => Promise<ServerCapabilitiesIPC>;
-  readonly getServersComputeSummary: () => Promise<ServerComputeSummaryIPC[]>;
-  readonly detectLocalDevServers: () => Promise<ServerProbeResult[]>;
-  readonly discoverLocalIntelligence: (opts?: { readonly force?: boolean }) => Promise<LocalIntelligenceDiscoveryResult>;
-  readonly getAppPreferences: () => Promise<DesktopAppPreferences>;
-  readonly setAppPreferences: (patch: DesktopAppPreferencesPatch) => Promise<DesktopAppPreferences>;
-  readonly openDataDir: () => Promise<boolean>;
-  readonly revealPath: (targetPath: string) => Promise<boolean>;
-  readonly listWatchFolders: (serverId?: string) => Promise<WatchFolderConfig[]>;
-  readonly addWatchFolder: (input: AddWatchFolderShellInput) => Promise<AddWatchFolderShellResult>;
-  readonly removeWatchFolder: (id: string) => Promise<boolean>;
-  readonly syncWatchFolderNow: (id: string) => Promise<WatchFolderSyncResult>;
-  readonly toggleWatchFolder: (id: string, enabled: boolean) => Promise<WatchFolderConfig>;
-  readonly getCompanionConfig: () => Promise<CompanionConfigIPC>;
-  readonly setCompanionPolicy: (mode: CompanionPolicyMode, lockedServerId?: string | null) => Promise<CompanionConfigIPC>;
-  readonly syncCompanion: (serverId?: string) => Promise<CompanionSyncResult>;
-  readonly unsyncCompanion: () => Promise<CompanionSyncResult>;
-  readonly getFileCacheStats: () => Promise<FileCacheStats>;
-  readonly clearFileCache: () => Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>;
-  readonly sendTestNotification: () => Promise<boolean>;
-  readonly getDiagnostics: () => Promise<DiagnosticsSnapshotIPC>;
-  readonly exportDiagnostics: () => Promise<{ readonly canceled: boolean; readonly path?: string }>;
-  readonly getChromeState: () => Promise<ChromeStateIPC>;
-  readonly sendChromeAction: (input: ChromeActionInput) => Promise<boolean>;
-  readonly onChromeState: (listener: (state: ChromeStateIPC) => void) => () => void;
-  readonly onShellRoute: (listener: (route: ShellRouteEventIPC) => void) => () => void;
-  readonly openExternal: (url: string) => Promise<boolean>;
-  readonly getUpdateState: () => Promise<DesktopUpdateState>;
-  readonly checkForUpdates: (opts?: UpdateCheckOptions) => Promise<DesktopUpdateState>;
-  readonly downloadUpdate: () => Promise<DesktopUpdateState>;
-  readonly installUpdate: () => Promise<UpdateInstallResult>;
-  readonly onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void;
-}
-
 const reqStr = (v: unknown, n: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
 };
 
-export function createShellPreloadBridge(ipc: IpcRendererLike): FDBaseShellBridge {
-  const safe = <T>(fn: () => Promise<T>): Promise<T> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
-  const sub = <T>(ch: string, key: string, fn: (p: T) => void) => {
-    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as T); };
+export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
+  const safe = <R>(fn: () => Promise<R>): Promise<R> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
+  const sub = <P>(ch: string, key: string, fn: (p: P) => void): (() => void) => {
+    if (typeof fn !== "function") return () => {};
+    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as P); };
     ipc.on(ch, w);
     return () => ipc.removeListener(ch, w);
   };
   const C = SHELL_IPC_CHANNELS;
-  return Object.freeze<FDBaseShellBridge>({
-    getAppInfo: () => ipc.invoke(C.GET_APP_INFO) as Promise<DesktopAppInfo>,
-    listServers: () => ipc.invoke(C.LIST_SERVERS) as Promise<ServerSummary[]>,
-    getActiveServer: () => ipc.invoke(C.GET_ACTIVE_SERVER) as Promise<ServerSummary | null>,
-    addServer: (i) => safe(() => ipc.invoke(C.ADD_SERVER, { ...i, url: reqStr(i?.url, "url"), name: i?.name?.trim() || i.url.trim() }) as Promise<ServerSummary>),
-    updateServer: (id, p) => safe(() => ipc.invoke(C.UPDATE_SERVER, reqStr(id, "serverId"), p ?? {}) as Promise<ServerSummary>),
-    removeServer: (id) => safe(() => ipc.invoke(C.REMOVE_SERVER, reqStr(id, "serverId")) as Promise<boolean>),
-    switchServer: (id) => safe(() => ipc.invoke(C.SWITCH_SERVER, reqStr(id, "serverId")) as Promise<ServerSummary>),
-    probeServer: (t, o) => safe(() => ipc.invoke(C.PROBE_SERVER, reqStr(t, "serverIdOrUrl"), o) as Promise<ServerProbeResult>),
-    inspectServerCert: (o) => safe(() => ipc.invoke(C.INSPECT_SERVER_CERT, reqStr(o, "origin")) as Promise<ServerCertInspectionResult>),
-    getPendingPair: () => ipc.invoke(C.GET_PENDING_PAIR) as Promise<PendingPairState | null>,
-    openPairLink: (u) => safe(() => ipc.invoke(C.OPEN_PAIR_LINK, reqStr(u, "rawFdbUrl")) as Promise<boolean>),
-    confirmPair: () => ipc.invoke(C.CONFIRM_PAIR) as Promise<ServerSummary | null>,
+  return Object.freeze({
+    getAppInfo: () => ipc.invoke(C.GET_APP_INFO) as Promise<T.DesktopAppInfo>,
+    listServers: () => ipc.invoke(C.LIST_SERVERS) as Promise<T.ServerSummary[]>,
+    getActiveServer: () => ipc.invoke(C.GET_ACTIVE_SERVER) as Promise<T.ServerSummary | null>,
+    addServer: (i: T.AddServerInput) => safe(() => {
+      const url = reqStr(i?.url, "url");
+      return ipc.invoke(C.ADD_SERVER, {
+        ...(typeof i?.id === "string" && i.id.trim() ? { id: i.id.trim() } : {}),
+        url, name: typeof i?.name === "string" && i.name.trim() ? i.name.trim() : url,
+        ...(typeof i?.alias === "string" && i.alias.trim() ? { alias: i.alias.trim() } : {}),
+        ...(typeof i?.apiToken === "string" && i.apiToken ? { apiToken: i.apiToken } : {}),
+        ...(i?.envColor ? { envColor: i.envColor } : {}),
+        ...(i?.trustLevel ? { trustLevel: i.trustLevel } : {}),
+        ...(typeof i?.pinnedCertSpkiSha256 === "string" && i.pinnedCertSpkiSha256.trim() ? { pinnedCertSpkiSha256: i.pinnedCertSpkiSha256.trim() } : {}),
+        ...(typeof i?.brandName === "string" && i.brandName.trim() ? { brandName: i.brandName.trim() } : {}),
+        ...(typeof i?.serverVersion === "string" && i.serverVersion.trim() ? { serverVersion: i.serverVersion.trim() } : {}),
+        ...(i?.setActive !== undefined ? { setActive: Boolean(i.setActive) } : {}),
+      }) as Promise<T.ServerSummary>;
+    }),
+    updateServer: (id: string, p: T.UpdateServerInput) => safe(() => ipc.invoke(C.UPDATE_SERVER, reqStr(id, "serverId"), p ?? {}) as Promise<T.ServerSummary>),
+    removeServer: (id: string) => safe(() => ipc.invoke(C.REMOVE_SERVER, reqStr(id, "serverId")) as Promise<boolean>),
+    switchServer: (id: string) => safe(() => ipc.invoke(C.SWITCH_SERVER, reqStr(id, "serverId")) as Promise<T.ServerSummary>),
+    probeServer: (t: string, o?: T.ProbeServerOptions) => safe(() => ipc.invoke(C.PROBE_SERVER, reqStr(t, "serverIdOrUrl"), o) as Promise<T.ServerProbeResult>),
+    inspectServerCert: (o: string) => safe(() => ipc.invoke(C.INSPECT_SERVER_CERT, reqStr(o, "origin")) as Promise<T.ServerCertInspectionResult>),
+    getPendingPair: () => ipc.invoke(C.GET_PENDING_PAIR) as Promise<T.PendingPairState | null>,
+    openPairLink: (u: string) => safe(() => ipc.invoke(C.OPEN_PAIR_LINK, reqStr(u, "rawFdbUrl")) as Promise<boolean>),
+    confirmPair: () => ipc.invoke(C.CONFIRM_PAIR) as Promise<T.ServerSummary | null>,
     cancelPair: () => ipc.invoke(C.CANCEL_PAIR) as Promise<boolean>,
-    getOfflineState: () => ipc.invoke(C.GET_OFFLINE_STATE) as Promise<OfflineShellState | null>,
+    getOfflineState: () => ipc.invoke(C.GET_OFFLINE_STATE) as Promise<T.OfflineShellState | null>,
     retryActiveServer: () => ipc.invoke(C.RETRY_ACTIVE_SERVER) as Promise<boolean>,
     returnToServer: () => ipc.invoke(C.RETURN_TO_SERVER) as Promise<boolean>,
-    setServerLocalCapabilities: (id, p) => safe(() => ipc.invoke(C.SET_SERVER_LOCAL_CAPABILITIES, reqStr(id, "serverId"), p ?? {}) as Promise<LocalCapabilities>),
-    selectServerAllowedRoot: (id) => safe(() => ipc.invoke(C.SELECT_SERVER_ALLOWED_ROOT, reqStr(id, "serverId")) as Promise<SelectAllowedRootResult>),
-    removeServerAllowedRoot: (id, d) => safe(() => ipc.invoke(C.REMOVE_SERVER_ALLOWED_ROOT, reqStr(id, "serverId"), reqStr(d, "dirPath")) as Promise<AllowedRootsSnapshot>),
-    getServerCapabilities: (id) => safe(() => ipc.invoke(C.GET_SERVER_CAPABILITIES, reqStr(id, "serverId")) as Promise<ServerCapabilitiesIPC>),
-    setServerComputeEnabled: (id, e) => safe(() => ipc.invoke(C.SET_SERVER_COMPUTE_ENABLED, reqStr(id, "serverId"), Boolean(e)) as Promise<ServerCapabilitiesIPC>),
-    getServersComputeSummary: () => ipc.invoke(C.GET_SERVERS_COMPUTE_SUMMARY) as Promise<ServerComputeSummaryIPC[]>,
-    detectLocalDevServers: () => ipc.invoke(C.DETECT_LOCAL_DEV_SERVERS) as Promise<ServerProbeResult[]>,
-    discoverLocalIntelligence: (o) => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE, o) as Promise<LocalIntelligenceDiscoveryResult>,
-    getAppPreferences: () => ipc.invoke(C.GET_APP_PREFERENCES) as Promise<DesktopAppPreferences>,
-    setAppPreferences: (p) => ipc.invoke(C.SET_APP_PREFERENCES, p ?? {}) as Promise<DesktopAppPreferences>,
+    setServerLocalCapabilities: (id: string, p: T.LocalCapabilitiesPatch) => safe(() => ipc.invoke(C.SET_SERVER_LOCAL_CAPABILITIES, reqStr(id, "serverId"), p ?? {}) as Promise<T.LocalCapabilities>),
+    selectServerAllowedRoot: (id: string) => safe(() => ipc.invoke(C.SELECT_SERVER_ALLOWED_ROOT, reqStr(id, "serverId")) as Promise<T.SelectAllowedRootResult>),
+    removeServerAllowedRoot: (id: string, d: string) => safe(() => ipc.invoke(C.REMOVE_SERVER_ALLOWED_ROOT, reqStr(id, "serverId"), reqStr(d, "dirPath")) as Promise<T.AllowedRootsSnapshot>),
+    getServerCapabilities: (id: string) => safe(() => ipc.invoke(C.GET_SERVER_CAPABILITIES, reqStr(id, "serverId")) as Promise<T.ServerCapabilitiesIPC>),
+    setServerComputeEnabled: (id: string, e: boolean) => safe(() => ipc.invoke(C.SET_SERVER_COMPUTE_ENABLED, reqStr(id, "serverId"), Boolean(e)) as Promise<T.ServerCapabilitiesIPC>),
+    getServersComputeSummary: () => ipc.invoke(C.GET_SERVERS_COMPUTE_SUMMARY) as Promise<T.ServerComputeSummaryIPC[]>,
+    detectLocalDevServers: () => ipc.invoke(C.DETECT_LOCAL_DEV_SERVERS) as Promise<T.ServerProbeResult[]>,
+    discoverLocalIntelligence: (o?: { readonly force?: boolean }) => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE, o ? { force: Boolean(o.force) } : undefined) as Promise<T.LocalIntelligenceDiscoveryResult>,
+    getAppPreferences: () => ipc.invoke(C.GET_APP_PREFERENCES) as Promise<T.DesktopAppPreferences>,
+    setAppPreferences: (p: T.DesktopAppPreferencesPatch) => ipc.invoke(C.SET_APP_PREFERENCES, p ?? {}) as Promise<T.DesktopAppPreferences>,
     openDataDir: () => ipc.invoke(C.OPEN_DATA_DIR) as Promise<boolean>,
-    revealPath: (p) => safe(() => ipc.invoke(C.REVEAL_PATH, reqStr(p, "targetPath")) as Promise<boolean>),
-    listWatchFolders: (id) => ipc.invoke(C.LIST_WATCH_FOLDERS, id) as Promise<WatchFolderConfig[]>,
-    addWatchFolder: (i) => safe(() => ipc.invoke(C.ADD_WATCH_FOLDER, { ...i, serverId: reqStr(i?.serverId, "serverId"), spaceSlug: reqStr(i?.spaceSlug, "spaceSlug") }) as Promise<AddWatchFolderShellResult>),
-    removeWatchFolder: (id) => safe(() => ipc.invoke(C.REMOVE_WATCH_FOLDER, reqStr(id, "id")) as Promise<boolean>),
-    syncWatchFolderNow: (id) => safe(() => ipc.invoke(C.SYNC_WATCH_FOLDER_NOW, reqStr(id, "id")) as Promise<WatchFolderSyncResult>),
-    toggleWatchFolder: (id, e) => safe(() => ipc.invoke(C.TOGGLE_WATCH_FOLDER, reqStr(id, "id"), Boolean(e)) as Promise<WatchFolderConfig>),
-    getCompanionConfig: () => ipc.invoke(C.GET_COMPANION_CONFIG) as Promise<CompanionConfigIPC>,
-    setCompanionPolicy: (m, l) => ipc.invoke(C.SET_COMPANION_POLICY, m, l ?? null) as Promise<CompanionConfigIPC>,
-    syncCompanion: (id) => ipc.invoke(C.SYNC_COMPANION, id) as Promise<CompanionSyncResult>,
-    unsyncCompanion: () => ipc.invoke(C.UNSYNC_COMPANION) as Promise<CompanionSyncResult>,
-    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<FileCacheStats>,
+    revealPath: (p: string) => safe(() => ipc.invoke(C.REVEAL_PATH, reqStr(p, "targetPath")) as Promise<boolean>),
+    listWatchFolders: (id?: string) => ipc.invoke(C.LIST_WATCH_FOLDERS, id) as Promise<T.WatchFolderConfig[]>,
+    addWatchFolder: (i: T.AddWatchFolderShellInput) => safe(() => ipc.invoke(C.ADD_WATCH_FOLDER, {
+      serverId: reqStr(i?.serverId, "serverId"), spaceSlug: reqStr(i?.spaceSlug, "spaceSlug"),
+      ...(typeof i?.remotePrefix === "string" && i.remotePrefix.trim() ? { remotePrefix: i.remotePrefix.trim() } : {}),
+      ...(typeof i?.localDir === "string" && i.localDir.trim() ? { localDir: i.localDir.trim() } : {}),
+      ...(i?.enabled !== undefined ? { enabled: Boolean(i.enabled) } : {}),
+    }) as Promise<T.AddWatchFolderShellResult>),
+    removeWatchFolder: (id: string) => safe(() => ipc.invoke(C.REMOVE_WATCH_FOLDER, reqStr(id, "id")) as Promise<boolean>),
+    syncWatchFolderNow: (id: string) => safe(() => ipc.invoke(C.SYNC_WATCH_FOLDER_NOW, reqStr(id, "id")) as Promise<T.WatchFolderSyncResult>),
+    toggleWatchFolder: (id: string, e: boolean) => safe(() => ipc.invoke(C.TOGGLE_WATCH_FOLDER, reqStr(id, "id"), Boolean(e)) as Promise<T.WatchFolderConfig>),
+    getCompanionConfig: () => ipc.invoke(C.GET_COMPANION_CONFIG) as Promise<T.CompanionConfigIPC>,
+    setCompanionPolicy: (m: T.CompanionPolicyMode, l?: string | null) => ipc.invoke(C.SET_COMPANION_POLICY, m, l ?? null) as Promise<T.CompanionConfigIPC>,
+    syncCompanion: (id?: string) => ipc.invoke(C.SYNC_COMPANION, id) as Promise<T.CompanionSyncResult>,
+    unsyncCompanion: () => ipc.invoke(C.UNSYNC_COMPANION) as Promise<T.CompanionSyncResult>,
+    getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<T.FileCacheStats>,
     clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
     sendTestNotification: () => ipc.invoke(C.SEND_TEST_NOTIFICATION) as Promise<boolean>,
-    getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<DiagnosticsSnapshotIPC>,
+    getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<T.DiagnosticsSnapshotIPC>,
     exportDiagnostics: () => ipc.invoke(C.EXPORT_DIAGNOSTICS) as Promise<{ readonly canceled: boolean; readonly path?: string }>,
-    getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<ChromeStateIPC>,
-    sendChromeAction: (i) => safe(() => { if (!i?.action) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, i) as Promise<boolean>; }),
-    onChromeState: (fn) => sub(C.EVENT_CHROME_STATE, "serverTitle", fn),
-    onShellRoute: (fn) => sub(C.EVENT_SHELL_ROUTE, "path", fn),
-    openExternal: (u) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
-    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<DesktopUpdateState>,
-    checkForUpdates: (o) => ipc.invoke(C.UPDATE_CHECK, o) as Promise<DesktopUpdateState>,
-    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<DesktopUpdateState>,
-    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<UpdateInstallResult>,
-    onUpdateState: (fn) => sub(C.EVENT_UPDATE_STATE, "status", fn),
+    getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<T.ChromeStateIPC>,
+    sendChromeAction: (i: T.ChromeActionInput) => safe(() => { if (!i?.action) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, { action: i.action, ...(typeof i.serverId === "string" ? { serverId: i.serverId } : {}) }) as Promise<boolean>; }),
+    onChromeState: (fn: (state: T.ChromeStateIPC) => void) => sub<T.ChromeStateIPC>(C.EVENT_CHROME_STATE, "serverTitle", fn),
+    onShellRoute: (fn: (route: T.ShellRouteEventIPC) => void) => sub<T.ShellRouteEventIPC>(C.EVENT_SHELL_ROUTE, "path", fn),
+    openExternal: (u: string) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
+    getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<T.DesktopUpdateState>,
+    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, o?.feedUrl !== undefined ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
+    downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<T.DesktopUpdateState>,
+    installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<T.UpdateInstallResult>,
+    onUpdateState: (fn: (state: T.DesktopUpdateState) => void) => sub<T.DesktopUpdateState>(C.EVENT_UPDATE_STATE, "status", fn),
   });
 }
 
-export function exposeShellBridge(cb: ContextBridgeLike, ipc: IpcRendererLike): FDBaseShellBridge {
+export type FDBaseShellBridge = ReturnType<typeof createShellPreloadBridge>;
+
+export function exposeShellBridge(cb: T.ContextBridgeLike, ipc: T.IpcRendererLike): FDBaseShellBridge {
   const b = createShellPreloadBridge(ipc);
   cb.exposeInMainWorld("fdbaseShell", b);
   return b;
 }
 
 if (typeof process !== "undefined" && Boolean(process.versions && "electron" in process.versions) && typeof require === "function") {
-  const e = require("electron") as { contextBridge: ContextBridgeLike; ipcRenderer: IpcRendererLike };
+  const e = require("electron") as { contextBridge: T.ContextBridgeLike; ipcRenderer: T.IpcRendererLike };
   exposeShellBridge(e.contextBridge, e.ipcRenderer);
 }
