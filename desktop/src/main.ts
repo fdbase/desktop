@@ -13,8 +13,6 @@ import type {
   BaseWindow, BaseWindowConstructorOptions, BrowserWindow, BrowserWindowConstructorOptions,
   Event as ElectronEvent, HandlerDetails, MenuItemConstructorOptions, WebContentsView, WindowOpenHandlerResponse,
 } from "electron";
-import log from "electron-log/main.js";
-import electronUpdater from "electron-updater";
 
 import { EdgeSupervisor, type EdgeEventMessage } from "./edge-supervisor.js";
 import {
@@ -143,10 +141,17 @@ interface PersistedShellState {
   capabilities: LocalCapabilities; allowedRoots: string[]; companionMode?: CompanionPolicyMode; companionLockedServerId?: string | null;
 }
 
+export interface DesktopLoggerLike {
+  info(m: string, ...a: unknown[]): void;
+  warn(m: string, ...a: unknown[]): void;
+  error(m: string, ...a: unknown[]): void;
+}
+
 export interface FDBaseDesktopAppOptions {
   readonly userDataDir?: string; readonly shellPreloadPath?: string; readonly remotePreloadPath?: string;
   readonly quickCapturePreloadPath?: string; readonly launcherDir?: string; readonly edgeSupervisor?: EdgeSupervisor;
-  readonly autoUpdater?: AutoUpdaterLike; readonly disableEdgeSidecar?: boolean; readonly seedDefaultLocalServer?: boolean;
+  readonly autoUpdater?: AutoUpdaterLike; readonly logger?: DesktopLoggerLike;
+  readonly disableEdgeSidecar?: boolean; readonly seedDefaultLocalServer?: boolean;
   readonly maxActiveServerViews?: number;
   readonly fetchFn?: typeof globalThis.fetch;
 }
@@ -160,6 +165,7 @@ export class FDBaseDesktopApp {
   private readonly statePath: string;
   private readonly edgeSupervisor: EdgeSupervisor | null;
   private readonly autoUpdater: AutoUpdaterLike | null;
+  private readonly logger: DesktopLoggerLike;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly oidcManager = new DesktopOidcLoopbackManager();
   private readonly trayController: DesktopTrayController;
@@ -201,10 +207,11 @@ export class FDBaseDesktopApp {
       this.saveState();
     }
 
+    this.logger = opts.logger ?? console;
     this.edgeSupervisor = opts.disableEdgeSidecar
       ? null
-      : (opts.edgeSupervisor ?? new EdgeSupervisor({ appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"), isPackaged: Boolean(electron.app.isPackaged), logger: log }));
-    this.autoUpdater = opts.autoUpdater ?? (electronUpdater.autoUpdater as AutoUpdaterLike);
+      : (opts.edgeSupervisor ?? new EdgeSupervisor({ appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"), isPackaged: Boolean(electron.app.isPackaged), logger: this.logger }));
+    this.autoUpdater = opts.autoUpdater ?? null;
     this.fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.updateState = {
       status: this.isUpdateDisabled() ? "disabled" : "idle", currentVersion: electron.app.getVersion(),
@@ -280,7 +287,7 @@ export class FDBaseDesktopApp {
       if (this.isQuitting) return;
       this.bindEdgeEvents();
       await this.syncStateToEdge();
-    } catch (err) { log.error("Failed to start fdbase-edge sidecar:", err); }
+    } catch (err) { this.logger.error("Failed to start fdbase-edge sidecar:", err); }
   }
 
   private get runningEdge(): EdgeSupervisor | null { return this.edgeSupervisor?.isRunning ? this.edgeSupervisor : null; }
@@ -1262,13 +1269,20 @@ export class FDBaseDesktopApp {
 export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> {
   const proc = process as NodeJS.Process & { type?: string };
   if (typeof process === "undefined" || !(process.versions && "electron" in process.versions) || proc.type !== "browser") return null;
+  const [{ default: log }, { default: electronUpdater }, electron] = await Promise.all([
+    import("electron-log/main.js"),
+    import("electron-updater"),
+    import("electron"),
+  ]);
   log.initialize();
-  const electron = await import("electron");
   electron.app.setName("FDBase");
   electron.protocol.registerSchemesAsPrivileged([
     { scheme: SHELL_APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
   ]);
-  const app = new FDBaseDesktopApp(electron as unknown as ElectronRuntimeLike);
+  const app = new FDBaseDesktopApp(electron as unknown as ElectronRuntimeLike, {
+    logger: log,
+    autoUpdater: electronUpdater.autoUpdater as AutoUpdaterLike,
+  });
   app.start();
   return app;
 }

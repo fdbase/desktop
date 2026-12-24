@@ -29,6 +29,10 @@ site/.wrangler/
 *.test
 *.out
 
+# Python
+__pycache__/
+*.pyc
+
 # OS & editors
 .DS_Store
 Thumbs.db
