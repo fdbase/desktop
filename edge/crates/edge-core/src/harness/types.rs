@@ -597,10 +597,27 @@ impl ManagedProcess {
 
         wrap.wrap(KillOnDrop);
 
-        let mut child = wrap.spawn().map_err(|e| EdgeError::Harness {
-            code: "SPAWN_ERROR",
-            message: format!("failed to spawn '{}': {e}", binary.display()),
-        })?;
+        let mut child = {
+            let mut attempt = 0u8;
+            loop {
+                match wrap.spawn() {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
+                        // Retry transient Linux ETXTBSY when another thread forks while a script fd is closing.
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            10 * u64::from(attempt),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(EdgeError::Harness {
+                            code: "SPAWN_ERROR",
+                            message: format!("failed to spawn '{}': {e}", binary.display()),
+                        });
+                    }
+                }
+            }
+        };
 
         let pid = child.id();
         let stdin = child.stdin().take().ok_or_else(|| EdgeError::Harness {
