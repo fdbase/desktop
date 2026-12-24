@@ -840,6 +840,18 @@ impl WatchFolderManager {
         data_dir: impl AsRef<Path>,
         uploader: Arc<dyn WatchUploader>,
     ) -> EdgeResult<Arc<Self>> {
+        Self::open_with_debounce(
+            data_dir,
+            uploader,
+            Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS),
+        )
+    }
+
+    pub fn open_with_debounce(
+        data_dir: impl AsRef<Path>,
+        uploader: Arc<dyn WatchUploader>,
+        debounce: Duration,
+    ) -> EdgeResult<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         ensure_private_dir(&data_dir)?;
         let config_path = data_dir.join("watch-folders.json");
@@ -855,7 +867,7 @@ impl WatchFolderManager {
             data_dir,
             config_path,
             uploader,
-            debounce: Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS),
+            debounce: debounce.max(Duration::from_millis(20)),
             max_file_bytes: DEFAULT_MAX_WATCH_FILE_BYTES,
             configs: RwLock::new(loaded),
             watchers: Mutex::new(HashMap::new()),

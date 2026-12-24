@@ -866,7 +866,11 @@ impl AcpStdioAdapter {
                             seq,
                             LocalHarnessEventPayload::Error {
                                 code: "PROCESS_EXIT".into(),
-                                message: format!("ACP process exited unexpectedly: {detail}"),
+                                message: crate::harness::types::format_unexpected_exit(
+                                    "ACP process",
+                                    &status,
+                                    &detail,
+                                ),
                                 recoverable: Some(false),
                             },
                         ))
