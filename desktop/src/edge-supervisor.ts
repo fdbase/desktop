@@ -122,7 +122,7 @@ export class EdgeSupervisor {
     const args = ["--data-dir", this.opts.dataDir, ...(this.opts.ipcPath ? ["--ipc-path", this.opts.ipcPath] : []), ...(this.opts.fileKeystore ? ["--file-keystore"] : [])];
     const child = spawn(binPath, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.child = child;
-    this.exitPromise = new Promise<number | null>((resolve) => { child.once("exit", (code) => { this.cleanupSse(); resolve(code); }); });
+    this.exitPromise = new Promise<number | null>((resolve) => { child.once("exit", (code) => { if (!this.shuttingDown) this.cleanupSse(); resolve(code); }); });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (c: string) => { if (c.trim()) this.opts.logger?.info(`[fdbase-edge] ${c.trim()}`); });
     if (!child.stdin || !child.stdout) { await this.forceKill(); throw new Error("fdbase-edge spawned without stdin/stdout pipes"); }

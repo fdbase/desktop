@@ -540,6 +540,9 @@ async fn handle_health(State(state): State<Arc<IpcAppState>>) -> impl IntoRespon
 
 async fn handle_shutdown(State(state): State<Arc<IpcAppState>>) -> impl IntoResponse {
     state.emit_event("shutdown", serde_json::json!({ "reason": "ipc_request" }));
+    // Give active /v1/events SSE subscribers a brief window to flush the shutdown frame
+    // over UDS before the accept loop and Tokio runtime tear down.
+    tokio::time::sleep(Duration::from_millis(30)).await;
     state.shutdown.trigger(ShutdownReason::IpcRequest);
     Json(serde_json::json!({ "ok": true, "shutting_down": true }))
 }
