@@ -218,7 +218,10 @@ export function isTrustedReleaseFeedUrl(rawUrl: string): boolean {
   const u = parseStrictUrl(rawUrl.trim());
   if (!u || u.protocol !== "https:" || u.username || u.password) return false;
   return u.origin === "https://fdbase.com"
-    || (u.origin === "https://github.com" && (u.pathname === "/fdbase/fdbase" || u.pathname.startsWith("/fdbase/fdbase/")));
+    || (u.origin === "https://github.com" && (
+      u.pathname === "/fdbase/desktop" || u.pathname.startsWith("/fdbase/desktop/")
+      || u.pathname === "/fdbase/fdbase" || u.pathname.startsWith("/fdbase/fdbase/")
+    ));
 }
 
 export function isAllowedServerFeedUrl(rawFeedUrl: string, serverOrigin: string, opts?: { readonly allowLoopbackHttp?: boolean }): boolean {

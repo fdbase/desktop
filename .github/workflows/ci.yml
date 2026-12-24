@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  edge:
+    name: Rust Edge Sidecar
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION matches desktop/package.json and edge/Cargo.toml
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+
+          root_ver = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          pkg_ver = json.loads(pathlib.Path("desktop/package.json").read_text(encoding="utf-8"))["version"].strip()
+          cargo_toml = pathlib.Path("edge/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "Could not locate workspace version in edge/Cargo.toml"
+          cargo_ver = m.group(1).strip()
+
+          assert root_ver == pkg_ver == cargo_ver, (
+              f"Version mismatch: VERSION={root_ver}, desktop/package.json={pkg_ver}, edge/Cargo.toml={cargo_ver}"
+          )
+          print(f"PASS: versions aligned ({root_ver})")
+          PY
+
+      - name: Cache Rust workspace build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: edge -> target
+
+      - name: Install Linux audio dev headers (ALSA / pkg-config)
+        run: |
+          if ! pkg-config --exists alsa 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev pkg-config
+          fi
+
+      - name: Cargo test & build release fdbase-edge
+        working-directory: edge
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+          cargo build --release --bin fdbase-edge
+
+      - name: Upload fdbase-edge release binary for Desktop E2E tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: fdbase-edge-release
+          path: edge/target/release/fdbase-edge
+          retention-days: 1
+
+  desktop:
+    name: Desktop Thin Client
+    needs: [edge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built fdbase-edge sidecar
+        uses: actions/download-artifact@v4
+        with:
+          name: fdbase-edge-release
+          path: edge/target/release
+
+      - name: Ensure fdbase-edge binary is executable
+        run: chmod +x edge/target/release/fdbase-edge
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Desktop typecheck & full unit/E2E tests
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+
+      - name: Gate — Zero embedded PostgreSQL / pgvector / Docker in desktop/
+        run: |
+          set -euo pipefail
+          if grep -iE '"(pg-embed|embedded-postgres|postgresql|pgvector|dockerode)"' desktop/package.json; then
+            echo "ERROR: Desktop thin client must NEVER embed PostgreSQL, pgvector, or Docker." >&2
+            exit 1
+          fi
+          echo "PASS: zero embedded DB/Docker dependencies."

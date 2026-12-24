@@ -1,9 +1,12 @@
 //! Go <-> Rust Wire Protocol Parity Integration Tests.
 //!
-//! Reads the SINGLE SOURCE OF TRUTH golden fixture at
-//! `server/internal/ext/bridge/testdata/compute_node_wire_golden.json` and verifies
-//! 100% schema, method name, error code, and close code agreement between Rust `edge-core`
-//! and Go `server/internal/ext/bridge`.
+//! Reads the pinned golden contract fixture at
+//! `edge/crates/edge-core/tests/fixtures/compute_node_wire_golden.json`
+//! (mirrored from upstream `github.com/fdbase/fdbase` at
+//! `server/internal/ext/bridge/testdata/compute_node_wire_golden.json`,
+//! protocol v1.0 / JSON-RPC 2.0) and verifies 100% schema, method name,
+//! error code, and close code agreement between Rust `edge-core` and the
+//! FDBase Go control plane.
 
 use edge_core::compute_node::{
     ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, LocalLlmProxyRequest,
@@ -17,8 +20,8 @@ use edge_core::compute_node::{
 use edge_core::discovery::{DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult};
 use tempfile::tempdir;
 
-const GOLDEN_JSON: &str =
-    include_str!("../../../../server/internal/ext/bridge/testdata/compute_node_wire_golden.json");
+// Mirrored from github.com/fdbase/fdbase:server/internal/ext/bridge/testdata/compute_node_wire_golden.json (protocol v1.0).
+const GOLDEN_JSON: &str = include_str!("fixtures/compute_node_wire_golden.json");
 
 #[test]
 fn golden_methods_close_codes_and_error_codes_match_go_100_percent() {

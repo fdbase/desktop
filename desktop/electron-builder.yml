@@ -33,7 +33,7 @@ afterPack: scripts/after-pack.mjs
 publish:
   - provider: github
     owner: fdbase
-    repo: fdbase
+    repo: desktop
     releaseType: release
 
 protocols:

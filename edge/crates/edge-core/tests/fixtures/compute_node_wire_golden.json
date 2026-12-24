@@ -1,0 +1,283 @@
+{
+  "protocol_version": "1.0",
+  "jsonrpc_version": "2.0",
+  "methods": {
+    "node_register_capabilities": "node.register_capabilities",
+    "run_dispatch": "run.dispatch",
+    "run_event": "run.event",
+    "run_cancel": "run.cancel",
+    "run_permission_request": "run.permission_request",
+    "local_llm_proxy": "local_llm.proxy"
+  },
+  "terminal_close_codes": {
+    "auth_revoked": 4401,
+    "user_disabled": 4403,
+    "tls_pin_mismatch": 4495
+  },
+  "error_codes": {
+    "parse_error": -32700,
+    "invalid_request": -32600,
+    "method_not_found": -32601,
+    "invalid_params": -32602,
+    "tool_group_disabled": -32010,
+    "invalid_engine": -32011,
+    "injection_or_ssrf_blocked": -32012,
+    "invalid_cwd": -32014,
+    "duplicate_run_id": -32016,
+    "slots_exhausted": -32017,
+    "response_too_large": -32018
+  },
+  "frames": {
+    "register_capabilities_request": {
+      "jsonrpc": "2.0",
+      "id": "cap-1",
+      "method": "node.register_capabilities",
+      "params": {
+        "slug": "mac-studio-01",
+        "name": "Mac Studio",
+        "kind": "desktop_local",
+        "protocol_version": "1.0",
+        "max_slots": 4,
+        "active_slots": 1,
+        "local_capabilities": {
+          "localFiles": true,
+          "browserAutomation": false,
+          "localCliAgents": true,
+          "localModelBridge": true
+        },
+        "capabilities": {
+          "local_files": true,
+          "local_llm": true,
+          "local_cli_agents": true,
+          "tags": ["local_files", "local_llm", "local_cli_agents"]
+        },
+        "installed_agents": [
+          {
+            "id": "pi",
+            "display_name": "Pi Coding Agent",
+            "binary": "pi",
+            "available": true,
+            "version": "1.2.3",
+            "protocol": "pi-rpc",
+            "auth_ready": true,
+            "capabilities": ["streaming", "steer", "byok"]
+          }
+        ],
+        "local_models": [
+          {
+            "engine": "ollama",
+            "base_url": "http://127.0.0.1:11434",
+            "probe_url": "http://127.0.0.1:11434/api/tags",
+            "protocol": "ollama",
+            "status": "online",
+            "latency_ms": 5,
+            "models": ["qwen2.5-coder:7b", "llama3.3:70b"]
+          }
+        ],
+        "allowed_roots_count": 2
+      }
+    },
+    "register_capabilities_ack": {
+      "jsonrpc": "2.0",
+      "id": "cap-1",
+      "result": {
+        "ok": true,
+        "slug": "mac-studio-01"
+      }
+    },
+    "run_dispatch_request": {
+      "jsonrpc": "2.0",
+      "id": "srv-1-deadbeef",
+      "method": "run.dispatch",
+      "params": {
+        "run_id": "run-parity-01",
+        "engine": "pi",
+        "args": ["--verbose"],
+        "cwd": "/workspace",
+        "prompt": "Summarize architecture",
+        "env": {
+          "FDBASE_TRACE_ID": "trace-42"
+        },
+        "timeout_ms": 30000
+      }
+    },
+    "run_dispatch_ack": {
+      "jsonrpc": "2.0",
+      "id": "srv-1-deadbeef",
+      "result": {
+        "run_id": "run-parity-01",
+        "engine": "pi",
+        "status": "dispatched"
+      }
+    },
+    "run_cancel_request": {
+      "jsonrpc": "2.0",
+      "id": "srv-2-deadbeef",
+      "method": "run.cancel",
+      "params": {
+        "run_id": "run-parity-01",
+        "reason": "user requested cancellation"
+      }
+    },
+    "run_cancel_ack": {
+      "jsonrpc": "2.0",
+      "id": "srv-2-deadbeef",
+      "result": {
+        "run_id": "run-parity-01",
+        "cancelled": true
+      }
+    },
+    "run_events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-01",
+          "conversation_id": "conv-100",
+          "seq": 1,
+          "kind": "text_delta",
+          "payload": { "delta": "Hello ", "text": "Hello " },
+          "timestamp": "2026-12-23T22:00:00Z"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-01",
+          "conversation_id": "conv-100",
+          "seq": 2,
+          "kind": "thinking_delta",
+          "payload": { "delta": "analyzing", "text": "analyzing" },
+          "timestamp": "2026-12-23T22:00:01Z"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-01",
+          "conversation_id": "conv-100",
+          "seq": 3,
+          "kind": "tool_start",
+          "payload": {
+            "tool_call_id": "tc-1",
+            "tool_name": "read_file",
+            "input": { "path": "README.md" }
+          },
+          "timestamp": "2026-12-23T22:00:02Z"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-01",
+          "conversation_id": "conv-100",
+          "seq": 4,
+          "kind": "tool_end",
+          "payload": {
+            "tool_call_id": "tc-1",
+            "tool_name": "read_file",
+            "output": { "lines": 42 },
+            "is_error": false
+          },
+          "timestamp": "2026-12-23T22:00:03Z"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-01",
+          "conversation_id": "conv-100",
+          "seq": 5,
+          "kind": "done",
+          "payload": {
+            "content_md": "Hello world",
+            "external_session_id": "sess-99",
+            "stop_reason": "end_turn"
+          },
+          "timestamp": "2026-12-23T22:00:04Z"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "run.event",
+        "params": {
+          "run_id": "run-parity-02",
+          "conversation_id": "conv-100",
+          "seq": 1,
+          "kind": "error",
+          "payload": {
+            "code": "PROCESS_EXIT",
+            "error": "agent exited with status 1"
+          },
+          "timestamp": "2026-12-23T22:00:05Z"
+        }
+      }
+    ],
+    "permission_request": {
+      "jsonrpc": "2.0",
+      "id": "req-7",
+      "method": "run.permission_request",
+      "params": {
+        "run_id": "run-parity-01",
+        "request_id": "perm-7",
+        "conversation_id": "conv-100",
+        "space_id": "space-1",
+        "tool_name": "write_file",
+        "summary": "Write ARCHITECTURE.md",
+        "payload": { "path": "ARCHITECTURE.md" }
+      }
+    },
+    "permission_response": {
+      "jsonrpc": "2.0",
+      "id": "req-7",
+      "result": {
+        "approval_id": "appr-42",
+        "approved": true,
+        "note": "approved by maintainer"
+      }
+    },
+    "local_llm_proxy_request": {
+      "jsonrpc": "2.0",
+      "id": "srv-3-deadbeef",
+      "method": "local_llm.proxy",
+      "params": {
+        "request_id": "llm-req-1",
+        "engine": "ollama",
+        "method": "POST",
+        "path": "/api/chat",
+        "body": {
+          "model": "qwen2.5-coder:7b",
+          "messages": [{ "role": "user", "content": "hi" }],
+          "stream": false
+        },
+        "timeout_ms": 15000
+      }
+    },
+    "local_llm_proxy_response": {
+      "jsonrpc": "2.0",
+      "id": "srv-3-deadbeef",
+      "result": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": {
+          "model": "qwen2.5-coder:7b",
+          "message": { "role": "assistant", "content": "hello!" },
+          "done": true
+        }
+      }
+    },
+    "rpc_error_response": {
+      "jsonrpc": "2.0",
+      "id": "srv-4-deadbeef",
+      "error": {
+        "code": -32010,
+        "message": "run.dispatch rejected: localCapabilities.localCliAgents is disabled",
+        "data": { "error_code": "TOOL_GROUP_DISABLED" }
+      }
+    }
+  }
+}

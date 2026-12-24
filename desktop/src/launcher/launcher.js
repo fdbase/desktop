@@ -700,7 +700,7 @@ function renderHardBlockedCard(probe) {
     dlBtn.type = "button";
     dlBtn.className = "compact";
     dlBtn.textContent = t.openDownloadPage;
-    const dlUrl = probe.desktopUpdateFeedUrl || "https://github.com/fdbase/fdbase/releases";
+    const dlUrl = probe.desktopUpdateFeedUrl || "https://github.com/fdbase/desktop/releases";
     dlBtn.addEventListener("click", () => void shellApi.openExternal(dlUrl));
     bar.appendChild(dlBtn);
   }

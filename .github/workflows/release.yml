@@ -1,0 +1,447 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target desktop platform to package"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
+          - linux
+      sign:
+        description: "Enable OS code signing / notarization (false produces unsigned artifacts)"
+        required: true
+        default: false
+        type: boolean
+      publish_release:
+        description: "Upload signed desktop installers, .blockmap & latest*.yml feeds to GitHub Release / R2 (requires sign=true)"
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional GitHub Release tag for upload (leave blank to use v<VERSION>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Desktop Typecheck, Security & Unit Test Gate
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    outputs:
+      matrix: ${{ steps.resolve-matrix.outputs.matrix }}
+      version: ${{ steps.resolve-version.outputs.version }}
+      release_tag: ${{ steps.resolve-version.outputs.release_tag }}
+      sign: ${{ steps.resolve-version.outputs.sign }}
+      publish_release: ${{ steps.resolve-version.outputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version, signing & publish flags
+        id: resolve-version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          HAS_CSC_LINK: ${{ secrets.CSC_LINK != '' }}
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < VERSION)"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            TAG="${REF_NAME}"
+            if [[ "${HAS_CSC_LINK}" == "true" ]]; then
+              SIGN="true"
+              PUBLISH="true"
+            else
+              SIGN="false"
+              PUBLISH="false"
+              echo "::notice::Tag push without CSC_LINK signing secret; producing unsigned artifacts without publishing."
+            fi
+          else
+            SIGN="${INPUT_SIGN}"
+            PUBLISH="${INPUT_PUBLISH}"
+            TAG="${INPUT_TAG:-v${VER}}"
+            if [[ "${PUBLISH}" == "true" && "${SIGN}" != "true" ]]; then
+              echo "ERROR: publish_release=true requires sign=true so unsigned desktop builds are never published." >&2
+              exit 1
+            fi
+          fi
+
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "sign=${SIGN}" >> "${GITHUB_OUTPUT}"
+          echo "publish_release=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify desktop & edge versions match root VERSION
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+
+          root_ver = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          pkg_ver = json.loads(pathlib.Path("desktop/package.json").read_text(encoding="utf-8"))["version"].strip()
+          cargo_toml = pathlib.Path("edge/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "Could not locate workspace version in edge/Cargo.toml"
+          cargo_ver = m.group(1).strip()
+
+          assert root_ver == pkg_ver == cargo_ver, (
+              f"Version mismatch: VERSION={root_ver}, desktop/package.json={pkg_ver}, edge/Cargo.toml={cargo_ver}"
+          )
+          print(f"PASS: versions aligned ({root_ver})")
+          PY
+
+      - name: Gate — Zero embedded PostgreSQL / pgvector in desktop/package.json
+        run: |
+          set -euo pipefail
+          if grep -iE '"(pg-embed|embedded-postgres|postgresql|pgvector)"' desktop/package.json; then
+            echo "ERROR: Desktop thin client must NEVER embed PostgreSQL / pgvector." >&2
+            exit 1
+          fi
+          echo "PASS: zero embedded PostgreSQL / pgvector dependencies."
+
+      - name: Resolve per-architecture cross-platform build matrix
+        id: resolve-matrix
+        env:
+          TARGET_PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          # Split by (target, arch) so every desktop installer bundles a matching-architecture
+          # native Rust fdbase-edge sidecar (never cross-packaging host-arch sidecar into another arch).
+          all_targets = [
+              {
+                  "target": "macos",
+                  "arch": "arm64",
+                  "os": "macos-14",
+                  "rust_target": "aarch64-apple-darwin",
+                  "native": True,
+                  "builder_args": "--mac --arm64",
+                  "bin_name": "fdbase-edge",
+              },
+              {
+                  "target": "macos",
+                  "arch": "x64",
+                  "os": "macos-14",
+                  "rust_target": "x86_64-apple-darwin",
+                  "native": False,
+                  "builder_args": "--mac --x64",
+                  "bin_name": "fdbase-edge",
+              },
+              {
+                  "target": "windows",
+                  "arch": "x64",
+                  "os": "windows-latest",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "native": True,
+                  "builder_args": "--win --x64",
+                  "bin_name": "fdbase-edge.exe",
+              },
+              {
+                  "target": "windows",
+                  "arch": "arm64",
+                  "os": "windows-11-arm",
+                  "rust_target": "aarch64-pc-windows-msvc",
+                  "native": True,
+                  "builder_args": "--win --arm64",
+                  "bin_name": "fdbase-edge.exe",
+              },
+              {
+                  "target": "linux",
+                  "arch": "x64",
+                  "os": "ubuntu-latest",
+                  "rust_target": "x86_64-unknown-linux-gnu",
+                  "native": True,
+                  "builder_args": "--linux --x64",
+                  "bin_name": "fdbase-edge",
+              },
+              {
+                  "target": "linux",
+                  "arch": "arm64",
+                  "os": "ubuntu-24.04-arm",
+                  "rust_target": "aarch64-unknown-linux-gnu",
+                  "native": True,
+                  "builder_args": "--linux --arm64",
+                  "bin_name": "fdbase-edge",
+              },
+          ]
+          selected = os.environ.get("TARGET_PLATFORM", "all").strip().lower() or "all"
+          matrix = all_targets if selected == "all" else [t for t in all_targets if t["target"] == selected]
+          if not matrix:
+              raise SystemExit(f"Unsupported platform input: {selected}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+          print("Resolved matrix:", json.dumps(matrix))
+          PY
+
+  package:
+    name: Package Desktop + Rust fdbase-edge (${{ matrix.target }}-${{ matrix.arch }})
+    needs: [gate]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.gate.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio build libraries (ALSA / pkg-config)
+        if: ${{ matrix.target == 'linux' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev pkg-config
+
+      - name: Setup Rust toolchain for fdbase-edge (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust edge workspace build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: edge -> target
+          key: ${{ matrix.target }}-${{ matrix.arch }}-${{ matrix.rust_target }}
+
+      - name: Build target-arch Rust fdbase-edge sidecar & stage for electron-builder
+        working-directory: edge
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.target }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${RUST_TARGET}" --bin fdbase-edge
+          mkdir -p target/release
+          cp -f "target/${RUST_TARGET}/release/${BIN_NAME}" "target/release/${BIN_NAME}"
+          ls -lh "target/release/${BIN_NAME}"
+
+          # Fail-closed architecture verification so a wrong-arch sidecar can never be packaged.
+          if [[ "${TARGET_OS}" == "macos" ]]; then
+            ARCHS="$(lipo -archs "target/release/${BIN_NAME}")"
+            echo "Mach-O archs: ${ARCHS}"
+            if [[ "${TARGET_ARCH}" == "arm64" && "${ARCHS}" != *"arm64"* ]]; then
+              echo "ERROR: expected arm64 Mach-O binary, got '${ARCHS}'" >&2
+              exit 1
+            fi
+            if [[ "${TARGET_ARCH}" == "x64" && "${ARCHS}" != *"x86_64"* ]]; then
+              echo "ERROR: expected x86_64 Mach-O binary, got '${ARCHS}'" >&2
+              exit 1
+            fi
+          elif [[ "${TARGET_OS}" == "linux" ]]; then
+            INFO="$(file "target/release/${BIN_NAME}")"
+            echo "ELF info: ${INFO}"
+            if [[ "${TARGET_ARCH}" == "arm64" && "${INFO}" != *"aarch64"* && "${INFO}" != *"ARM aarch64"* ]]; then
+              echo "ERROR: expected aarch64 ELF binary, got '${INFO}'" >&2
+              exit 1
+            fi
+            if [[ "${TARGET_ARCH}" == "x64" && "${INFO}" != *"x86-64"* ]]; then
+              echo "ERROR: expected x86-64 ELF binary, got '${INFO}'" >&2
+              exit 1
+            fi
+          elif [[ "${TARGET_OS}" == "windows" ]]; then
+            PY_BIN="python"
+            if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+              PY_BIN="python3"
+            fi
+            "${PY_BIN}" - "target/release/${BIN_NAME}" "${TARGET_ARCH}" <<'PY'
+          import struct, sys
+          path, arch = sys.argv[1], sys.argv[2]
+          data = open(path, "rb").read()
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe_off:pe_off+4] == b"PE\x00\x00", "not a PE executable"
+          machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+          expected = 0x8664 if arch == "x64" else 0xAA64
+          print(f"PE machine: 0x{machine:04x} (expected 0x{expected:04x} for {arch})")
+          if machine != expected:
+              raise SystemExit(f"ERROR: PE machine 0x{machine:04x} != expected 0x{expected:04x}")
+          PY
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Platform typecheck & native unit tests
+        working-directory: desktop
+        shell: bash
+        env:
+          IS_NATIVE: ${{ matrix.native }}
+        run: |
+          set -euo pipefail
+          pnpm run typecheck
+          if [[ "${IS_NATIVE}" == "true" ]]; then
+            pnpm test
+          else
+            echo "Cross-compilation leg (${{ matrix.target }}-${{ matrix.arch }}); skipping native runtime tests."
+          fi
+
+      - name: Compile TypeScript production bundle
+        working-directory: desktop
+        run: pnpm run build
+
+      - name: Package unsigned desktop installers (sign=false)
+        if: ${{ needs.gate.outputs.sign != 'true' }}
+        working-directory: desktop
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+
+      - name: Package signed desktop installers (sign=true)
+        if: ${{ needs.gate.outputs.sign == 'true' }}
+        working-directory: desktop
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          npx electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+
+      - name: Upload packaged desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fdbase-desktop-${{ matrix.target }}-${{ matrix.arch }}-${{ needs.gate.outputs.sign == 'true' && 'signed' || 'unsigned' }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.zip
+            desktop/release/*.exe
+            desktop/release/*.AppImage
+            desktop/release/*.deb
+            desktop/release/*.blockmap
+            desktop/release/*.yml
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Upload Signed Desktop Release & OTA Feeds
+    needs: [gate, package]
+    if: ${{ needs.gate.outputs.publish_release == 'true' && needs.gate.outputs.sign == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download signed desktop artifacts (per-arch folders)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fdbase-desktop-*-*-signed
+          path: dist/desktop-raw
+          merge-multiple: false
+
+      - name: Merge multi-arch installers and electron-updater latest*.yml feeds
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil, yaml
+
+          raw_root = pathlib.Path("dist/desktop-raw")
+          out_dir = pathlib.Path("dist/desktop")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          merged_feeds = {}
+          for artifact_dir in sorted(p for p in raw_root.iterdir() if p.is_dir()):
+              for item in sorted(artifact_dir.iterdir()):
+                  if not item.is_file():
+                      continue
+                  if item.suffix == ".yml":
+                      data = yaml.safe_load(item.read_text(encoding="utf-8")) or {}
+                      if item.name not in merged_feeds:
+                          merged_feeds[item.name] = data
+                      else:
+                          existing = merged_feeds[item.name]
+                          existing_files = list(existing.get("files") or [])
+                          seen_urls = {f.get("url") for f in existing_files if isinstance(f, dict)}
+                          for entry in data.get("files") or []:
+                              if isinstance(entry, dict) and entry.get("url") not in seen_urls:
+                                  existing_files.append(entry)
+                                  seen_urls.add(entry.get("url"))
+                          existing["files"] = existing_files
+                  else:
+                      shutil.copy2(item, out_dir / item.name)
+
+          for name, feed in sorted(merged_feeds.items()):
+              (out_dir / name).write_text(
+                  yaml.safe_dump(feed, sort_keys=False, allow_unicode=True),
+                  encoding="utf-8",
+              )
+              print(f"Prepared OTA feed {name} with {len(feed.get('files') or [])} file entries")
+          PY
+
+      - name: Upload desktop installers, .blockmap & latest*.yml to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.gate.outputs.release_tag }}
+          files: |
+            dist/desktop/*.dmg
+            dist/desktop/*.zip
+            dist/desktop/*.exe
+            dist/desktop/*.AppImage
+            dist/desktop/*.deb
+            dist/desktop/*.blockmap
+            dist/desktop/*.yml
+
+      - name: Sync signed desktop OTA feed to Cloudflare R2 (when configured)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          CF_R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
+          CF_R2_BUCKET: ${{ vars.CF_R2_BUCKET || 'fdbase-releases' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" || -z "${CF_R2_ENDPOINT}" ]]; then
+            echo "::notice::Cloudflare R2 credentials not configured; skipped desktop R2 OTA sync."
+            exit 0
+          fi
+
+          # Upload immutable installers and .blockmap files first.
+          aws s3 cp dist/desktop/ "s3://${CF_R2_BUCKET}/desktop/stable/" \
+            --recursive \
+            --exclude "*.yml" \
+            --endpoint-url "${CF_R2_ENDPOINT}" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # Upload mutable latest*.yml feed pointers last.
+          aws s3 cp dist/desktop/ "s3://${CF_R2_BUCKET}/desktop/stable/" \
+            --recursive \
+            --exclude "*" \
+            --include "*.yml" \
+            --endpoint-url "${CF_R2_ENDPOINT}" \
+            --cache-control "public, max-age=300, stale-while-revalidate=86400"
