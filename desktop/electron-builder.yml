@@ -14,6 +14,7 @@ files:
   - "!dist/__tests__/**"
   - "!dist/**/*.map"
   - "!dist/**/*.d.ts"
+  - "!dist/**/*.tsbuildinfo"
   - "!dist/.preload-cjs/**"
   - build/trayTemplate.png
   - build/trayTemplate@2x.png
@@ -21,7 +22,8 @@ files:
   - package.json
   - node_modules/**/*
   - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
-  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples,docs,doc}"
+  - "!node_modules/**/*.map"
 
 asar: true
 asarUnpack:
