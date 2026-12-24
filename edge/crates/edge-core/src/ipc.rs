@@ -1114,8 +1114,9 @@ async fn handle_toggle_watch_folder(
     }
 }
 
-fn companion_target_paths() -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
-    let home = home_dir_fallback();
+fn companion_target_paths_for_home(
+    home: Option<PathBuf>,
+) -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
     vec![
         (
             "claude-desktop",
@@ -1152,8 +1153,8 @@ fn companion_target_paths() -> Vec<(&'static str, &'static str, Option<PathBuf>)
     ]
 }
 
-fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
-    companion_target_paths()
+pub fn inspect_companion_targets_in_home(home: Option<PathBuf>) -> Vec<CompanionTargetStatus> {
+    companion_target_paths_for_home(home)
         .into_iter()
         .map(|(id, name, path_opt)| {
             let detected = path_opt
@@ -1162,6 +1163,9 @@ fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
             let mut synced = false;
             let mut server_url = None;
             if let Some(ref p) = path_opt
+                && let Ok(meta) = std::fs::symlink_metadata(p)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
                 && let Ok(raw) = std::fs::read_to_string(p)
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
                 && let Some(entry) = val.get("mcpServers").and_then(|m| m.get("fdbase"))
@@ -1173,9 +1177,10 @@ fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
             }
-            let has_backup = path_opt
-                .as_ref()
-                .is_some_and(|p| p.with_extension("json.fdbase.bak").exists());
+            let has_backup = path_opt.as_ref().is_some_and(|p| {
+                std::fs::symlink_metadata(p.with_extension("json.fdbase.bak"))
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            });
             CompanionTargetStatus {
                 id: id.to_string(),
                 display_name: name.to_string(),
@@ -1189,6 +1194,123 @@ fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
             }
         })
         .collect()
+}
+
+fn inspect_companion_targets() -> Vec<CompanionTargetStatus> {
+    inspect_companion_targets_in_home(home_dir_fallback())
+}
+
+pub fn sync_companion_configs_in_home(
+    home: Option<PathBuf>,
+    srv_url: &str,
+    wanted: &[String],
+    pat_token: Option<&str>,
+) -> (Vec<String>, Vec<CompanionTargetStatus>) {
+    let mut errors = Vec::new();
+    for (id, _name, path_opt) in companion_target_paths_for_home(home.clone()) {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+            continue;
+        }
+        let Some(cfg_path) = path_opt else { continue };
+        let cfg_exists = std::fs::symlink_metadata(&cfg_path).is_ok();
+        let parent_exists = cfg_path
+            .parent()
+            .is_some_and(|d| std::fs::symlink_metadata(d).is_ok());
+        if !cfg_exists && !parent_exists {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+            && meta.file_type().is_symlink()
+        {
+            errors.push(format!("{id}: refusing to modify symlink config path"));
+            continue;
+        }
+        let bak_path = cfg_path.with_extension("json.fdbase.bak");
+        if let Ok(bmeta) = std::fs::symlink_metadata(&bak_path)
+            && bmeta.file_type().is_symlink()
+        {
+            errors.push(format!("{id}: refusing to touch symlink backup path"));
+            continue;
+        }
+        let raw_existing = std::fs::read(&cfg_path).ok();
+        let mut root: serde_json::Value = raw_existing
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        if let Some(ref orig_bytes) = raw_existing
+            && std::fs::symlink_metadata(&bak_path).is_err()
+            && let Err(err) = atomic_write_private_file(&bak_path, orig_bytes)
+        {
+            errors.push(format!("{id}: backup failed: {err}"));
+            continue;
+        }
+        let mut env_obj = serde_json::json!({ "FDBASE_SERVER_URL": srv_url });
+        if let Some(pat) = pat_token.map(str::trim).filter(|s| !s.is_empty()) {
+            env_obj["FDBASE_API_TOKEN"] = serde_json::Value::String(pat.to_string());
+        }
+        if let Some(root_obj) = root.as_object_mut() {
+            let mcp_servers = root_obj
+                .entry("mcpServers")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = mcp_servers.as_object_mut() {
+                obj.insert(
+                    "fdbase".to_string(),
+                    serde_json::json!({
+                        "command": "fdbase",
+                        "args": ["mcp", "serve"],
+                        "env": env_obj,
+                    }),
+                );
+            }
+        }
+        if let Ok(mut text) = serde_json::to_string_pretty(&root) {
+            text.push('\n');
+            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    (errors, inspect_companion_targets_in_home(home))
+}
+
+pub fn unsync_companion_configs_in_home(
+    home: Option<PathBuf>,
+    wanted: &[String],
+) -> (Vec<String>, Vec<CompanionTargetStatus>) {
+    let mut errors = Vec::new();
+    for (id, _name, path_opt) in companion_target_paths_for_home(home.clone()) {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+            continue;
+        }
+        let Some(cfg_path) = path_opt else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&cfg_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            errors.push(format!("{id}: refusing to modify symlink config path"));
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(obj) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut())
+            && obj.remove("fdbase").is_some()
+            && let Ok(mut text) = serde_json::to_string_pretty(&root)
+        {
+            text.push('\n');
+            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    (errors, inspect_companion_targets_in_home(home))
 }
 
 async fn handle_companion_status(
@@ -1247,65 +1369,12 @@ async fn handle_companion_sync(
     let pat_token = req.pat_token.map(Zeroizing::new);
     let srv_url = srv.url;
     let (errors, targets) = tokio::task::spawn_blocking(move || {
-        let mut errors = Vec::new();
-        for (id, _name, path_opt) in companion_target_paths() {
-            if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
-                continue;
-            }
-            let Some(cfg_path) = path_opt else { continue };
-            if !cfg_path.exists() && !cfg_path.parent().is_some_and(|d| d.exists()) {
-                continue;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
-                && meta.file_type().is_symlink()
-            {
-                errors.push(format!("{id}: refusing to modify symlink config path"));
-                continue;
-            }
-            let raw_existing = std::fs::read(&cfg_path).ok();
-            let mut root: serde_json::Value = raw_existing
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-            if !root.is_object() {
-                root = serde_json::json!({});
-            }
-            let bak_path = cfg_path.with_extension("json.fdbase.bak");
-            if let Some(ref orig_bytes) = raw_existing
-                && !bak_path.exists()
-            {
-                let _ = atomic_write_private_file(&bak_path, orig_bytes);
-            }
-            let mut env_obj = serde_json::json!({ "FDBASE_SERVER_URL": srv_url });
-            if let Some(ref pat) = pat_token
-                && !pat.trim().is_empty()
-            {
-                env_obj["FDBASE_API_TOKEN"] = serde_json::Value::String(pat.trim().to_string());
-            }
-            if let Some(root_obj) = root.as_object_mut() {
-                let mcp_servers = root_obj
-                    .entry("mcpServers")
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(obj) = mcp_servers.as_object_mut() {
-                    obj.insert(
-                        "fdbase".to_string(),
-                        serde_json::json!({
-                            "command": "fdbase",
-                            "args": ["mcp", "serve"],
-                            "env": env_obj,
-                        }),
-                    );
-                }
-            }
-            if let Ok(mut text) = serde_json::to_string_pretty(&root) {
-                text.push('\n');
-                if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
-                    errors.push(format!("{id}: {err}"));
-                }
-            }
-        }
-        (errors, inspect_companion_targets())
+        sync_companion_configs_in_home(
+            home_dir_fallback(),
+            &srv_url,
+            &wanted,
+            pat_token.as_deref().map(String::as_str),
+        )
     })
     .await
     .unwrap_or_else(|e| (vec![format!("companion sync task failed: {e}")], Vec::new()));
@@ -1322,38 +1391,7 @@ async fn handle_companion_unsync(
 ) -> impl IntoResponse {
     let wanted = req.and_then(|r| r.targets).unwrap_or_default();
     let (errors, targets) = tokio::task::spawn_blocking(move || {
-        let mut errors = Vec::new();
-        for (id, _name, path_opt) in companion_target_paths() {
-            if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
-                continue;
-            }
-            let Some(cfg_path) = path_opt else { continue };
-            if !cfg_path.exists() {
-                continue;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
-                && meta.file_type().is_symlink()
-            {
-                errors.push(format!("{id}: refusing to modify symlink config path"));
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
-                continue;
-            };
-            let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            if let Some(obj) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut())
-                && obj.remove("fdbase").is_some()
-                && let Ok(mut text) = serde_json::to_string_pretty(&root)
-            {
-                text.push('\n');
-                if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
-                    errors.push(format!("{id}: {err}"));
-                }
-            }
-        }
-        (errors, inspect_companion_targets())
+        unsync_companion_configs_in_home(home_dir_fallback(), &wanted)
     })
     .await
     .unwrap_or_else(|e| {
@@ -1580,21 +1618,39 @@ async fn handle_events_sse(
     State(state): State<Arc<IpcAppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| async move {
-        match item {
-            Ok(ev) => {
-                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                Some(Ok(Event::default().event(ev.kind).data(data)))
+    let shutdown_tok = state.shutdown.token();
+    let stream = futures_util::stream::unfold(
+        (BroadcastStream::new(rx), shutdown_tok, false),
+        |(mut rx, tok, ended)| async move {
+            if ended {
+                return None;
             }
-            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
-                warn!(
-                    skipped,
-                    "IPC SSE subscriber lagged; dropped older events cleanly"
-                );
-                None
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_item = rx.next() => {
+                        match maybe_item {
+                            Some(Ok(ev)) => {
+                                let is_shutdown = ev.kind == "shutdown";
+                                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                                let item = Ok(Event::default().event(ev.kind).data(data));
+                                return Some((item, (rx, tok, is_shutdown)));
+                            }
+                            Some(Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped))) => {
+                                warn!(
+                                    skipped,
+                                    "IPC SSE subscriber lagged; dropped older events cleanly"
+                                );
+                                continue;
+                            }
+                            None => return None,
+                        }
+                    }
+                    _ = tok.cancelled() => return None,
+                }
             }
-        }
-    });
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
@@ -1778,6 +1834,10 @@ where
 
                 let svc = TowerToHyperService::new(router.clone());
                 let conn_shutdown = token.clone();
+                let drain_timeout = shutdown.flush_grace().clamp(
+                    Duration::from_millis(200),
+                    Duration::from_millis(2_000),
+                );
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(stream);
@@ -1792,13 +1852,22 @@ where
                         _ = conn.as_mut() => {}
                         _ = conn_shutdown.cancelled() => {
                             conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(Duration::from_millis(200), conn).await;
+                            let _ = tokio::time::timeout(drain_timeout, conn).await;
                         }
                     }
                 });
             }
         }
     }
+
+    // Drain active IPC HTTP/SSE connections bounded by `shutdown.flush_grace()` before unlinking
+    // the socket and returning, ensuring in-flight responses (including `/v1/shutdown` and SSE
+    // `shutdown` frames) flush cleanly.
+    let _ = tokio::time::timeout(
+        shutdown.flush_grace(),
+        conn_sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
+    )
+    .await;
 
     let _ = tokio::fs::remove_file(&socket_path).await;
     Ok(())
@@ -1861,6 +1930,10 @@ where
                 };
                 let svc = TowerToHyperService::new(router.clone());
                 let conn_shutdown = token.clone();
+                let drain_timeout = shutdown.flush_grace().clamp(
+                    Duration::from_millis(200),
+                    Duration::from_millis(2_000),
+                );
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(server);
@@ -1875,13 +1948,18 @@ where
                         _ = conn.as_mut() => {}
                         _ = conn_shutdown.cancelled() => {
                             conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(Duration::from_millis(200), conn).await;
+                            let _ = tokio::time::timeout(drain_timeout, conn).await;
                         }
                     }
                 });
             }
         }
     }
+    let _ = tokio::time::timeout(
+        shutdown.flush_grace(),
+        conn_sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
+    )
+    .await;
     Ok(())
 }
 

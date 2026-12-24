@@ -420,3 +420,150 @@ fn seal35_wav_recovery_parses_extra_riff_chunks_and_spool_enforces_total_cap() {
         "total spool size cap must reject second recording"
     );
 }
+
+#[test]
+fn audio_spool_symlink_attacks_corrupt_metadata_and_concurrent_quota() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir().unwrap();
+    let spool_dir = dir.path().join("audio-spool");
+    let spool = Arc::new(MeetingAudioSpool::open_with_limits(&spool_dir, 2048, 4500).unwrap());
+
+    // 1. Concurrent writes from 12 OS threads must never exceed max_total_bytes (4500)
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    for i in 0..12usize {
+        let sp = Arc::clone(&spool);
+        let acc = Arc::clone(&accepted);
+        let rej = Arc::clone(&rejected);
+        threads.push(std::thread::spawn(move || {
+            let data = vec![0x55u8; 1400];
+            match sp.save_bytes(SaveSpooledAudioParams {
+                server_id: "srv-race",
+                title: &format!("Meeting {i}"),
+                space_slug: None,
+                mime_type: "audio/wav",
+                bytes: &data,
+                duration_ms: Some(250),
+                capture_mode: CaptureMode::Mic,
+            }) {
+                Ok(_) => {
+                    acc.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => {
+                    rej.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    let acc_count = accepted.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&acc_count), "accepted={acc_count}");
+    assert!(rejected.load(Ordering::SeqCst) >= 9);
+    assert!(
+        spool.total_spooled_bytes() <= 4500 + 2048, // meta JSON adds ~250B per accepted entry
+        "total spooled bytes too high: {}",
+        spool.total_spooled_bytes()
+    );
+    let listed = spool.list("srv-race").unwrap();
+    assert_eq!(listed.len(), acc_count);
+
+    // 2. Corrupt/truncated metadata JSON is skipped cleanly without hiding valid recordings
+    fs::write(spool_dir.join("srv-race/rec-corrupt.json"), "{truncated").unwrap();
+    assert_eq!(spool.list("srv-race").unwrap().len(), acc_count);
+
+    // 3. Unix symlink attacks (O_NOFOLLOW + symlink_metadata) & 0700/0600 permissions
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let victim_json = dir.path().join("victim.json");
+        let victim_wav = dir.path().join("victim.wav");
+        fs::write(&victim_json, r#"{"secret":"keep"}"#).unwrap();
+        fs::write(&victim_wav, b"SENSITIVE_AUDIO").unwrap();
+
+        // Symlinked metadata JSON inside server dir -> ignored by list(), rejected by delete()
+        let sym_meta = spool_dir.join("srv-race/rec-symmeta.json");
+        symlink(&victim_json, &sym_meta).unwrap();
+        assert_eq!(spool.list("srv-race").unwrap().len(), acc_count);
+        assert!(spool.delete("srv-race", "rec-symmeta").is_err());
+        assert_eq!(
+            fs::read_to_string(&victim_json).unwrap(),
+            r#"{"secret":"keep"}"#
+        );
+
+        // Valid metadata pointing to symlinked audio file -> ignored by list(), delete() leaves victim untouched
+        let sym_wav = spool_dir.join("srv-race/rec-symwav.wav");
+        symlink(&victim_wav, &sym_wav).unwrap();
+        fs::write(
+            spool_dir.join("srv-race/rec-symwav.json"),
+            r#"{"id":"rec-symwav","serverId":"srv-race","title":"sym","mimeType":"audio/wav","filename":"rec-symwav.wav","sizeBytes":15,"captureMode":"mic","createdAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(
+            !spool
+                .list("srv-race")
+                .unwrap()
+                .iter()
+                .any(|e| e.id == "rec-symwav")
+        );
+        let _ = spool.delete("srv-race", "rec-symwav").unwrap();
+        assert_eq!(fs::read(&victim_wav).unwrap(), b"SENSITIVE_AUDIO");
+
+        // Symlinked server directory -> rejected by save_bytes, list, and delete
+        let outside = dir.path().join("outside-srv");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, spool_dir.join("srv-symlinked")).unwrap();
+        assert!(spool.list("srv-symlinked").is_err());
+        assert!(spool.delete("srv-symlinked", "rec-1").is_err());
+        assert!(
+            spool
+                .save_bytes(SaveSpooledAudioParams {
+                    server_id: "srv-symlinked",
+                    title: "Attack",
+                    space_slug: None,
+                    mime_type: "audio/wav",
+                    bytes: b"1234",
+                    duration_ms: None,
+                    capture_mode: CaptureMode::Mic,
+                })
+                .is_err()
+        );
+
+        // Verify 0700/0600 permissions
+        assert_eq!(
+            fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(spool_dir.join("srv-race"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        for entry in &listed {
+            let amode = fs::metadata(spool_dir.join("srv-race").join(&entry.filename))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let mmode = fs::metadata(
+                spool_dir
+                    .join("srv-race")
+                    .join(format!("{}.json", entry.id)),
+            )
+            .unwrap()
+            .permissions()
+            .mode()
+                & 0o777;
+            assert_eq!(amode, 0o600);
+            assert_eq!(mmode, 0o600);
+        }
+    }
+}

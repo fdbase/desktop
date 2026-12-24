@@ -210,13 +210,24 @@ impl EncryptedFileCredentialStore {
     }
 
     fn read_vault(&self) -> EdgeResult<EncryptedVaultFile> {
-        if !self.vault_path.exists() {
-            return Ok(EncryptedVaultFile {
-                version: 1,
-                entries: BTreeMap::new(),
-            });
+        match fs::symlink_metadata(&self.vault_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(EdgeError::Credentials(format!(
+                        "refusing to read symlink or non-regular vault file '{}'",
+                        self.vault_path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(EncryptedVaultFile {
+                    version: 1,
+                    entries: BTreeMap::new(),
+                });
+            }
+            Err(e) => return Err(EdgeError::Io(e)),
         }
-        let raw = fs::read_to_string(&self.vault_path)?;
+        let raw = read_regular_file_nofollow(&self.vault_path)?;
         let vault: EncryptedVaultFile = serde_json::from_str(&raw)?;
         for (k, v) in &vault.entries {
             if !v.starts_with(AES_GCM_PREFIX) {
@@ -672,6 +683,28 @@ fn windows_atomic_replace(src: &Path, dst: &Path) -> EdgeResult<()> {
     Ok(())
 }
 
+fn read_regular_file_nofollow(path: &Path) -> EdgeResult<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(EdgeError::Credentials(format!(
+            "refusing to read non-regular credential file '{}'",
+            path.display()
+        )));
+    }
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
 fn load_or_create_key_file(key_path: &Path) -> EdgeResult<Zeroizing<[u8; AES_KEY_BYTES]>> {
     match fs::symlink_metadata(key_path) {
         Ok(meta) => {
@@ -686,7 +719,7 @@ fn load_or_create_key_file(key_path: &Path) -> EdgeResult<Zeroizing<[u8; AES_KEY
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
             }
-            let raw_hex = Zeroizing::new(fs::read_to_string(key_path)?);
+            let raw_hex = Zeroizing::new(read_regular_file_nofollow(key_path)?);
             let decoded = Zeroizing::new(
                 hex::decode(raw_hex.trim())
                     .map_err(|e| EdgeError::Credentials(format!("invalid key file hex: {e}")))?,

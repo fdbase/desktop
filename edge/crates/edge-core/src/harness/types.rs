@@ -38,6 +38,41 @@ pub fn append_bounded_text(dst: &mut String, chunk: &str, max_bytes: usize) {
     dst.push_str(slice);
 }
 
+/// Formats a non-zero exit code or Unix signal termination along with optional stderr detail.
+pub fn format_unexpected_exit(
+    label: &str,
+    status: &std::io::Result<std::process::ExitStatus>,
+    stderr_detail: &str,
+) -> String {
+    let reason = match status {
+        Ok(s) => {
+            if let Some(code) = s.code() {
+                format!("exit code {code}")
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    match s.signal() {
+                        Some(sig) => format!("signal {sig}"),
+                        None => "unknown exit status".to_string(),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    "terminated".to_string()
+                }
+            }
+        }
+        Err(err) => format!("wait error: {err}"),
+    };
+    let trimmed = stderr_detail.trim();
+    if trimmed.is_empty() {
+        format!("{label} exited unexpectedly ({reason})")
+    } else {
+        format!("{label} exited unexpectedly ({reason}): {trimmed}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LocalHarnessProtocol {

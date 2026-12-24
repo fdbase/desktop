@@ -909,7 +909,11 @@ impl LocalTaskExecutor {
             .send()
             .await
             .map_err(|e| EdgeError::TaskExecutor {
-                code: "OLLAMA_ERROR",
+                code: if e.is_timeout() {
+                    "TASK_TIMEOUT"
+                } else {
+                    "OLLAMA_ERROR"
+                },
                 message: format!("Ollama chat request failed: {e}"),
             })?;
 

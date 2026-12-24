@@ -350,10 +350,22 @@ impl TransientRunSpool {
     }
 
     async fn check_quotas(&self, path: &Path, run_id: &str, added_bytes: u64) -> EdgeResult<u64> {
-        let current_size = tokio::fs::metadata(path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let current_size = match tokio::fs::symlink_metadata(path).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(EdgeError::Harness {
+                        code: "SPOOL_SYMLINK_REJECTED",
+                        message: format!(
+                            "refusing to write to symlink or non-regular spool file '{}'",
+                            path.display()
+                        ),
+                    });
+                }
+                meta.len()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(EdgeError::Io(e)),
+        };
         let next_size = current_size.saturating_add(added_bytes);
         if next_size > self.max_bytes {
             return Err(EdgeError::Harness {
@@ -504,8 +516,10 @@ impl TransientRunSpool {
         let key = Self::key(server_id, run_id);
         let _guard = self.lock.lock().await;
         self.acknowledged.lock().await.insert(key);
-        let file_len = tokio::fs::metadata(&path)
+        let file_len = tokio::fs::symlink_metadata(&path)
             .await
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
             .map(|m| m.len())
             .unwrap_or(0);
         let removed = match tokio::fs::remove_file(&path).await {
@@ -549,13 +563,21 @@ impl TransientRunSpool {
 
         for srv in server_dirs {
             let srv_path = self.spool_dir.join(&srv);
+            if tokio::fs::symlink_metadata(&srv_path)
+                .await
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+            {
+                continue;
+            }
             let Ok(mut files) = tokio::fs::read_dir(&srv_path).await else {
                 continue;
             };
             while let Ok(Some(f)) = files.next_entry().await {
                 let name = f.file_name().to_string_lossy().to_string();
                 if let Some(run_id) = name.strip_suffix(".ndjson")
-                    && let Ok(meta) = f.metadata().await
+                    && f.file_type().await.is_ok_and(|t| t.is_file())
+                    && let Ok(meta) = tokio::fs::symlink_metadata(f.path()).await
+                    && !meta.file_type().is_symlink()
                     && meta.is_file()
                 {
                     entries.push(PendingSpoolEntry {
@@ -583,7 +605,9 @@ fn scan_spool_bytes_sync(spool_dir: &Path) -> u64 {
         if let Ok(files) = fs::read_dir(srv.path()) {
             for f in files.flatten() {
                 if f.file_name().to_string_lossy().ends_with(".ndjson")
-                    && let Ok(meta) = f.metadata()
+                    && f.file_type().is_ok_and(|t| t.is_file())
+                    && let Ok(meta) = fs::symlink_metadata(f.path())
+                    && !meta.file_type().is_symlink()
                     && meta.is_file()
                 {
                     total = total.saturating_add(meta.len());

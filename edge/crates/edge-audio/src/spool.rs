@@ -88,7 +88,9 @@ impl MeetingAudioSpool {
             }
             if let Ok(files) = fs::read_dir(srv.path()) {
                 for f in files.flatten() {
-                    if let Ok(meta) = f.metadata()
+                    if f.file_type().is_ok_and(|t| t.is_file())
+                        && let Ok(meta) = fs::symlink_metadata(f.path())
+                        && !meta.file_type().is_symlink()
                         && meta.is_file()
                     {
                         total = total.saturating_add(meta.len());
@@ -218,20 +220,32 @@ impl MeetingAudioSpool {
     pub fn list(&self, server_id: &str) -> AudioResult<Vec<SpooledAudioEntry>> {
         let safe_server = Self::sanitize_server_id(server_id)?;
         let srv_dir = self.base_dir.join(&safe_server);
-        if !srv_dir.exists() {
-            return Ok(Vec::new());
+        match fs::symlink_metadata(&srv_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(AudioError::Spool(format!(
+                    "spool directory '{}' must be a real directory",
+                    srv_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(AudioError::Io(e)),
         }
         let mut out = Vec::new();
         for dent in fs::read_dir(&srv_dir)? {
             let Ok(dent) = dent else { continue };
+            if !dent.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let name = dent.file_name().to_string_lossy().to_string();
             if !name.ends_with(".json") {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(dent.path())
+            if let Ok(raw) = read_regular_file_to_string_nofollow(&dent.path())
                 && let Ok(entry) = serde_json::from_str::<SpooledAudioEntry>(&raw)
                 && Self::is_safe_filename(&entry.filename)
-                && srv_dir.join(&entry.filename).is_file()
+                && fs::symlink_metadata(srv_dir.join(&entry.filename))
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
             {
                 out.push(entry);
             }
@@ -244,20 +258,66 @@ impl MeetingAudioSpool {
         let safe_server = Self::sanitize_server_id(server_id)?;
         let safe_id = Self::validate_recording_id(id)?;
         let srv_dir = self.base_dir.join(&safe_server);
+        match fs::symlink_metadata(&srv_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(AudioError::Spool(format!(
+                    "spool directory '{}' must be a real directory",
+                    srv_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(AudioError::Io(e)),
+        }
         let meta_path = srv_dir.join(format!("{safe_id}.json"));
+        if let Ok(meta) = fs::symlink_metadata(&meta_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(AudioError::Spool(format!(
+                "refusing to delete symlink spool metadata '{}'",
+                meta_path.display()
+            )));
+        }
         let mut removed = false;
-        if let Ok(raw) = fs::read_to_string(&meta_path)
+        if let Ok(raw) = read_regular_file_to_string_nofollow(&meta_path)
             && let Ok(entry) = serde_json::from_str::<SpooledAudioEntry>(&raw)
             && Self::is_safe_filename(&entry.filename)
-            && fs::remove_file(srv_dir.join(&entry.filename)).is_ok()
         {
-            removed = true;
+            let audio_path = srv_dir.join(&entry.filename);
+            if fs::symlink_metadata(&audio_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                && fs::remove_file(&audio_path).is_ok()
+            {
+                removed = true;
+            }
         }
         if fs::remove_file(&meta_path).is_ok() {
             removed = true;
         }
         Ok(removed)
     }
+}
+
+fn read_regular_file_to_string_nofollow(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut s = String::new();
+    f.take(256 * 1024).read_to_string(&mut s)?;
+    Ok(s)
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {

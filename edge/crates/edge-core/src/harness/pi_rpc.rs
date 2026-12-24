@@ -13,8 +13,8 @@ use crate::harness::types::{
     AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessProtocol,
     LocalHarnessSession, MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess, POST_EOF_EXIT_WAIT,
     PermissionDecision, PermissionOption, RunRaceStateMachine, append_bounded_text,
-    read_ndjson_lines_to_channel, sanitize_cli_option_value, sanitize_extra_args,
-    spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
+    format_unexpected_exit, read_ndjson_lines_to_channel, sanitize_cli_option_value,
+    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
 
 pub struct PiRpcAdapter;
@@ -665,7 +665,7 @@ impl PiRpcAdapter {
                             seq,
                             LocalHarnessEventPayload::Error {
                                 code: "PROCESS_EXIT".to_string(),
-                                message: format!("pi exited unexpectedly: {detail}"),
+                                message: format_unexpected_exit("pi", &status, &detail),
                                 recoverable: Some(false),
                             },
                         ))

@@ -17,8 +17,9 @@ use crate::harness::types::{
     AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessProtocol,
     LocalHarnessSession, MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess, POST_EOF_EXIT_WAIT,
     PermissionDecision, PermissionOption, RunLifecycleState, RunRaceStateMachine,
-    append_bounded_text, read_ndjson_lines_to_channel, sanitize_cli_option_value,
-    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
+    append_bounded_text, format_unexpected_exit, read_ndjson_lines_to_channel,
+    sanitize_cli_option_value, sanitize_extra_args, spawn_stderr_collector,
+    spawn_stdin_json_writer_with_shutdown,
 };
 
 /// Enforces ADR-08 Claude Code compliance rules before spawning any child process.
@@ -659,7 +660,7 @@ impl ClaudeByokAdapter {
                             seq,
                             LocalHarnessEventPayload::Error {
                                 code: "PROCESS_EXIT".into(),
-                                message: format!("claude exited unexpectedly: {detail}"),
+                                message: format_unexpected_exit("claude", &status, &detail),
                                 recoverable: Some(false),
                             },
                         ))

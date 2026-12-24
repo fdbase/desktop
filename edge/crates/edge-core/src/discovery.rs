@@ -65,15 +65,41 @@ const SCRUBBED_PROBE_ENV_KEYS: &[&str] = &[
     "FDBASE_DATABASE_DIRECT_URL",
     "FDBASE_MASTER_KEY",
     "FDBASE_IPC_TOKEN",
+    "FDBASE_EDGE_TOKEN",
     "FDBASE_NODE_TOKEN",
     "FDBASE_API_TOKEN",
+    "FDBASE_TOKEN",
     "FDBASE_PAT",
     "FDBASE_SERVER_TOKEN",
+    "FDBASE_REFRESH_TOKEN",
+    "FDBASE_SESSION_TOKEN",
+    "FDBASE_SECRET",
     "FDBASE_SECRET_KEY",
     "FDBASE_ENCRYPTION_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
 ];
+
+/// Returns true if `key` matches an FDBase credential or generic secret env pattern that
+/// must never be inherited by or injected into spawned child processes.
+/// Intentionally preserves non-secret FDBase config vars (e.g. `FDBASE_TRACE_ID`,
+/// `FDBASE_SERVER_URL`) and third-party model API keys (`*_API_KEY`).
+pub fn is_scrubbed_secret_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    if SCRUBBED_PROBE_ENV_KEYS.contains(&up.as_str()) {
+        return true;
+    }
+    if up.starts_with("FDBASE_")
+        && (up.ends_with("_TOKEN")
+            || up.ends_with("_SECRET")
+            || up.ends_with("_KEY")
+            || up.ends_with("_PASSWORD")
+            || up.ends_with("_PAT"))
+    {
+        return true;
+    }
+    up.ends_with("_SECRET") || up.ends_with("_SECRET_KEY")
+}
 
 const MAX_CLI_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 const MAX_LOCAL_MODEL_PROBE_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -117,10 +143,15 @@ pub const FORBIDDEN_HARNESS_ENV_KEYS: &[&str] = &[
     "FDBASE_DATABASE_DIRECT_URL",
     "FDBASE_MASTER_KEY",
     "FDBASE_IPC_TOKEN",
+    "FDBASE_EDGE_TOKEN",
     "FDBASE_NODE_TOKEN",
     "FDBASE_API_TOKEN",
+    "FDBASE_TOKEN",
     "FDBASE_PAT",
     "FDBASE_SERVER_TOKEN",
+    "FDBASE_REFRESH_TOKEN",
+    "FDBASE_SESSION_TOKEN",
+    "FDBASE_SECRET",
     "FDBASE_SECRET_KEY",
     "FDBASE_ENCRYPTION_KEY",
 ];
@@ -136,6 +167,7 @@ pub fn is_forbidden_env_key(key: &str) -> bool {
     }
     let up = trimmed.to_ascii_uppercase();
     FORBIDDEN_HARNESS_ENV_KEYS.contains(&up.as_str())
+        || is_scrubbed_secret_env_key(&up)
         || up.starts_with("BASH_FUNC_")
         || up.starts_with("LD_")
         || up.starts_with("DYLD_")
@@ -689,7 +721,7 @@ pub fn build_sanitized_env(extra_scrub: &[&str]) -> HashMap<String, String> {
     std::env::vars()
         .filter(|(k, _)| {
             let up = k.to_ascii_uppercase();
-            !SCRUBBED_PROBE_ENV_KEYS.contains(&up.as_str()) && !extra_upper.contains(&up)
+            !is_scrubbed_secret_env_key(&up) && !extra_upper.contains(&up)
         })
         .collect()
 }

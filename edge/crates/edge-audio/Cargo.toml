@@ -24,6 +24,9 @@ earshot.workspace = true
 hound.workspace = true
 flacenc.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cidre = { version = "0.30", default-features = false, features = ["cat", "core_audio", "cf", "ns", "macos_14_2"] }
 

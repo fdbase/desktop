@@ -881,7 +881,9 @@ impl CodexAppServerAdapter {
                             seq,
                             LocalHarnessEventPayload::Error {
                                 code: "PROCESS_EXIT".into(),
-                                message: format!("codex exited unexpectedly: {detail}"),
+                                message: crate::harness::types::format_unexpected_exit(
+                                    "codex", &status, &detail,
+                                ),
                                 recoverable: Some(false),
                             },
                         ))

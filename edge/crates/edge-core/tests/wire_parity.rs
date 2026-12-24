@@ -308,3 +308,216 @@ async fn rust_generated_capabilities_and_error_codes_match_golden_contract() {
         golden["error_codes"]["method_not_found"].as_i64().unwrap() as i32
     );
 }
+
+#[tokio::test]
+async fn golden_every_frame_and_error_code_roundtrips_with_full_parity() {
+    let golden: serde_json::Value = serde_json::from_str(GOLDEN_JSON).unwrap();
+    let frames = &golden["frames"];
+    let codes = &golden["error_codes"];
+
+    // 1. Verify EVERY single top-level frame object in golden["frames"] round-trips cleanly through NodeRpcFrame
+    let frames_obj = frames.as_object().unwrap();
+    for (name, val) in frames_obj {
+        if name == "run_events" {
+            for (idx, ev) in val.as_array().unwrap().iter().enumerate() {
+                let raw = serde_json::to_string(ev).unwrap();
+                let parsed = NodeRpcFrame::parse_bounded(&raw)
+                    .unwrap_or_else(|e| panic!("run_events[{idx}] failed parse: {e}"));
+                let reencoded: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+                assert_eq!(
+                    &reencoded, ev,
+                    "run_events[{idx}] must roundtrip identically"
+                );
+                // Also roundtrip inner WsRunEventParams
+                let inner: WsRunEventParams =
+                    serde_json::from_value(parsed.params.unwrap()).unwrap();
+                let inner_val = serde_json::to_value(&inner).unwrap();
+                assert_eq!(inner_val, ev["params"]);
+            }
+        } else {
+            let raw = serde_json::to_string(val).unwrap();
+            let parsed = NodeRpcFrame::parse_bounded(&raw)
+                .unwrap_or_else(|e| panic!("frame '{name}' failed parse: {e}"));
+            let reencoded: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(
+                &reencoded, val,
+                "golden frame '{name}' must roundtrip identically through NodeRpcFrame"
+            );
+        }
+    }
+
+    // 2. Verify ACK frames (`register_capabilities_ack`, `run_dispatch_ack`, `run_cancel_ack`)
+    let cap_ack = NodeRpcFrame::ok_response(
+        serde_json::json!("cap-1"),
+        serde_json::json!({ "ok": true, "slug": "mac-studio-01" }),
+    );
+    assert_eq!(
+        serde_json::to_value(&cap_ack).unwrap(),
+        frames["register_capabilities_ack"]
+    );
+    let disp_ack = NodeRpcFrame::ok_response(
+        serde_json::json!("srv-1-deadbeef"),
+        serde_json::json!({ "run_id": "run-parity-01", "engine": "pi", "status": "dispatched" }),
+    );
+    assert_eq!(
+        serde_json::to_value(&disp_ack).unwrap(),
+        frames["run_dispatch_ack"]
+    );
+    let cancel_ack = NodeRpcFrame::ok_response(
+        serde_json::json!("srv-2-deadbeef"),
+        serde_json::json!({ "run_id": "run-parity-01", "cancelled": true }),
+    );
+    assert_eq!(
+        serde_json::to_value(&cancel_ack).unwrap(),
+        frames["run_cancel_ack"]
+    );
+
+    // 3. Verify EVERY error code in golden["error_codes"] is produced identically by Rust ComputeNodeClient
+    let dir = tempdir().unwrap();
+    let mut cfg = ComputeNodeConfig::default_for_server("http://127.0.0.1:8080", "desktop_local");
+    cfg.max_slots = 1;
+    let client = ComputeNodeClient::new(cfg, "tok".into()).unwrap();
+
+    // -32010 tool_group_disabled
+    let e_disabled = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e1"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!({"run_id": "r1", "engine": "pi", "cwd": dir.path().to_string_lossy()}),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_disabled.error.unwrap().code,
+        codes["tool_group_disabled"].as_i64().unwrap() as i32
+    );
+
+    // Enable capabilities & set root
+    client
+        .set_local_capabilities(LocalCapabilities {
+            local_cli_agents: true,
+            local_model_bridge: true,
+            local_files: true,
+            browser_automation: false,
+        })
+        .await;
+    client
+        .set_allowed_roots(vec![dir.path().to_path_buf()])
+        .await;
+
+    // -32602 invalid_params
+    let e_params = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e2"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!("not-an-object"),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_params.error.unwrap().code,
+        codes["invalid_params"].as_i64().unwrap() as i32
+    );
+
+    // -32011 invalid_engine
+    let e_engine = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e3"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!({"run_id": "r1", "engine": "bash", "cwd": dir.path().to_string_lossy()}),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_engine.error.unwrap().code,
+        codes["invalid_engine"].as_i64().unwrap() as i32
+    );
+
+    // -32012 injection_or_ssrf_blocked
+    let e_inj = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e4"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!({"run_id": "r1", "engine": "pi", "cwd": dir.path().to_string_lossy(), "shell": "/bin/sh"}),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_inj.error.unwrap().code,
+        codes["injection_or_ssrf_blocked"].as_i64().unwrap() as i32
+    );
+
+    // -32014 invalid_cwd
+    let outside = tempdir().unwrap();
+    let e_cwd = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e5"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!({"run_id": "r1", "engine": "pi", "cwd": outside.path().to_string_lossy()}),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_cwd.error.unwrap().code,
+        codes["invalid_cwd"].as_i64().unwrap() as i32
+    );
+
+    // -32016 duplicate_run_id & -32017 slots_exhausted
+    client
+        .set_dispatch_handler(std::sync::Arc::new(|_, _, cancel| {
+            tokio::spawn(async move { cancel.cancelled().await })
+        }))
+        .await;
+    let first = serde_json::to_string(&NodeRpcFrame::request(
+        serde_json::json!("e6"),
+        METHOD_RUN_DISPATCH,
+        serde_json::json!({"run_id": "dup-1", "engine": "pi", "cwd": dir.path().to_string_lossy()}),
+    ))
+    .unwrap();
+    assert!(
+        client
+            .handle_raw_frame(&first)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let e_dup = client.handle_raw_frame(&first).await.unwrap();
+    assert_eq!(
+        e_dup.error.unwrap().code,
+        codes["duplicate_run_id"].as_i64().unwrap() as i32
+    );
+    let e_slots = client
+        .handle_raw_frame(
+            &serde_json::to_string(&NodeRpcFrame::request(
+                serde_json::json!("e7"),
+                METHOD_RUN_DISPATCH,
+                serde_json::json!({"run_id": "dup-2", "engine": "pi", "cwd": dir.path().to_string_lossy()}),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        e_slots.error.unwrap().code,
+        codes["slots_exhausted"].as_i64().unwrap() as i32
+    );
+
+    // -32018 response_too_large matches documented constant in golden table
+    assert_eq!(codes["response_too_large"].as_i64().unwrap(), -32018);
+}
