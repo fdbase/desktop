@@ -15,8 +15,9 @@ use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessProtocol,
-    LocalHarnessSession, ManagedProcess, PermissionDecision, PermissionOption, RunLifecycleState,
-    RunRaceStateMachine, read_ndjson_lines_to_channel, sanitize_cli_option_value,
+    LocalHarnessSession, MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess, POST_EOF_EXIT_WAIT,
+    PermissionDecision, PermissionOption, RunLifecycleState, RunRaceStateMachine,
+    append_bounded_text, read_ndjson_lines_to_channel, sanitize_cli_option_value,
     sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
 
@@ -40,7 +41,14 @@ pub fn build_claude_byok_env(
             message: "Claude adapter requires ANTHROPIC_API_KEY by default (set allow_personal_cli_opt_in=true for personal local CLI opt-in; CLAUDE_CODE_OAUTH_TOKEN is always stripped)".to_string(),
         });
     }
-    Ok((env, if has_api_key { "byok_api" } else { "byos_local" }))
+    Ok((
+        env,
+        if has_api_key {
+            "byok_api"
+        } else {
+            "byos_local"
+        },
+    ))
 }
 
 pub struct ClaudeByokAdapter;
@@ -80,7 +88,9 @@ impl ClaudeByokAdapter {
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
-        let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)?;
+        let spawned =
+            ManagedProcess::spawn_async(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)
+                .await?;
         let pid = spawned.process.pid();
         let done_token = CancellationToken::new();
         let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
@@ -101,7 +111,9 @@ impl ClaudeByokAdapter {
                         _ = done.cancelled() => None,
                         item = steer_rx.recv() => item,
                     };
-                    let Some((prompt, mode)) = maybe_item else { break };
+                    let Some((prompt, mode)) = maybe_item else {
+                        break;
+                    };
                     let dispatch_now = sm
                         .lock()
                         .await
@@ -245,7 +257,11 @@ impl ClaudeByokAdapter {
                                 Some("text_delta") => {
                                     if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
                                         saw_stream_delta = true;
-                                        accumulated_text.push_str(text);
+                                        append_bounded_text(
+                                            &mut accumulated_text,
+                                            text,
+                                            MAX_ACCUMULATED_OUTPUT_BYTES,
+                                        );
                                         let seq = sm_loop.lock().await.next_seq();
                                         let _ = event_tx
                                             .send(LocalHarnessEvent::new(
@@ -287,15 +303,18 @@ impl ClaudeByokAdapter {
                         }
                     }
                     "assistant" => {
-                        if let Some(blocks) = val
-                            .pointer("/message/content")
-                            .and_then(|v| v.as_array())
+                        if let Some(blocks) =
+                            val.pointer("/message/content").and_then(|v| v.as_array())
                         {
                             for b in blocks {
                                 let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                 if btype == "text" && !saw_stream_delta {
                                     if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                                        accumulated_text.push_str(t);
+                                        append_bounded_text(
+                                            &mut accumulated_text,
+                                            t,
+                                            MAX_ACCUMULATED_OUTPUT_BYTES,
+                                        );
                                         let seq = sm_loop.lock().await.next_seq();
                                         let _ = event_tx
                                             .send(LocalHarnessEvent::new(
@@ -346,9 +365,8 @@ impl ClaudeByokAdapter {
                         }
                     }
                     "user" => {
-                        if let Some(blocks) = val
-                            .pointer("/message/content")
-                            .and_then(|v| v.as_array())
+                        if let Some(blocks) =
+                            val.pointer("/message/content").and_then(|v| v.as_array())
                         {
                             for b in blocks {
                                 if b.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
@@ -368,7 +386,9 @@ impl ClaudeByokAdapter {
                                                 tool_call_id,
                                                 tool_name: None,
                                                 output: b.get("content").cloned(),
-                                                is_error: b.get("is_error").and_then(|v| v.as_bool()),
+                                                is_error: b
+                                                    .get("is_error")
+                                                    .and_then(|v| v.as_bool()),
                                             },
                                         ))
                                         .await;
@@ -378,7 +398,9 @@ impl ClaudeByokAdapter {
                     }
                     "control_request" => {
                         let req_obj = obj.get("request").and_then(|v| v.as_object());
-                        if req_obj.and_then(|r| r.get("subtype")).and_then(|v| v.as_str())
+                        if req_obj
+                            .and_then(|r| r.get("subtype"))
+                            .and_then(|v| v.as_str())
                             == Some("can_use_tool")
                         {
                             let request_id = obj
@@ -468,7 +490,10 @@ impl ClaudeByokAdapter {
                         }
                     }
                     "result" => {
-                        let is_error = obj.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_error = obj
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let maybe_ev = {
                             let mut sm = sm_loop.lock().await;
                             if is_error {
@@ -496,7 +521,8 @@ impl ClaudeByokAdapter {
                                 }
                             } else if sm.mark_completed() {
                                 if accumulated_text.is_empty()
-                                    && let Some(res_text) = obj.get("result").and_then(|v| v.as_str())
+                                    && let Some(res_text) =
+                                        obj.get("result").and_then(|v| v.as_str())
                                 {
                                     accumulated_text = res_text.to_string();
                                 }
@@ -571,20 +597,14 @@ impl ClaudeByokAdapter {
             drop(line_rx);
 
             let status = if broke_on_turn_end {
-                match tokio::time::timeout(
-                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
-                    proc_loop.wait(),
-                )
-                .await
-                {
-                    Ok(st) => st,
-                    Err(_) => {
-                        proc_loop.kill_tree(kill_grace).await;
-                        proc_loop.wait().await
-                    }
-                }
+                proc_loop
+                    .wait_or_kill(
+                        kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                        kill_grace,
+                    )
+                    .await
             } else {
-                proc_loop.wait().await
+                proc_loop.wait_or_kill(POST_EOF_EXIT_WAIT, kill_grace).await
             };
             reader_task.abort();
             let _ = reader_task.await;

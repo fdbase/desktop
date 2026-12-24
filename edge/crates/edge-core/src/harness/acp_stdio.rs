@@ -13,11 +13,12 @@ use tokio_util::sync::CancellationToken;
 use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::claude_byok::build_claude_byok_env;
-use crate::harness::codex_app_server::build_codex_child_env;
+use crate::harness::codex_app_server::build_codex_child_env_async;
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessBillingMode, LocalHarnessEvent, LocalHarnessEventPayload,
-    LocalHarnessMcpServerConfig, LocalHarnessProtocol, LocalHarnessSession, ManagedProcess,
-    PermissionDecision, PermissionOption, RunLifecycleState, RunRaceStateMachine,
+    LocalHarnessMcpServerConfig, LocalHarnessProtocol, LocalHarnessSession,
+    MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess, POST_EOF_EXIT_WAIT, PermissionDecision,
+    PermissionOption, RunLifecycleState, RunRaceStateMachine, append_bounded_text,
     read_ndjson_lines_to_channel, sanitize_cli_option_value, sanitize_extra_args,
     spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
@@ -30,16 +31,56 @@ pub struct AcpEngineSpec {
 }
 
 pub const ACP_ENGINE_SPECS: &[AcpEngineSpec] = &[
-    AcpEngineSpec { engine: "agy", binary: "agy", args: &["acp"] },
-    AcpEngineSpec { engine: "omp", binary: "omp", args: &["acp"] },
-    AcpEngineSpec { engine: "opencode", binary: "opencode", args: &["acp"] },
-    AcpEngineSpec { engine: "goose", binary: "goose", args: &["acp"] },
-    AcpEngineSpec { engine: "dsh", binary: "dsh", args: &["--profile", "acp"] },
-    AcpEngineSpec { engine: "cline", binary: "cline", args: &["--acp"] },
-    AcpEngineSpec { engine: "gemini", binary: "gemini", args: &["--acp"] },
-    AcpEngineSpec { engine: "qwen", binary: "qwen", args: &["--acp"] },
-    AcpEngineSpec { engine: "codex-acp", binary: "codex-acp", args: &[] },
-    AcpEngineSpec { engine: "claude-agent-acp", binary: "claude-agent-acp", args: &[] },
+    AcpEngineSpec {
+        engine: "agy",
+        binary: "agy",
+        args: &["acp"],
+    },
+    AcpEngineSpec {
+        engine: "omp",
+        binary: "omp",
+        args: &["acp"],
+    },
+    AcpEngineSpec {
+        engine: "opencode",
+        binary: "opencode",
+        args: &["acp"],
+    },
+    AcpEngineSpec {
+        engine: "goose",
+        binary: "goose",
+        args: &["acp"],
+    },
+    AcpEngineSpec {
+        engine: "dsh",
+        binary: "dsh",
+        args: &["--profile", "acp"],
+    },
+    AcpEngineSpec {
+        engine: "cline",
+        binary: "cline",
+        args: &["--acp"],
+    },
+    AcpEngineSpec {
+        engine: "gemini",
+        binary: "gemini",
+        args: &["--acp"],
+    },
+    AcpEngineSpec {
+        engine: "qwen",
+        binary: "qwen",
+        args: &["--acp"],
+    },
+    AcpEngineSpec {
+        engine: "codex-acp",
+        binary: "codex-acp",
+        args: &[],
+    },
+    AcpEngineSpec {
+        engine: "claude-agent-acp",
+        binary: "claude-agent-acp",
+        args: &[],
+    },
 ];
 
 pub fn get_acp_engine_spec(engine: &str) -> Option<&'static AcpEngineSpec> {
@@ -105,11 +146,16 @@ impl AcpStdioAdapter {
         // Enforce ADR-08 env scrubbing for codex-acp and claude-agent-acp, and block dangerous
         // env keys across ALL ACP engines.
         let (env, effective_billing) = match spec.engine {
-            "codex-acp" => build_codex_child_env(
-                &ctx.env,
-                ctx.home_dir.as_deref(),
-                ctx.request.billing_mode.unwrap_or(LocalHarnessBillingMode::Auto),
-            ),
+            "codex-acp" => {
+                build_codex_child_env_async(
+                    &ctx.env,
+                    ctx.home_dir.as_deref(),
+                    ctx.request
+                        .billing_mode
+                        .unwrap_or(LocalHarnessBillingMode::Auto),
+                )
+                .await
+            }
             "claude-agent-acp" => {
                 build_claude_byok_env(&ctx.env, ctx.request.allow_personal_cli_opt_in)?
             }
@@ -123,7 +169,8 @@ impl AcpStdioAdapter {
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
-        let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &env)?;
+        let spawned =
+            ManagedProcess::spawn_async(&ctx.binary_path, &args, &ctx.resolved_cwd, &env).await?;
         let pid = spawned.process.pid();
         let done_token = CancellationToken::new();
         let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
@@ -148,7 +195,9 @@ impl AcpStdioAdapter {
                         _ = done.cancelled() => None,
                         item = steer_rx.recv() => item,
                     };
-                    let Some((prompt, mode)) = maybe_item else { break };
+                    let Some((prompt, mode)) = maybe_item else {
+                        break;
+                    };
                     if let Ok(true) = sm.lock().await.prepare_steer(prompt.clone(), mode) {
                         q.lock().await.push(prompt);
                     }
@@ -516,7 +565,11 @@ impl AcpStdioAdapter {
                                 .or_else(|| update.get("text"))
                                 .and_then(|v| v.as_str())
                             {
-                                accumulated_text.push_str(text);
+                                append_bounded_text(
+                                    &mut accumulated_text,
+                                    text,
+                                    MAX_ACCUMULATED_OUTPUT_BYTES,
+                                );
                                 let seq = sm_loop.lock().await.next_seq();
                                 let _ = event_tx
                                     .send(LocalHarnessEvent::new(
@@ -619,7 +672,10 @@ impl AcpStdioAdapter {
                                                 .or_else(|| update.get("content"))
                                                 .or_else(|| update.get("output"))
                                                 .cloned(),
-                                            is_error: Some(matches!(status, Some("failed" | "error"))),
+                                            is_error: Some(matches!(
+                                                status,
+                                                Some("failed" | "error")
+                                            )),
                                         },
                                     ))
                                     .await;
@@ -747,20 +803,14 @@ impl AcpStdioAdapter {
             let _ = workflow_task.await;
 
             let status = if broke_on_turn_end {
-                match tokio::time::timeout(
-                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
-                    proc_loop.wait(),
-                )
-                .await
-                {
-                    Ok(st) => st,
-                    Err(_) => {
-                        proc_loop.kill_tree(kill_grace).await;
-                        proc_loop.wait().await
-                    }
-                }
+                proc_loop
+                    .wait_or_kill(
+                        kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                        kill_grace,
+                    )
+                    .await
             } else {
-                proc_loop.wait().await
+                proc_loop.wait_or_kill(POST_EOF_EXIT_WAIT, kill_grace).await
             };
             reader_task.abort();
             let _ = reader_task.await;

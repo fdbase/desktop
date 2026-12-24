@@ -134,6 +134,13 @@ const FORBIDDEN_DISPATCH_ENV_KEYS: &[&str] = &[
     "FDBASE_DATABASE_URL",
     "FDBASE_DATABASE_DIRECT_URL",
     "FDBASE_MASTER_KEY",
+    "FDBASE_IPC_TOKEN",
+    "FDBASE_NODE_TOKEN",
+    "FDBASE_API_TOKEN",
+    "FDBASE_PAT",
+    "FDBASE_SERVER_TOKEN",
+    "FDBASE_SECRET_KEY",
+    "FDBASE_ENCRYPTION_KEY",
 ];
 
 /// Fine-grained local capability switches (all default to `false`, fail-closed).
@@ -176,7 +183,11 @@ pub struct NodeRpcFrame {
 }
 
 impl NodeRpcFrame {
-    pub fn request(id: impl Into<serde_json::Value>, method: &str, params: serde_json::Value) -> Self {
+    pub fn request(
+        id: impl Into<serde_json::Value>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Self {
         Self {
             jsonrpc: "2.0".to_string(),
             id: Some(id.into()),
@@ -537,7 +548,15 @@ pub fn validate_run_dispatch_params(
         error_code: "INVALID_PARAMS",
         message: "run.dispatch params must be a JSON object".to_string(),
     })?;
-    for forbidden in ["shell", "command", "cmd", "binary", "executable", "bin", "execPath"] {
+    for forbidden in [
+        "shell",
+        "command",
+        "cmd",
+        "binary",
+        "executable",
+        "bin",
+        "execPath",
+    ] {
         if obj.get(forbidden).is_some_and(|v| !v.is_null()) {
             return Err(EdgeError::ComputeNodeRpc {
                 rpc_code: -32012,
@@ -547,11 +566,12 @@ pub fn validate_run_dispatch_params(
         }
     }
 
-    let mut params = WsRunDispatchParams::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
-        rpc_code: -32602,
-        error_code: "INVALID_PARAMS",
-        message: format!("invalid run.dispatch params: {e}"),
-    })?;
+    let mut params =
+        WsRunDispatchParams::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid run.dispatch params: {e}"),
+        })?;
     params.run_id = params.run_id.trim().to_string();
     if params.run_id.is_empty()
         || params.run_id.len() > 128
@@ -610,13 +630,14 @@ pub fn validate_run_dispatch_params(
     } else {
         params.cwd.trim().to_string()
     };
-    let canonical_cwd = validate_path_in_allowed_roots(&raw_cwd, allowed_roots, true).map_err(
-        |e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32014,
-            error_code: "INVALID_CWD",
-            message: e.to_string(),
-        },
-    )?;
+    let canonical_cwd =
+        validate_path_in_allowed_roots(&raw_cwd, allowed_roots, true).map_err(|e| {
+            EdgeError::ComputeNodeRpc {
+                rpc_code: -32014,
+                error_code: "INVALID_CWD",
+                message: e.to_string(),
+            }
+        })?;
     params.cwd = canonical_cwd.to_string_lossy().to_string();
     Ok(params)
 }
@@ -647,11 +668,12 @@ pub fn validate_local_llm_proxy_params(
         });
     }
 
-    let mut req = LocalLlmProxyRequest::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
-        rpc_code: -32602,
-        error_code: "INVALID_PARAMS",
-        message: format!("invalid local_llm.proxy params: {e}"),
-    })?;
+    let mut req =
+        LocalLlmProxyRequest::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid local_llm.proxy params: {e}"),
+        })?;
     req.method = req.method.to_ascii_uppercase();
     if req.method != "GET" && req.method != "POST" {
         return Err(EdgeError::ComputeNodeRpc {
@@ -1169,16 +1191,22 @@ impl ComputeNodeClient {
         labels.insert("total_mem_mb".into(), hw.total_mem_mb.into());
         labels.insert("runtime_version".into(), hw.runtime_version.into());
         labels.insert("client".into(), "fdbase-edge-rust".into());
-        labels.insert("allowed_roots_count".into(), (allowed_roots_count as u64).into());
+        labels.insert(
+            "allowed_roots_count".into(),
+            (allowed_roots_count as u64).into(),
+        );
 
         let cap_map = build_capabilities_map(caps);
 
         let (installed_agents, local_models) = if caps.local_cli_agents || caps.local_model_bridge {
             let discovery = self.last_discovery.read().await;
             let agents = if caps.local_cli_agents {
-                discovery
-                    .as_ref()
-                    .map(|d| d.installed_agents.iter().map(HeartbeatInstalledAgent::from).collect())
+                discovery.as_ref().map(|d| {
+                    d.installed_agents
+                        .iter()
+                        .map(HeartbeatInstalledAgent::from)
+                        .collect()
+                })
             } else {
                 None
             };
@@ -1348,7 +1376,8 @@ impl ComputeNodeClient {
         }
         // Best-effort offline release within 2s (skip if token was wiped by offboarding)
         if !self.node_token.read().await.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.send_heartbeat("offline")).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), self.send_heartbeat("offline")).await;
         }
     }
 
@@ -1367,7 +1396,10 @@ impl ComputeNodeClient {
     ) -> EdgeResult<WsPermissionResponse> {
         let id_str = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed) + 1);
         let (tx, rx) = oneshot::channel();
-        self.pending_outbound.lock().await.insert(id_str.clone(), tx);
+        self.pending_outbound
+            .lock()
+            .await
+            .insert(id_str.clone(), tx);
 
         let frame = NodeRpcFrame::request(
             serde_json::Value::String(id_str.clone()),
@@ -1402,7 +1434,9 @@ impl ComputeNodeClient {
                 message: err.message,
             });
         }
-        let val = resp.result.unwrap_or_else(|| serde_json::json!({ "approved": false }));
+        let val = resp
+            .result
+            .unwrap_or_else(|| serde_json::json!({ "approved": false }));
         Ok(serde_json::from_value(val)?)
     }
 
@@ -1516,10 +1550,22 @@ impl ComputeNodeClient {
         }
     }
 
-    async fn handle_run_dispatch(&self, params: &serde_json::Value) -> EdgeResult<serde_json::Value> {
+    async fn handle_run_dispatch(
+        &self,
+        params: &serde_json::Value,
+    ) -> EdgeResult<serde_json::Value> {
         let caps = *self.local_capabilities.read().await;
         let roots = self.allowed_roots.read().await.clone();
-        let validated = validate_run_dispatch_params(params, caps, &roots)?;
+        let params_owned = params.clone();
+        let validated = tokio::task::spawn_blocking(move || {
+            validate_run_dispatch_params(&params_owned, caps, &roots)
+        })
+        .await
+        .map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32000,
+            error_code: "INTERNAL_ERROR",
+            message: format!("run.dispatch validation task failed: {e}"),
+        })??;
 
         let Some(handler) = self.dispatch_handler.read().await.clone() else {
             return Err(EdgeError::ComputeNodeRpc {
@@ -1556,7 +1602,9 @@ impl ComputeNodeClient {
                 if let Some(ref tx) = outbound_clone
                     && let Ok(val) = serde_json::to_value(ev)
                 {
-                    let _ = tx.send(NodeRpcFrame::notification(METHOD_RUN_EVENT, val)).await;
+                    let _ = tx
+                        .send(NodeRpcFrame::notification(METHOD_RUN_EVENT, val))
+                        .await;
                 }
             }
         });
@@ -1572,11 +1620,12 @@ impl ComputeNodeClient {
     }
 
     async fn handle_run_cancel(&self, params: &serde_json::Value) -> EdgeResult<serde_json::Value> {
-        let parsed = WsRunCancelParams::deserialize(params).map_err(|e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32602,
-            error_code: "INVALID_PARAMS",
-            message: format!("invalid run.cancel params: {e}"),
-        })?;
+        let parsed =
+            WsRunCancelParams::deserialize(params).map_err(|e| EdgeError::ComputeNodeRpc {
+                rpc_code: -32602,
+                error_code: "INVALID_PARAMS",
+                message: format!("invalid run.cancel params: {e}"),
+            })?;
         let cancelled = if let Some(tok) = self.active_runs.lock().await.remove(&parsed.run_id) {
             tok.cancel();
             true
@@ -1602,17 +1651,22 @@ impl ComputeNodeClient {
         } else {
             self.loopback_client.post(&target_url)
         };
-        builder = builder.timeout(timeout).header("Accept", "application/json");
+        builder = builder
+            .timeout(timeout)
+            .header("Accept", "application/json");
         if req.method == "POST"
             && let Some(body) = req.body
         {
             builder = builder.json(&body);
         }
-        let resp = builder.send().await.map_err(|e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32000,
-            error_code: "LOCAL_LLM_ERROR",
-            message: format!("local_llm.proxy request failed: {e}"),
-        })?;
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| EdgeError::ComputeNodeRpc {
+                rpc_code: -32000,
+                error_code: "LOCAL_LLM_ERROR",
+                message: format!("local_llm.proxy request failed: {e}"),
+            })?;
         if resp.status().is_redirection() {
             return Err(EdgeError::ComputeNodeRpc {
                 rpc_code: -32012,
@@ -1654,16 +1708,16 @@ impl ComputeNodeClient {
     }
 
     async fn enqueue_outbound(&self, frame: NodeRpcFrame) -> EdgeResult<()> {
-        let tx = self
-            .ws_outbound_tx
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| EdgeError::ComputeNodeRpc {
-                rpc_code: -32002,
-                error_code: "WS_NOT_CONNECTED",
-                message: "Reverse WebSocket is not connected".to_string(),
-            })?;
+        let tx =
+            self.ws_outbound_tx
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| EdgeError::ComputeNodeRpc {
+                    rpc_code: -32002,
+                    error_code: "WS_NOT_CONNECTED",
+                    message: "Reverse WebSocket is not connected".to_string(),
+                })?;
         tx.send(frame)
             .await
             .map_err(|_| EdgeError::Ipc("Reverse WS outbound channel closed".into()))
@@ -1703,9 +1757,10 @@ impl ComputeNodeClient {
             );
             req.headers_mut().insert(
                 "User-Agent",
-                concat!("FDBase-Edge-ComputeNode/", env!("CARGO_PKG_VERSION"))
-                    .parse()
-                    .unwrap(),
+                axum::http::HeaderValue::from_static(concat!(
+                    "FDBase-Edge-ComputeNode/",
+                    env!("CARGO_PKG_VERSION")
+                )),
             );
 
             let mut ws_config = WebSocketConfig::default();
@@ -1970,7 +2025,9 @@ impl ComputeNodeClient {
     }
 }
 
-pub fn build_capabilities_map(caps: LocalCapabilities) -> serde_json::Map<String, serde_json::Value> {
+pub fn build_capabilities_map(
+    caps: LocalCapabilities,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut cap_map = serde_json::Map::with_capacity(4);
     let mut tags = Vec::with_capacity(3);
     if caps.local_files {
@@ -1991,7 +2048,9 @@ pub fn build_capabilities_map(caps: LocalCapabilities) -> serde_json::Map<String
 
 pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
     let exp = attempt.saturating_sub(1).min(10);
-    let base = initial_ms.saturating_mul(1u64 << exp).min(max_ms.max(initial_ms));
+    let base = initial_ms
+        .saturating_mul(1u64 << exp)
+        .min(max_ms.max(initial_ms));
     let jitter_span = (base / 5).max(1);
     let offset = rand::thread_rng().gen_range(0..=jitter_span * 2);
     let adjusted = base.saturating_add(offset).saturating_sub(jitter_span);
@@ -2006,7 +2065,10 @@ mod tests {
 
     #[test]
     fn json_rpc_frame_roundtrip_and_slug_normalization() {
-        assert_eq!(normalize_node_slug("My MacBook Pro!!", "desktop"), "my-macbook-pro");
+        assert_eq!(
+            normalize_node_slug("My MacBook Pro!!", "desktop"),
+            "my-macbook-pro"
+        );
         assert_eq!(normalize_node_slug("123__bad", "node"), "bad");
 
         let frame = NodeRpcFrame::request(
@@ -2060,7 +2122,9 @@ mod tests {
                 browser_automation: false,
             })
             .await;
-        client.set_allowed_roots(vec![dir.path().to_path_buf()]).await;
+        client
+            .set_allowed_roots(vec![dir.path().to_path_buf()])
+            .await;
 
         // Rejects dispatch cleanly when no dispatch handler is registered
         let no_handler_resp = client.handle_raw_frame(&dispatch_frame).await.unwrap();
@@ -2141,9 +2205,15 @@ mod tests {
         let payload = client.build_heartbeat_payload("online").await;
         let val = serde_json::to_value(&payload).unwrap();
         let ag = &val["installed_agents"][0];
-        assert!(ag.get("resolved_path").is_none(), "Huma rejects resolved_path");
+        assert!(
+            ag.get("resolved_path").is_none(),
+            "Huma rejects resolved_path"
+        );
         let lm = &val["local_models"][0];
-        assert!(lm.get("model_details").is_none(), "Huma rejects model_details");
+        assert!(
+            lm.get("model_details").is_none(),
+            "Huma rejects model_details"
+        );
     }
 
     #[test]
@@ -2174,7 +2244,9 @@ mod tests {
             "shell": "/bin/sh",
             "cwd": dir.path().to_string_lossy()
         });
-        assert!(validate_run_dispatch_params(&bad_shell, caps, &[dir.path().to_path_buf()]).is_err());
+        assert!(
+            validate_run_dispatch_params(&bad_shell, caps, &[dir.path().to_path_buf()]).is_err()
+        );
 
         // Forbidden env key blocked.
         let bad_env = serde_json::json!({

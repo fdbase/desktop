@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,18 +23,22 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
+use http_body_util::Limited;
 use hyper::server::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::compute_node::{ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug};
+use crate::compute_node::{
+    ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug,
+};
 use crate::credentials::{CredentialStore, atomic_write_private_file, ensure_private_dir};
 use crate::discovery::{
     discover_local_intelligence_with_options, home_dir_fallback, resolve_binary_in_path,
@@ -55,6 +59,16 @@ use crate::watch_folder::{
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MIN_IPC_TOKEN_LEN: usize = 32; // >= 256-bit (32 raw bytes / 64 hex chars / 43 b64url)
+/// Maximum length of the initial stdin JSON handshake line (prevents unbounded heap growth).
+pub const MAX_IPC_HANDSHAKE_BYTES: u64 = 16 * 1024;
+/// Hard ceiling on every local IPC HTTP request body (2 MiB).
+pub const MAX_IPC_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum time allowed for a local IPC client to transmit HTTP/1.1 request headers.
+pub const IPC_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent local IPC connections accepted simultaneously.
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 64;
+/// Maximum HTTP/1.1 read buffer per IPC connection (256 KiB).
+const IPC_HTTP1_MAX_BUF_BYTES: usize = 256 * 1024;
 
 /// First-line JSON handshake read from `stdin` when launched as a desktop sidecar.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -70,14 +84,22 @@ fn default_proto() -> u32 {
 }
 
 impl IpcHandshake {
-    /// Reads and validates the first JSON line from `reader` (typically locked `stdin`).
+    /// Reads and validates the first JSON line from `reader` (typically locked `stdin`),
+    /// enforcing a strict `MAX_IPC_HANDSHAKE_BYTES` ceiling and zeroizing the raw line buffer.
     pub fn read_from_reader<R: BufRead>(reader: &mut R) -> EdgeResult<Self> {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        use std::io::Read;
+        let mut line = Zeroizing::new(String::new());
+        let mut limited = reader.take(MAX_IPC_HANDSHAKE_BYTES + 1);
+        let n = limited.read_line(&mut line)?;
         if n == 0 {
             return Err(EdgeError::Ipc(
                 "stdin closed before IPC handshake line was received".to_string(),
             ));
+        }
+        if (n as u64) > MAX_IPC_HANDSHAKE_BYTES {
+            return Err(EdgeError::Ipc(format!(
+                "IPC handshake line exceeded {MAX_IPC_HANDSHAKE_BYTES} byte ceiling"
+            )));
         }
         let hs: Self = serde_json::from_str(line.trim())
             .map_err(|e| EdgeError::Ipc(format!("invalid IPC handshake JSON: {e}")))?;
@@ -108,14 +130,15 @@ impl IpcHandshake {
     }
 }
 
-/// Constant-time token verification (`subtle::ConstantTimeEq`).
+/// Constant-time token verification (`SHA-256` digest + `subtle::ConstantTimeEq`)
+/// eliminating both byte-comparison and token-length timing oracles.
 pub fn verify_ipc_token_ct(expected: &str, provided: &str) -> bool {
-    let a = expected.as_bytes();
-    let b = provided.as_bytes();
-    if a.len() != b.len() || a.is_empty() {
+    if expected.is_empty() || provided.is_empty() {
         return false;
     }
-    bool::from(a.ct_eq(b))
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let provided_hash = Sha256::digest(provided.as_bytes());
+    bool::from(expected_hash.as_slice().ct_eq(provided_hash.as_slice()))
 }
 
 /// Event pushed over `/v1/events` SSE stream to desktop clients.
@@ -414,12 +437,38 @@ impl IpcAppState {
         }
     }
 
+    pub async fn persist_servers_async(&self, servers: Vec<ServerProfile>) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut text) = serde_json::to_string_pretty(&servers) {
+                text.push('\n');
+                let _ = atomic_write_private_file(&dir.join("servers.json"), text.as_bytes());
+            }
+        })
+        .await;
+    }
+
     pub fn persist_bindings_sync(&self, bindings: &HashMap<String, StoredNodeBinding>) {
         let Some(ref dir) = self.data_dir else { return };
         if let Ok(mut text) = serde_json::to_string_pretty(bindings) {
             text.push('\n');
             let _ = atomic_write_private_file(&dir.join("node-bindings.json"), text.as_bytes());
         }
+    }
+
+    pub async fn persist_bindings_async(&self, bindings: HashMap<String, StoredNodeBinding>) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut text) = serde_json::to_string_pretty(&bindings) {
+                text.push('\n');
+                let _ = atomic_write_private_file(&dir.join("node-bindings.json"), text.as_bytes());
+            }
+        })
+        .await;
     }
 }
 
@@ -441,10 +490,7 @@ pub fn load_persisted_bindings(data_dir: &std::path::Path) -> HashMap<String, St
 
 /// Builds the authenticated `axum::Router` for local IPC, optionally nesting an external
 /// `/v1/audio/*` router (supplied exclusively by `fdbase-edge` so `edge-core` stays audio-free).
-pub fn build_ipc_router(
-    state: Arc<IpcAppState>,
-    audio_router: Option<Router>,
-) -> Router {
+pub fn build_ipc_router(state: Arc<IpcAppState>, audio_router: Option<Router>) -> Router {
     let mut v1 = Router::new()
         .route("/shutdown", post(handle_shutdown))
         .route("/servers", get(handle_list_servers).post(handle_add_server))
@@ -494,6 +540,29 @@ pub fn build_ipc_router(
         .route("/health", get(handle_health))
         .with_state(state)
         .nest("/v1", protected_v1)
+        .layer(DefaultBodyLimit::max(MAX_IPC_BODY_BYTES))
+        .layer(middleware::from_fn(ipc_body_limit_middleware))
+}
+
+async fn ipc_body_limit_middleware(req: Request, next: Next) -> Response {
+    if let Some(len) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && len > MAX_IPC_BODY_BYTES
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "payload_too_large",
+                "message": format!("IPC request body exceeds {MAX_IPC_BODY_BYTES} byte limit")
+            })),
+        )
+            .into_response();
+    }
+    let req = req.map(|body| axum::body::Body::new(Limited::new(body, MAX_IPC_BODY_BYTES)));
+    next.run(req).await
 }
 
 async fn ipc_auth_middleware(
@@ -517,7 +586,9 @@ async fn ipc_auth_middleware(
 
 fn extract_ipc_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer "))
+        && let Some(token) = val
+            .strip_prefix("Bearer ")
+            .or_else(|| val.strip_prefix("bearer "))
     {
         return Some(token.trim());
     }
@@ -561,8 +632,16 @@ async fn handle_add_server(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut has_token = false;
-    if let Some(tok) = req.api_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Err(err) = state.credentials.set_secret(&format!("server:{id}:token"), tok) {
+    if let Some(tok) = req
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(err) = state
+            .credentials
+            .set_secret(&format!("server:{id}:token"), tok)
+        {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": err.to_string() })),
@@ -587,7 +666,7 @@ async fn handle_add_server(
         has_token,
         created_at: Utc::now().to_rfc3339(),
     };
-    {
+    let snapshot = {
         let mut servers = state.servers.write().await;
         if let Some(existing) = servers.iter_mut().find(|s| s.id == id) {
             let created = existing.created_at.clone();
@@ -598,8 +677,9 @@ async fn handle_add_server(
         } else {
             servers.push(profile.clone());
         }
-        state.persist_servers_sync(&servers);
-    }
+        servers.clone()
+    };
+    state.persist_servers_async(snapshot).await;
     (StatusCode::CREATED, Json(profile)).into_response()
 }
 
@@ -607,21 +687,26 @@ async fn handle_delete_server(
     State(state): State<Arc<IpcAppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut servers = state.servers.write().await;
-    let before = servers.len();
-    servers.retain(|s| s.id != id);
-    let deleted = servers.len() != before;
-    if deleted {
-        state.persist_servers_sync(&servers);
+    let (deleted, servers_snap) = {
+        let mut servers = state.servers.write().await;
+        let before = servers.len();
+        servers.retain(|s| s.id != id);
+        let deleted = servers.len() != before;
+        (deleted, deleted.then(|| servers.clone()))
+    };
+    if let Some(snap) = servers_snap {
+        state.persist_servers_async(snap).await;
     }
-    drop(servers);
-    let _ = state.credentials.delete_secret(&format!("server:{id}:token"));
+    let _ = state
+        .credentials
+        .delete_secret(&format!("server:{id}:token"));
     let _ = state.credentials.delete_secret(&format!("node:{id}:token"));
-    {
+    let bindings_snap = {
         let mut bindings = state.node_bindings.write().await;
-        if bindings.remove(&id).is_some() {
-            state.persist_bindings_sync(&bindings);
-        }
+        bindings.remove(&id).map(|_| bindings.clone())
+    };
+    if let Some(snap) = bindings_snap {
+        state.persist_bindings_async(snap).await;
     }
     Json(serde_json::json!({ "deleted": deleted }))
 }
@@ -708,11 +793,12 @@ async fn handle_node_bind(
         pinned_cert_spki_sha256: resolved_pin,
         bound_at: Utc::now().to_rfc3339(),
     };
-    {
+    let bindings_snap = {
         let mut bindings = state.node_bindings.write().await;
         bindings.insert(server_id.clone(), binding);
-        state.persist_bindings_sync(&bindings);
-    }
+        bindings.clone()
+    };
+    state.persist_bindings_async(bindings_snap).await;
     let ws_state = match state.compute_node.read().await.as_ref() {
         Some(n) => n.status_snapshot().await.ws_state,
         None => "disconnected".to_string(),
@@ -897,7 +983,11 @@ async fn handle_set_allowed_roots(
     State(state): State<Arc<IpcAppState>>,
     Json(req): Json<SetAllowedRootsRequest>,
 ) -> Response {
-    match state.task_executor.set_allowed_roots(&req.allowed_roots).await {
+    match state
+        .task_executor
+        .set_allowed_roots(&req.allowed_roots)
+        .await
+    {
         Ok(roots) => {
             if let Some(node) = state.compute_node.read().await.as_ref() {
                 let paths = state.task_executor.get_allowed_roots().await;
@@ -1048,11 +1138,16 @@ fn companion_target_paths() -> Vec<(&'static str, &'static str, Option<PathBuf>)
                 }
             }),
         ),
-        ("cursor", "Cursor", home.as_ref().map(|h| h.join(".cursor/mcp.json"))),
+        (
+            "cursor",
+            "Cursor",
+            home.as_ref().map(|h| h.join(".cursor/mcp.json")),
+        ),
         (
             "windsurf",
             "Windsurf",
-            home.as_ref().map(|h| h.join(".codeium/windsurf/mcp_config.json")),
+            home.as_ref()
+                .map(|h| h.join(".codeium/windsurf/mcp_config.json")),
         ),
     ]
 }
@@ -1108,11 +1203,18 @@ async fn handle_companion_status(
         .or_else(|| servers.first())
         .cloned();
     drop(servers);
-    let targets = inspect_companion_targets();
+    let (targets, fdbase_binary_found) = tokio::task::spawn_blocking(|| {
+        (
+            inspect_companion_targets(),
+            resolve_binary_in_path("fdbase").is_some(),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false));
     Json(CompanionStatusResponse {
         active_server_url: srv.as_ref().map(|s| s.url.clone()),
         active_server_name: srv.as_ref().map(|s| s.name.clone()),
-        fdbase_binary_found: resolve_binary_in_path("fdbase").is_some(),
+        fdbase_binary_found,
         targets,
     })
 }
@@ -1131,65 +1233,86 @@ async fn handle_companion_sync(
     drop(servers);
 
     let Some(srv) = srv else {
+        let targets = tokio::task::spawn_blocking(inspect_companion_targets)
+            .await
+            .unwrap_or_default();
         return Json(serde_json::json!({
             "ok": false,
-            "targets": inspect_companion_targets(),
+            "targets": targets,
             "errors": ["No active server registered"]
         }));
     };
 
     let wanted = req.targets.unwrap_or_default();
-    let mut errors = Vec::new();
-    for (id, _name, path_opt) in companion_target_paths() {
-        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
-            continue;
-        }
-        let Some(cfg_path) = path_opt else { continue };
-        if !cfg_path.exists() && !cfg_path.parent().is_some_and(|d| d.exists()) {
-            continue;
-        }
-        let mut root: serde_json::Value = std::fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !root.is_object() {
-            root = serde_json::json!({});
-        }
-        let bak_path = cfg_path.with_extension("json.fdbase.bak");
-        if cfg_path.exists() && !bak_path.exists() {
-            let _ = std::fs::copy(&cfg_path, &bak_path);
-        }
-        let mut env_obj = serde_json::json!({ "FDBASE_SERVER_URL": srv.url });
-        if let Some(ref pat) = req.pat_token
-            && !pat.trim().is_empty()
-        {
-            env_obj["FDBASE_API_TOKEN"] = serde_json::Value::String(pat.trim().to_string());
-        }
-        let mcp_servers = root
-            .as_object_mut()
-            .unwrap()
-            .entry("mcpServers")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(obj) = mcp_servers.as_object_mut() {
-            obj.insert(
-                "fdbase".to_string(),
-                serde_json::json!({
-                    "command": "fdbase",
-                    "args": ["mcp", "serve"],
-                    "env": env_obj,
-                }),
-            );
-        }
-        if let Ok(mut text) = serde_json::to_string_pretty(&root) {
-            text.push('\n');
-            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
-                errors.push(format!("{id}: {err}"));
+    let pat_token = req.pat_token.map(Zeroizing::new);
+    let srv_url = srv.url;
+    let (errors, targets) = tokio::task::spawn_blocking(move || {
+        let mut errors = Vec::new();
+        for (id, _name, path_opt) in companion_target_paths() {
+            if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+                continue;
+            }
+            let Some(cfg_path) = path_opt else { continue };
+            if !cfg_path.exists() && !cfg_path.parent().is_some_and(|d| d.exists()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+                && meta.file_type().is_symlink()
+            {
+                errors.push(format!("{id}: refusing to modify symlink config path"));
+                continue;
+            }
+            let raw_existing = std::fs::read(&cfg_path).ok();
+            let mut root: serde_json::Value = raw_existing
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            if !root.is_object() {
+                root = serde_json::json!({});
+            }
+            let bak_path = cfg_path.with_extension("json.fdbase.bak");
+            if let Some(ref orig_bytes) = raw_existing
+                && !bak_path.exists()
+            {
+                let _ = atomic_write_private_file(&bak_path, orig_bytes);
+            }
+            let mut env_obj = serde_json::json!({ "FDBASE_SERVER_URL": srv_url });
+            if let Some(ref pat) = pat_token
+                && !pat.trim().is_empty()
+            {
+                env_obj["FDBASE_API_TOKEN"] = serde_json::Value::String(pat.trim().to_string());
+            }
+            if let Some(root_obj) = root.as_object_mut() {
+                let mcp_servers = root_obj
+                    .entry("mcpServers")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(obj) = mcp_servers.as_object_mut() {
+                    obj.insert(
+                        "fdbase".to_string(),
+                        serde_json::json!({
+                            "command": "fdbase",
+                            "args": ["mcp", "serve"],
+                            "env": env_obj,
+                        }),
+                    );
+                }
+            }
+            if let Ok(mut text) = serde_json::to_string_pretty(&root) {
+                text.push('\n');
+                if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                    errors.push(format!("{id}: {err}"));
+                }
             }
         }
-    }
+        (errors, inspect_companion_targets())
+    })
+    .await
+    .unwrap_or_else(|e| (vec![format!("companion sync task failed: {e}")], Vec::new()));
+
     Json(serde_json::json!({
         "ok": errors.is_empty(),
-        "targets": inspect_companion_targets(),
+        "targets": targets,
         "errors": errors,
     }))
 }
@@ -1198,34 +1321,51 @@ async fn handle_companion_unsync(
     Json(req): Json<Option<CompanionSyncRequest>>,
 ) -> impl IntoResponse {
     let wanted = req.and_then(|r| r.targets).unwrap_or_default();
-    let mut errors = Vec::new();
-    for (id, _name, path_opt) in companion_target_paths() {
-        if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
-            continue;
-        }
-        let Some(cfg_path) = path_opt else { continue };
-        if !cfg_path.exists() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
-            continue;
-        };
-        let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        if let Some(obj) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut())
-            && obj.remove("fdbase").is_some()
-            && let Ok(mut text) = serde_json::to_string_pretty(&root)
-        {
-            text.push('\n');
-            if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
-                errors.push(format!("{id}: {err}"));
+    let (errors, targets) = tokio::task::spawn_blocking(move || {
+        let mut errors = Vec::new();
+        for (id, _name, path_opt) in companion_target_paths() {
+            if !wanted.is_empty() && !wanted.iter().any(|w| w == id) {
+                continue;
+            }
+            let Some(cfg_path) = path_opt else { continue };
+            if !cfg_path.exists() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+                && meta.file_type().is_symlink()
+            {
+                errors.push(format!("{id}: refusing to modify symlink config path"));
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+                continue;
+            };
+            let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(obj) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut())
+                && obj.remove("fdbase").is_some()
+                && let Ok(mut text) = serde_json::to_string_pretty(&root)
+            {
+                text.push('\n');
+                if let Err(err) = atomic_write_private_file(&cfg_path, text.as_bytes()) {
+                    errors.push(format!("{id}: {err}"));
+                }
             }
         }
-    }
+        (errors, inspect_companion_targets())
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            vec![format!("companion unsync task failed: {e}")],
+            Vec::new(),
+        )
+    });
+
     Json(serde_json::json!({
         "ok": errors.is_empty(),
-        "targets": inspect_companion_targets(),
+        "targets": targets,
         "errors": errors,
     }))
 }
@@ -1446,7 +1586,13 @@ async fn handle_events_sse(
                 let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
                 Some(Ok(Event::default().event(ev.kind).data(data)))
             }
-            Err(_) => None,
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
+                warn!(
+                    skipped,
+                    "IPC SSE subscriber lagged; dropped older events cleanly"
+                );
+                None
+            }
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
@@ -1477,6 +1623,34 @@ pub fn resolve_default_unix_socket_path(data_dir: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("/tmp/fdbase-ipc-{uid}/{}.sock", &hash[..16]))
 }
 
+/// Process-wide mutex serializing temporary `umask(0o077)` during Unix socket creation so
+/// sockets are created atomically with zero group/other permissions (zero TOCTOU window before
+/// `chmod 0600`) while keeping owner `+x` intact for any concurrent `mkdir` on other threads.
+#[cfg(unix)]
+static UDS_UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+struct UmaskGuard {
+    prev: libc::mode_t,
+}
+
+#[cfg(unix)]
+impl UmaskGuard {
+    fn set_owner_only() -> Self {
+        let prev = unsafe { libc::umask(0o077) };
+        Self { prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::umask(self.prev);
+        }
+    }
+}
+
 /// Serves the `axum::Router` over a Unix Domain Socket (`0700` dir, `0600` socket, peer UID check)
 /// until `shutdown` is cancelled.
 #[cfg(unix)]
@@ -1504,47 +1678,69 @@ where
     use tokio::net::UnixListener;
 
     let expected_uid = unsafe { libc::geteuid() };
-    if let Some(parent) = socket_path.parent() {
-        // Distinguish shared sticky root-owned temp dirs (e.g. /tmp -> /private/tmp on macOS)
-        // from dedicated private IPC directories (e.g. /tmp/fdbase-ipc-<uid> or <data_dir>/ipc).
-        let is_sticky_system_tmp = std::fs::metadata(parent)
-            .map(|m| {
-                m.is_dir()
-                    && m.uid() == 0
-                    && (m.permissions().mode() & 0o1000) != 0
-                    && (parent == std::path::Path::new("/tmp")
-                        || parent == std::path::Path::new("/private/tmp"))
-            })
-            .unwrap_or(false);
-        if !is_sticky_system_tmp {
-            ensure_private_dir(parent)?;
-            let pmeta = std::fs::symlink_metadata(parent)?;
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() || pmeta.uid() != expected_uid {
-                return Err(EdgeError::Ipc(format!(
-                    "refusing to bind IPC socket in untrusted directory '{}'",
-                    parent.display()
-                )));
+    let bind_path = socket_path.clone();
+    let listener =
+        tokio::task::spawn_blocking(move || -> EdgeResult<std::os::unix::net::UnixListener> {
+            if let Some(parent) = bind_path.parent() {
+                // Distinguish shared sticky root-owned temp dirs (e.g. /tmp -> /private/tmp on macOS)
+                // from dedicated private IPC directories (e.g. /tmp/fdbase-ipc-<uid> or <data_dir>/ipc).
+                let is_sticky_system_tmp = std::fs::metadata(parent)
+                    .map(|m| {
+                        m.is_dir()
+                            && m.uid() == 0
+                            && (m.permissions().mode() & 0o1000) != 0
+                            && (parent == std::path::Path::new("/tmp")
+                                || parent == std::path::Path::new("/private/tmp"))
+                    })
+                    .unwrap_or(false);
+                if !is_sticky_system_tmp {
+                    ensure_private_dir(parent)?;
+                    let pmeta = std::fs::symlink_metadata(parent)?;
+                    if pmeta.file_type().is_symlink()
+                        || !pmeta.is_dir()
+                        || pmeta.uid() != expected_uid
+                    {
+                        return Err(EdgeError::Ipc(format!(
+                            "refusing to bind IPC socket in untrusted directory '{}'",
+                            parent.display()
+                        )));
+                    }
+                }
             }
-        }
-    }
-    if let Ok(smeta) = std::fs::symlink_metadata(&socket_path) {
-        if smeta.file_type().is_symlink() {
-            return Err(EdgeError::Ipc(format!(
-                "refusing to unlink symlink at IPC socket path '{}'",
-                socket_path.display()
-            )));
-        }
-        if smeta.file_type().is_socket() || smeta.is_file() {
-            std::fs::remove_file(&socket_path)?;
-        }
-    }
+            if let Ok(smeta) = std::fs::symlink_metadata(&bind_path) {
+                if smeta.file_type().is_symlink() {
+                    return Err(EdgeError::Ipc(format!(
+                        "refusing to unlink symlink at IPC socket path '{}'",
+                        bind_path.display()
+                    )));
+                }
+                if smeta.file_type().is_socket() || smeta.is_file() {
+                    std::fs::remove_file(&bind_path)?;
+                }
+            }
 
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-    info!(path = %socket_path.display(), uid = expected_uid, "UDS IPC server listening (0600)");
+            // Bind under serialized umask(0o077) so the socket inode is created atomically with
+            // zero group/other access bits, then tighten to strict 0600 immediately before accept().
+            let std_listener = {
+                let _lock = UDS_UMASK_LOCK
+                    .lock()
+                    .map_err(|_| EdgeError::Ipc("UDS umask mutex poisoned".to_string()))?;
+                let _umask = UmaskGuard::set_owner_only();
+                std::os::unix::net::UnixListener::bind(&bind_path)?
+            };
+            std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600))?;
+            std_listener.set_nonblocking(true)?;
+            Ok(std_listener)
+        })
+        .await
+        .map_err(|e| EdgeError::Ipc(format!("UDS bind task failed: {e}")))??;
+
+    let listener = UnixListener::from_std(listener)?;
+    info!(path = %socket_path.display(), uid = expected_uid, "UDS IPC server listening (atomic 0600)");
     on_ready();
 
     let token = shutdown.token();
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     loop {
         tokio::select! {
             _ = token.cancelled() => break,
@@ -1569,19 +1765,36 @@ where
                     }
                 }
 
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    warn!(max = MAX_CONCURRENT_IPC_CONNS, "IPC connection limit reached; dropping UDS connection");
+                    continue;
+                };
+
                 let svc = TowerToHyperService::new(router.clone());
+                let conn_shutdown = token.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let io = TokioIo::new(stream);
-                    let _ = http1::Builder::new()
+                    let conn = http1::Builder::new()
                         .keep_alive(true)
-                        .serve_connection(io, svc)
-                        .await;
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(IPC_HEADER_READ_TIMEOUT)
+                        .max_buf_size(IPC_HTTP1_MAX_BUF_BYTES)
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_shutdown.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_millis(200), conn).await;
+                        }
+                    }
                 });
             }
         }
     }
 
-    let _ = std::fs::remove_file(&socket_path);
+    let _ = tokio::fs::remove_file(&socket_path).await;
     Ok(())
 }
 
@@ -1613,6 +1826,7 @@ where
     let mut is_first = true;
     let mut ready_cb = Some(on_ready);
     let token = shutdown.token();
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     info!(%pipe_name, "Windows Named Pipe IPC server listening");
 
     loop {
@@ -1635,13 +1849,29 @@ where
                     warn!(%err, "Named Pipe connect failed");
                     continue;
                 }
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    warn!(max = MAX_CONCURRENT_IPC_CONNS, "IPC connection limit reached; dropping Named Pipe connection");
+                    continue;
+                };
                 let svc = TowerToHyperService::new(router.clone());
+                let conn_shutdown = token.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let io = TokioIo::new(server);
-                    let _ = http1::Builder::new()
+                    let conn = http1::Builder::new()
                         .keep_alive(true)
-                        .serve_connection(io, svc)
-                        .await;
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(IPC_HEADER_READ_TIMEOUT)
+                        .max_buf_size(IPC_HTTP1_MAX_BUF_BYTES)
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_shutdown.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_millis(200), conn).await;
+                        }
+                    }
                 });
             }
         }
@@ -1672,7 +1902,13 @@ fn create_pipe_with_owner_dacl(
         }
 
         let mut needed: u32 = 0;
-        let _ = GetTokenInformation(token_handle, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        let _ = GetTokenInformation(
+            token_handle,
+            TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
         let mut buf = vec![0u8; needed as usize];
         let ok = GetTokenInformation(
             token_handle,
@@ -1683,7 +1919,9 @@ fn create_pipe_with_owner_dacl(
         );
         CloseHandle(token_handle);
         if ok == 0 {
-            return Err(EdgeError::Ipc("GetTokenInformation(TokenUser) failed".into()));
+            return Err(EdgeError::Ipc(
+                "GetTokenInformation(TokenUser) failed".into(),
+            ));
         }
 
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
@@ -1720,7 +1958,10 @@ fn create_pipe_with_owner_dacl(
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        let created = opts.create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast());
+        let created = opts.create_with_security_attributes_raw(
+            pipe_name,
+            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+        );
         LocalFree(sd);
         created.map_err(EdgeError::Io)
     }
@@ -1787,6 +2028,96 @@ mod tests {
         // Short token must be rejected
         let mut short = Cursor::new(r#"{"token":"short","app_version":"0.3.0"}"#);
         assert!(IpcHandshake::read_from_reader(&mut short).is_err());
+
+        // Oversized handshake line (> 16 KiB) must be rejected without unbounded allocation
+        let oversized = format!(
+            "{{\"token\":\"{}\",\"app_version\":\"0.3.0\"}}",
+            "a".repeat((MAX_IPC_HANDSHAKE_BYTES as usize) + 128)
+        );
+        let mut huge_cursor = Cursor::new(oversized);
+        assert!(IpcHandshake::read_from_reader(&mut huge_cursor).is_err());
+
+        // Constant-time verification rejects empty, shorter, longer, and mismatched tokens
+        assert!(!verify_ipc_token_ct("", ""));
+        assert!(!verify_ipc_token_ct(&token, ""));
+        assert!(!verify_ipc_token_ct(&token, &token[..32]));
+        assert!(!verify_ipc_token_ct(&token, &format!("{token}x")));
+    }
+
+    #[tokio::test]
+    async fn ipc_router_enforces_body_size_limit_and_bounded_sse_lag() {
+        let dir = tempdir().unwrap();
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
+        let exec = LocalTaskExecutor::new(&[], 2, None).unwrap();
+        let watch = WatchFolderManager::open(dir.path(), Arc::new(NoopUploader)).unwrap();
+        let (events_tx, _) = broadcast::channel(8);
+        let shutdown = ShutdownController::default();
+        let token = "c".repeat(64);
+
+        let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.path().to_path_buf()),
+            ipc_token: Zeroizing::new(token.clone()),
+            app_version: "0.3.0".to_string(),
+            shutdown,
+            credentials: creds,
+            task_executor: exec,
+            watch_manager: watch,
+            compute_node: RwLock::new(None),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
+            events_tx: events_tx.clone(),
+        });
+        let app = build_ipc_router(state.clone(), None);
+
+        // 1. Oversized Content-Length header rejected immediately with 413 PAYLOAD_TOO_LARGE
+        let over_cl = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/servers")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .header("Content-Length", (MAX_IPC_BODY_BYTES + 1).to_string())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_cl.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Oversized actual body (without Content-Length header) rejected with 413 PAYLOAD_TOO_LARGE
+        let huge_body = vec![b' '; MAX_IPC_BODY_BYTES + 64];
+        let over_body = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/servers")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(huge_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_body.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Slow SSE subscriber lags cleanly without blocking producers or OOMing
+        let mut rx = state.events_tx.subscribe();
+        for i in 0..32u64 {
+            state.emit_event("burst", serde_json::json!({ "seq": i }));
+        }
+        assert!(matches!(
+            rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        // Subsequent events still arrive cleanly after lag
+        let next = rx.recv().await.unwrap();
+        assert_eq!(next.kind, "burst");
     }
 
     #[tokio::test]
@@ -1937,8 +2268,8 @@ mod tests {
         let allowed_dir = dir.path().join("workspace");
         std::fs::create_dir_all(&allowed_dir).unwrap();
         let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
-        let exec = LocalTaskExecutor::new(&[allowed_dir.to_string_lossy().to_string()], 2, None)
-            .unwrap();
+        let exec =
+            LocalTaskExecutor::new(&[allowed_dir.to_string_lossy().to_string()], 2, None).unwrap();
         let watch = WatchFolderManager::open(dir.path(), Arc::new(NoopUploader)).unwrap();
         let (events_tx, _) = broadcast::channel(16);
         let shutdown = ShutdownController::default();

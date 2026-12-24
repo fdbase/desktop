@@ -35,6 +35,7 @@ pub struct MeetingAudioSpool {
     base_dir: PathBuf,
     max_recording_bytes: u64,
     max_total_bytes: u64,
+    lock: std::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,7 @@ impl MeetingAudioSpool {
             base_dir,
             max_recording_bytes: per_rec,
             max_total_bytes: max_total_bytes.max(per_rec),
+            lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -144,6 +146,10 @@ impl MeetingAudioSpool {
                 self.max_recording_bytes
             )));
         }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| AudioError::Spool("audio spool mutex poisoned".into()))?;
         let current_total = self.total_spooled_bytes();
         if current_total.saturating_add(bytes.len() as u64) > self.max_total_bytes {
             return Err(AudioError::Spool(format!(
@@ -176,7 +182,10 @@ impl MeetingAudioSpool {
 
         write_private_atomic(&audio_path, bytes)?;
         let meta_json = serde_json::to_string_pretty(&entry)?;
-        write_private_atomic(&meta_path, meta_json.as_bytes())?;
+        if let Err(err) = write_private_atomic(&meta_path, meta_json.as_bytes()) {
+            let _ = fs::remove_file(&audio_path);
+            return Err(err);
+        }
         Ok(entry)
     }
 
@@ -252,7 +261,12 @@ impl MeetingAudioSpool {
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {
-    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match base.as_str() {
         "audio/wav" | "audio/wave" | "audio/x-wav" => ".wav",
         "audio/flac" | "audio/x-flac" => ".flac",
@@ -263,10 +277,10 @@ fn extension_for_mime(mime: &str) -> &'static str {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> AudioResult<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> AudioResult<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -277,7 +291,17 @@ fn ensure_private_dir(dir: &Path) -> AudioResult<()> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(dir)?;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                let meta = fs::symlink_metadata(dir)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AudioError::Spool(format!(
+                        "spool directory '{}' failed non-symlink verification",
+                        dir.display()
+                    )));
+                }
             }
             Err(e) => return Err(AudioError::Io(e)),
         }
@@ -293,22 +317,35 @@ fn ensure_private_dir(dir: &Path) -> AudioResult<()> {
 fn write_private_atomic(target: &Path, bytes: &[u8]) -> AudioResult<()> {
     use std::io::Write;
     let tmp = target.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, target)?;
+        #[cfg(unix)]
+        if let Some(parent) = target.parent()
+            && let Ok(dir_fd) = fs::File::open(parent)
+        {
+            let _ = dir_fd.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(AudioError::Io(err));
     }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    drop(f);
-    fs::rename(&tmp, target)?;
     Ok(())
 }

@@ -31,13 +31,13 @@ use edge_audio::{AudioEngine, StartCaptureRequest};
 use edge_core::compute_node::LocalCapabilities;
 use edge_core::credentials::HybridCredentialStore;
 use edge_core::discovery::default_edge_data_dir;
+#[cfg(unix)]
+use edge_core::ipc::resolve_default_unix_socket_path;
 use edge_core::ipc::{
     EdgeEvent, IPC_PROTOCOL_VERSION, IpcAppState, IpcEndpoint, IpcHandshake,
     ServerBackedWatchUploader, build_ipc_router, load_persisted_bindings, load_persisted_servers,
     serve_ipc_with_ready,
 };
-#[cfg(unix)]
-use edge_core::ipc::resolve_default_unix_socket_path;
 use edge_core::lifecycle::ShutdownController;
 use edge_core::task_executor::LocalTaskExecutor;
 use edge_core::tls::ensure_ring_crypto_provider;
@@ -80,11 +80,16 @@ fn build_audio_router(audio: Arc<AudioEngine>) -> Router {
 }
 
 async fn handle_audio_devices(State(audio): State<Arc<AudioEngine>>) -> Response {
-    match audio.list_devices() {
-        Ok(devices) => Json(serde_json::json!({ "devices": devices })).into_response(),
-        Err(err) => (
+    match tokio::task::spawn_blocking(move || audio.list_devices()).await {
+        Ok(Ok(devices)) => Json(serde_json::json!({ "devices": devices })).into_response(),
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("audio devices task failed: {err}") })),
         )
             .into_response(),
     }
@@ -123,11 +128,16 @@ async fn handle_audio_spool_list(
     State(audio): State<Arc<AudioEngine>>,
     AxumPath(server_id): AxumPath<String>,
 ) -> Response {
-    match audio.spool().list(&server_id) {
-        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
-        Err(err) => (
+    match tokio::task::spawn_blocking(move || audio.spool().list(&server_id)).await {
+        Ok(Ok(entries)) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("audio spool list task failed: {err}") })),
         )
             .into_response(),
     }
@@ -137,11 +147,16 @@ async fn handle_audio_spool_delete(
     State(audio): State<Arc<AudioEngine>>,
     AxumPath((server_id, id)): AxumPath<(String, String)>,
 ) -> Response {
-    match audio.spool().delete(&server_id, &id) {
-        Ok(deleted) => Json(serde_json::json!({ "deleted": deleted })).into_response(),
-        Err(err) => (
+    match tokio::task::spawn_blocking(move || audio.spool().delete(&server_id, &id)).await {
+        Ok(Ok(deleted)) => Json(serde_json::json!({ "deleted": deleted })).into_response(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("audio spool delete task failed: {err}") })),
         )
             .into_response(),
     }
@@ -327,7 +342,10 @@ mod tests {
 
     struct NoopUploader;
     impl WatchUploader for NoopUploader {
-        fn upload<'a>(&'a self, _payload: UploadPayload) -> BoxFuture<'a, edge_core::EdgeResult<()>> {
+        fn upload<'a>(
+            &'a self,
+            _payload: UploadPayload,
+        ) -> BoxFuture<'a, edge_core::EdgeResult<()>> {
             Box::pin(async { Ok(()) })
         }
     }

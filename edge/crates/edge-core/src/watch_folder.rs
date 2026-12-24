@@ -27,7 +27,9 @@ use uuid::Uuid;
 
 use crate::credentials::{atomic_write_private_file, ensure_private_dir};
 use crate::error::{EdgeError, EdgeResult};
-use crate::task_executor::{assert_no_traversal_or_control_chars, is_path_within_root, is_sensitive_path_segment};
+use crate::task_executor::{
+    assert_no_traversal_or_control_chars, is_path_within_root, is_sensitive_path_segment,
+};
 
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 800;
 pub const DEFAULT_MAX_WATCH_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
@@ -112,8 +114,7 @@ const HARD_IGNORED_SUFFIXES: &[&str] = &[
 
 #[inline]
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 #[inline]
@@ -258,7 +259,10 @@ pub async fn fingerprint_file_streaming_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> EdgeResult<FileContentFingerprint> {
-    let std_file = open_regular_file_nofollow(path)?;
+    let open_path = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || open_regular_file_nofollow(&open_path))
+        .await
+        .map_err(|e| EdgeError::WatchFolder(format!("file open task failed: {e}")))??;
     let mut file = tokio::fs::File::from_std(std_file);
     let max_size = CDC_MAX_SIZE as usize;
     let mut buf = vec![0u8; max_size * 2];
@@ -295,9 +299,13 @@ pub async fn fingerprint_file_streaming_bounded(
         let mut start = 0usize;
         while (filled - start) >= max_size || (eof && start < filled) {
             let avail = filled - start;
-            let (_, cut_len) =
-                FastCDC::new(&buf[start..filled], CDC_MIN_SIZE, CDC_AVG_SIZE, CDC_MAX_SIZE)
-                    .cut(0, avail);
+            let (_, cut_len) = FastCDC::new(
+                &buf[start..filled],
+                CDC_MIN_SIZE,
+                CDC_AVG_SIZE,
+                CDC_MAX_SIZE,
+            )
+            .cut(0, avail);
             let len = if cut_len == 0 { avail } else { cut_len };
             let slice = &buf[start..start + len];
             whole_hasher.update(slice);
@@ -544,7 +552,11 @@ pub struct SpaceVfsUploader {
 }
 
 impl SpaceVfsUploader {
-    pub fn new(client: reqwest::Client, server_origin: String, bearer_token: Option<String>) -> Self {
+    pub fn new(
+        client: reqwest::Client,
+        server_origin: String,
+        bearer_token: Option<String>,
+    ) -> Self {
         Self {
             client,
             server_origin: server_origin.trim_end_matches('/').to_string(),
@@ -566,7 +578,10 @@ impl SpaceVfsUploader {
         mime_type: &str,
         blake3_hex: &str,
     ) -> EdgeResult<(String, usize)> {
-        let init_url = format!("{}/api/v1/spaces/{space_slug}/uploads/init", self.server_origin);
+        let init_url = format!(
+            "{}/api/v1/spaces/{space_slug}/uploads/init",
+            self.server_origin
+        );
         let mut req = self
             .client
             .post(&init_url)
@@ -589,9 +604,10 @@ impl SpaceVfsUploader {
                 init_resp.status()
             )));
         }
-        let init_json: serde_json::Value = init_resp
-            .json()
+        let init_raw = crate::compute_node::read_reqwest_body_bounded(init_resp, 256 * 1024)
             .await
+            .map_err(|e| EdgeError::WatchFolder(format!("upload init body failed: {e}")))?;
+        let init_json: serde_json::Value = serde_json::from_slice(&init_raw)
             .map_err(|e| EdgeError::WatchFolder(format!("invalid upload init JSON: {e}")))?;
         let raw_upload_id = init_json
             .get("upload_id")
@@ -703,10 +719,9 @@ impl WatchUploader for SpaceVfsUploader {
                 let space_slug = payload.space_slug.clone();
                 let upload_id = upload_id.clone();
                 async move {
-                    let _permit = sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| EdgeError::WatchFolder(format!("upload semaphore closed: {e}")))?;
+                    let _permit = sem.acquire_owned().await.map_err(|e| {
+                        EdgeError::WatchFolder(format!("upload semaphore closed: {e}"))
+                    })?;
                     Self::put_part_bytes(
                         &client,
                         &server_origin,
@@ -759,14 +774,20 @@ impl WatchUploader for SpaceVfsUploader {
                 let upload_id = upload_id.clone();
                 let local_path = meta.local_path.clone();
                 async move {
-                    let _permit = sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| EdgeError::WatchFolder(format!("upload semaphore closed: {e}")))?;
+                    let _permit = sem.acquire_owned().await.map_err(|e| {
+                        EdgeError::WatchFolder(format!("upload semaphore closed: {e}"))
+                    })?;
                     let body = if part_len == 0 {
                         Bytes::new()
                     } else {
-                        let std_file = open_regular_file_nofollow(&local_path)?;
+                        let open_path = local_path.clone();
+                        let std_file = tokio::task::spawn_blocking(move || {
+                            open_regular_file_nofollow(&open_path)
+                        })
+                        .await
+                        .map_err(|e| {
+                            EdgeError::WatchFolder(format!("part open task failed: {e}"))
+                        })??;
                         let mut file = tokio::fs::File::from_std(std_file);
                         if offset > 0 {
                             file.seek(SeekFrom::Start(offset)).await?;
@@ -870,14 +891,20 @@ impl WatchFolderManager {
             .collect()
     }
 
-    pub async fn add(self: &Arc<Self>, input: AddWatchFolderInput) -> EdgeResult<WatchFolderConfig> {
+    pub async fn add(
+        self: &Arc<Self>,
+        input: AddWatchFolderInput,
+    ) -> EdgeResult<WatchFolderConfig> {
         let server_id = input.server_id.trim().to_string();
         if server_id.is_empty() {
             return Err(EdgeError::WatchFolder("serverId is required".to_string()));
         }
         let space_slug = validate_space_slug(&input.space_slug)?;
         let remote_prefix = normalize_remote_prefix(&input.remote_prefix)?;
-        let canonical_dir = validate_watch_local_dir(&input.local_dir)?;
+        let raw_dir = input.local_dir.clone();
+        let canonical_dir = tokio::task::spawn_blocking(move || validate_watch_local_dir(&raw_dir))
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("watch dir validation failed: {e}")))??;
 
         let cfg = WatchFolderConfig {
             id: Uuid::new_v4().to_string(),
@@ -893,7 +920,7 @@ impl WatchFolderManager {
             watching: false,
         };
 
-        {
+        let snapshot = {
             let mut guard = self.configs.write().await;
             if guard.iter().any(|c| {
                 c.server_id == cfg.server_id
@@ -907,7 +934,12 @@ impl WatchFolderManager {
                 )));
             }
             guard.push(cfg.clone());
-            self.persist_configs(&guard)?;
+            guard.clone()
+        };
+        if let Err(err) = self.persist_configs_async(snapshot).await {
+            let mut guard = self.configs.write().await;
+            guard.retain(|c| c.id != cfg.id);
+            return Err(err);
         }
 
         if cfg.enabled {
@@ -920,12 +952,15 @@ impl WatchFolderManager {
 
     pub async fn remove(&self, id: &str) -> EdgeResult<bool> {
         self.stop_watching(id).await;
-        let mut guard = self.configs.write().await;
-        let before = guard.len();
-        guard.retain(|c| c.id != id);
-        if guard.len() != before {
-            self.persist_configs(&guard)?;
-            let _ = fs::remove_file(self.manifest_path(id));
+        let snapshot = {
+            let mut guard = self.configs.write().await;
+            let before = guard.len();
+            guard.retain(|c| c.id != id);
+            (guard.len() != before).then(|| guard.clone())
+        };
+        if let Some(snap) = snapshot {
+            self.persist_configs_async(snap).await?;
+            let _ = tokio::fs::remove_file(self.manifest_path(id)).await;
             return Ok(true);
         }
         Ok(false)
@@ -936,16 +971,15 @@ impl WatchFolderManager {
         id: &str,
         enabled: bool,
     ) -> EdgeResult<Option<WatchFolderConfig>> {
-        let updated = {
+        let (updated, snapshot) = {
             let mut guard = self.configs.write().await;
             let Some(item) = guard.iter_mut().find(|c| c.id == id) else {
                 return Ok(None);
             };
             item.enabled = enabled;
-            let snap = item.clone();
-            self.persist_configs(&guard)?;
-            snap
+            (item.clone(), guard.clone())
         };
+        self.persist_configs_async(snapshot).await?;
         if enabled {
             let _ = self.start_watching(id).await;
         } else {
@@ -973,37 +1007,35 @@ impl WatchFolderManager {
     }
 
     pub async fn start_watching(self: &Arc<Self>, id: &str) -> EdgeResult<()> {
-        let cfg = {
-            let guard = self.configs.read().await;
-            guard
-                .iter()
-                .find(|c| c.id == id)
-                .cloned()
-                .ok_or_else(|| EdgeError::WatchFolder(format!("watch folder '{id}' not found")))?
-        };
+        let cfg =
+            {
+                let guard = self.configs.read().await;
+                guard.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                    EdgeError::WatchFolder(format!("watch folder '{id}' not found"))
+                })?
+            };
         let root = PathBuf::from(&cfg.local_dir);
         let (tx, mut rx) = mpsc::channel::<Vec<PathBuf>>(64);
 
-        let mut debouncer = new_debouncer(
-            self.debounce,
-            None,
-            move |result: DebounceEventResult| {
+        let mut debouncer =
+            new_debouncer(self.debounce, None, move |result: DebounceEventResult| {
                 if let Ok(events) = result {
-                    let paths: Vec<PathBuf> = events
-                        .into_iter()
-                        .flat_map(|ev| ev.event.paths)
-                        .collect();
+                    let paths: Vec<PathBuf> =
+                        events.into_iter().flat_map(|ev| ev.event.paths).collect();
                     if !paths.is_empty() {
                         let _ = tx.blocking_send(paths);
                     }
                 }
-            },
-        )
-        .map_err(|e| EdgeError::WatchFolder(format!("failed to create notify debouncer: {e}")))?;
+            })
+            .map_err(|e| {
+                EdgeError::WatchFolder(format!("failed to create notify debouncer: {e}"))
+            })?;
 
         debouncer
             .watch(&root, RecursiveMode::Recursive)
-            .map_err(|e| EdgeError::WatchFolder(format!("failed to watch '{}': {e}", root.display())))?;
+            .map_err(|e| {
+                EdgeError::WatchFolder(format!("failed to watch '{}': {e}", root.display()))
+            })?;
 
         let mgr = Arc::clone(self);
         let folder_id = cfg.id.clone();
@@ -1048,99 +1080,117 @@ impl WatchFolderManager {
     /// persists the updated `0600` manifest.
     pub async fn sync_folder(&self, id: &str) -> EdgeResult<WatchFolderSyncResult> {
         let _sync_guard = self.sync_lock.lock().await;
-        let cfg = {
-            let guard = self.configs.read().await;
-            guard
-                .iter()
-                .find(|c| c.id == id)
-                .cloned()
-                .ok_or_else(|| EdgeError::WatchFolder(format!("watch folder '{id}' not found")))?
-        };
-        let real_root = fs::canonicalize(&cfg.local_dir)?;
-        let mut manifest = self.load_manifest(&cfg.id)?;
+        let cfg =
+            {
+                let guard = self.configs.read().await;
+                guard.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                    EdgeError::WatchFolder(format!("watch folder '{id}' not found"))
+                })?
+            };
+
+        // Offload synchronous directory traversal, symlink checks, canonicalization, and manifest
+        // load to Tokio's blocking pool so async worker threads are never starved.
+        let local_dir_for_walk = cfg.local_dir.clone();
+        let manifest_path = self.manifest_path(&cfg.id);
+        let max_file_bytes = self.max_file_bytes;
+        let (mut manifest, candidates, mut skipped, fast_path_skips) =
+            tokio::task::spawn_blocking(move || -> EdgeResult<_> {
+                let real_root = fs::canonicalize(&local_dir_for_walk)?;
+                let manifest = load_manifest_from_path(&manifest_path)?;
+
+                let mut candidates: Vec<(String, PathBuf, FileStatKey)> = Vec::new();
+                let mut skipped = 0usize;
+                let mut fast_path_skips = 0u64;
+
+                let walker = WalkBuilder::new(&real_root)
+                    .hidden(false) // Let our hardcoded security filter decide on dotfiles deterministically
+                    .require_git(false)
+                    .git_ignore(true)
+                    .git_global(false)
+                    .git_exclude(true)
+                    .parents(true)
+                    .follow_links(false)
+                    .build();
+
+                for entry_res in walker {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    if entry.path() == real_root {
+                        continue;
+                    }
+                    let Ok(rel) = entry.path().strip_prefix(&real_root) else {
+                        continue;
+                    };
+                    if should_hard_ignore_rel_path(rel) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let Ok(lmeta) = fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let Ok(real_file) = fs::canonicalize(entry.path()) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if !is_path_within_root(&real_file, &real_root, false) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if lmeta.len() > max_file_bytes {
+                        skipped += 1;
+                        continue;
+                    }
+
+                    // Zero-allocation POSIX relative path on standard UTF-8 Unix paths for warm fast-path lookups.
+                    let rel_posix: std::borrow::Cow<'_, str> = match rel.to_str() {
+                        Some(s) if !s.contains('\\') && !s.starts_with("./") => {
+                            std::borrow::Cow::Borrowed(s)
+                        }
+                        _ => {
+                            let mut buf = String::new();
+                            for c in rel.components() {
+                                if let Component::Normal(s) = c {
+                                    if !buf.is_empty() {
+                                        buf.push('/');
+                                    }
+                                    buf.push_str(&s.to_string_lossy());
+                                }
+                            }
+                            std::borrow::Cow::Owned(buf)
+                        }
+                    };
+
+                    // Zero-byte-read fast path: skip unchanged files by (size, mtime, inode/file_id).
+                    let stat_key = extract_file_stat_key(&lmeta);
+                    if let Some(prev) = manifest.files.get(rel_posix.as_ref())
+                        && prev.matches_stat(&stat_key)
+                    {
+                        skipped += 1;
+                        fast_path_skips += 1;
+                        continue;
+                    }
+
+                    candidates.push((rel_posix.into_owned(), real_file, stat_key));
+                }
+
+                Ok((manifest, candidates, skipped, fast_path_skips))
+            })
+            .await
+            .map_err(|e| EdgeError::WatchFolder(format!("watch folder walk task failed: {e}")))??;
 
         let mut uploaded = 0usize;
-        let mut skipped = 0usize;
         let mut failed = 0usize;
         let mut errors = Vec::new();
         let mut bytes_hashed: u64 = 0;
-        let mut fast_path_skips: u64 = 0;
         let mut manifest_dirty = false;
 
-        let walker = WalkBuilder::new(&real_root)
-            .hidden(false) // Let our hardcoded security filter decide on dotfiles deterministically
-            .require_git(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .parents(true)
-            .follow_links(false)
-            .build();
-
-        for entry_res in walker {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if entry.path() == real_root {
-                continue;
-            }
-            let Ok(rel) = entry.path().strip_prefix(&real_root) else {
-                continue;
-            };
-            if should_hard_ignore_rel_path(rel) {
-                skipped += 1;
-                continue;
-            }
-            let Ok(lmeta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-                skipped += 1;
-                continue;
-            }
-            let Ok(real_file) = fs::canonicalize(entry.path()) else {
-                skipped += 1;
-                continue;
-            };
-            if !is_path_within_root(&real_file, &real_root, false) {
-                skipped += 1;
-                continue;
-            }
-            if lmeta.len() > self.max_file_bytes {
-                skipped += 1;
-                continue;
-            }
-
-            // Zero-allocation POSIX relative path on standard UTF-8 Unix paths for warm fast-path lookups.
-            let rel_posix: std::borrow::Cow<'_, str> = match rel.to_str() {
-                Some(s) if !s.contains('\\') && !s.starts_with("./") => {
-                    std::borrow::Cow::Borrowed(s)
-                }
-                _ => {
-                    let mut buf = String::new();
-                    for c in rel.components() {
-                        if let Component::Normal(s) = c {
-                            if !buf.is_empty() {
-                                buf.push('/');
-                            }
-                            buf.push_str(&s.to_string_lossy());
-                        }
-                    }
-                    std::borrow::Cow::Owned(buf)
-                }
-            };
-
-            // Zero-byte-read fast path: skip unchanged files by (size, mtime, inode/file_id).
-            let stat_key = extract_file_stat_key(&lmeta);
-            if let Some(prev) = manifest.files.get(rel_posix.as_ref())
-                && prev.matches_stat(&stat_key)
-            {
-                skipped += 1;
-                fast_path_skips += 1;
-                continue;
-            }
-
+        for (rel_posix, real_file, stat_key) in candidates {
             // Streaming BLAKE3 + FastCDC via O_NOFOLLOW bounded reader (512 KiB buffer + max_file_bytes cap).
             let fp = match fingerprint_file_streaming_bounded(&real_file, self.max_file_bytes).await
             {
@@ -1156,7 +1206,7 @@ impl WatchFolderManager {
             };
 
             // Content dedup against persisted BLAKE3 manifest (handles touch / legacy manifest without stat key).
-            if let Some(prev) = manifest.files.get_mut(rel_posix.as_ref())
+            if let Some(prev) = manifest.files.get_mut(rel_posix.as_str())
                 && prev.blake3_hex == fp.blake3_hex
                 && prev.size_bytes == fp.size_bytes
             {
@@ -1169,7 +1219,7 @@ impl WatchFolderManager {
             }
 
             let remote_rel = if cfg.remote_prefix.is_empty() {
-                rel_posix.as_ref().to_owned()
+                rel_posix.clone()
             } else {
                 format!("{}/{rel_posix}", cfg.remote_prefix)
             };
@@ -1188,7 +1238,7 @@ impl WatchFolderManager {
                     uploaded += 1;
                     manifest_dirty = true;
                     manifest.files.insert(
-                        rel_posix.into_owned(),
+                        rel_posix,
                         ManifestEntry {
                             blake3_hex: fp.blake3_hex,
                             size_bytes: fp.size_bytes,
@@ -1212,20 +1262,24 @@ impl WatchFolderManager {
         self.last_sync_fast_path_skips
             .store(fast_path_skips, Ordering::Relaxed);
 
-        if manifest_dirty || !self.manifest_path(&cfg.id).exists() {
+        let manifest_exists = tokio::fs::try_exists(self.manifest_path(&cfg.id))
+            .await
+            .unwrap_or(false);
+        if manifest_dirty || !manifest_exists {
             manifest.version = 1;
-            self.save_manifest(&cfg.id, &manifest)?;
+            self.save_manifest_async(&cfg.id, manifest).await?;
         }
 
-        {
+        let configs_snap = {
             let mut guard = self.configs.write().await;
             if let Some(item) = guard.iter_mut().find(|c| c.id == cfg.id) {
                 item.synced_count += uploaded as u64;
                 item.last_synced_at = Some(Utc::now().to_rfc3339());
                 item.last_error = errors.first().cloned();
             }
-            self.persist_configs(&guard)?;
-        }
+            guard.clone()
+        };
+        self.persist_configs_async(configs_snap).await?;
 
         Ok(WatchFolderSyncResult {
             folder_id: cfg.id,
@@ -1241,36 +1295,45 @@ impl WatchFolderManager {
         self.data_dir.join(format!("watch-manifest-{id}.json"))
     }
 
-    fn load_manifest(&self, id: &str) -> EdgeResult<SyncManifestFile> {
-        let p = self.manifest_path(id);
-        if !p.exists() {
-            return Ok(SyncManifestFile {
+    async fn save_manifest_async(&self, id: &str, manifest: SyncManifestFile) -> EdgeResult<()> {
+        let path = self.manifest_path(id);
+        tokio::task::spawn_blocking(move || {
+            let mut s = serde_json::to_string_pretty(&manifest)?;
+            s.push('\n');
+            atomic_write_private_file(&path, s.as_bytes())
+        })
+        .await
+        .map_err(|e| EdgeError::WatchFolder(format!("save manifest task failed: {e}")))?
+    }
+
+    async fn persist_configs_async(&self, configs: Vec<WatchFolderConfig>) -> EdgeResult<()> {
+        let config_path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = WatchFoldersFile {
                 version: 1,
-                files: BTreeMap::new(),
-            });
-        }
-        let raw = fs::read_to_string(&p)?;
-        Ok(serde_json::from_str(&raw).unwrap_or(SyncManifestFile {
+                folders: configs,
+            };
+            let mut s = serde_json::to_string_pretty(&file)?;
+            s.push('\n');
+            atomic_write_private_file(&config_path, s.as_bytes())
+        })
+        .await
+        .map_err(|e| EdgeError::WatchFolder(format!("persist configs task failed: {e}")))?
+    }
+}
+
+fn load_manifest_from_path(p: &Path) -> EdgeResult<SyncManifestFile> {
+    if !p.exists() {
+        return Ok(SyncManifestFile {
             version: 1,
             files: BTreeMap::new(),
-        }))
+        });
     }
-
-    fn save_manifest(&self, id: &str, manifest: &SyncManifestFile) -> EdgeResult<()> {
-        let mut s = serde_json::to_string_pretty(manifest)?;
-        s.push('\n');
-        atomic_write_private_file(&self.manifest_path(id), s.as_bytes())
-    }
-
-    fn persist_configs(&self, configs: &[WatchFolderConfig]) -> EdgeResult<()> {
-        let file = WatchFoldersFile {
-            version: 1,
-            folders: configs.to_vec(),
-        };
-        let mut s = serde_json::to_string_pretty(&file)?;
-        s.push('\n');
-        atomic_write_private_file(&self.config_path, s.as_bytes())
-    }
+    let raw = fs::read_to_string(p)?;
+    Ok(serde_json::from_str(&raw).unwrap_or(SyncManifestFile {
+        version: 1,
+        files: BTreeMap::new(),
+    }))
 }
 
 fn validate_space_slug(raw: &str) -> EdgeResult<String> {
@@ -1281,7 +1344,9 @@ fn validate_space_slug(raw: &str) -> EdgeResult<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(EdgeError::WatchFolder(format!("invalid space slug '{raw}'")));
+        return Err(EdgeError::WatchFolder(format!(
+            "invalid space slug '{raw}'"
+        )));
     }
     Ok(s.to_string())
 }
@@ -1358,8 +1423,12 @@ mod tests {
         assert!(should_hard_ignore_rel_path(Path::new(".ssh/id_ed25519")));
         assert!(should_hard_ignore_rel_path(Path::new(".master.key")));
         assert!(should_hard_ignore_rel_path(Path::new(".git/config")));
-        assert!(should_hard_ignore_rel_path(Path::new("sub/certs/server.pem")));
-        assert!(!should_hard_ignore_rel_path(Path::new("docs/architecture.md")));
+        assert!(should_hard_ignore_rel_path(Path::new(
+            "sub/certs/server.pem"
+        )));
+        assert!(!should_hard_ignore_rel_path(Path::new(
+            "docs/architecture.md"
+        )));
     }
 
     #[tokio::test]
@@ -1368,7 +1437,11 @@ mod tests {
         let watch_dir = tempdir().unwrap();
 
         // Even if .gitignore explicitly negates .env and .master.key, they MUST be blocked!
-        fs::write(watch_dir.path().join(".gitignore"), "!.env\n!.master.key\nignored.log\n").unwrap();
+        fs::write(
+            watch_dir.path().join(".gitignore"),
+            "!.env\n!.master.key\nignored.log\n",
+        )
+        .unwrap();
         fs::write(watch_dir.path().join(".env"), "SECRET_KEY=topsecret").unwrap();
         fs::write(watch_dir.path().join(".master.key"), "deadbeef").unwrap();
         fs::create_dir_all(watch_dir.path().join(".ssh")).unwrap();
@@ -1406,8 +1479,14 @@ mod tests {
             let paths: Vec<&str> = ups.iter().map(|u| u.rel_path.as_str()).collect();
             assert!(paths.contains(&"synced/README.md"));
             assert!(paths.contains(&"synced/large.txt"));
-            assert!(!paths.iter().any(|p| p.contains(".env") || p.contains(".ssh") || p.contains(".master.key") || p.contains(".git")));
-            let large = ups.iter().find(|u| u.rel_path == "synced/large.txt").unwrap();
+            assert!(!paths.iter().any(|p| p.contains(".env")
+                || p.contains(".ssh")
+                || p.contains(".master.key")
+                || p.contains(".git")));
+            let large = ups
+                .iter()
+                .find(|u| u.rel_path == "synced/large.txt")
+                .unwrap();
             assert!(!large.fingerprint.chunk_hashes.is_empty());
         }
 
@@ -1431,7 +1510,9 @@ mod tests {
             // Deterministic pseudo-random pattern so FastCDC finds real content cutpoints
             let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (idx as u64);
             for b in &mut data {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 *b = (state >> 56) as u8;
             }
             let p = dir.path().join(format!("sample-{idx}.bin"));
@@ -1481,7 +1562,11 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(r2.ok);
         assert_eq!(r2.uploaded, 0);
-        assert_eq!(mgr.last_sync_bytes_hashed(), 0, "unchanged dir must read 0 bytes");
+        assert_eq!(
+            mgr.last_sync_bytes_hashed(),
+            0,
+            "unchanged dir must read 0 bytes"
+        );
         assert_eq!(mgr.last_sync_fast_path_skips(), 150);
         assert!(
             elapsed < Duration::from_secs(1),
@@ -1583,11 +1668,26 @@ mod tests {
 
     #[test]
     fn detect_mime_type_case_insensitive_zero_alloc_paths() {
-        assert_eq!(detect_mime_type(Path::new("README.MD")), "text/markdown; charset=utf-8");
-        assert_eq!(detect_mime_type(Path::new("App.TSX")), "text/typescript; charset=utf-8");
+        assert_eq!(
+            detect_mime_type(Path::new("README.MD")),
+            "text/markdown; charset=utf-8"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("App.TSX")),
+            "text/typescript; charset=utf-8"
+        );
         assert_eq!(detect_mime_type(Path::new("photo.JPEG")), "image/jpeg");
-        assert_eq!(detect_mime_type(Path::new("archive.ZIP")), "application/zip");
-        assert_eq!(detect_mime_type(Path::new("no_extension")), "application/octet-stream");
-        assert_eq!(detect_mime_type(Path::new("weird.superlongext123")), "application/octet-stream");
+        assert_eq!(
+            detect_mime_type(Path::new("archive.ZIP")),
+            "application/zip"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("no_extension")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("weird.superlongext123")),
+            "application/octet-stream"
+        );
     }
 }

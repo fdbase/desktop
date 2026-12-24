@@ -328,27 +328,15 @@ impl TransientRunSpool {
         Ok(spool)
     }
 
+    async fn total_spool_bytes_async(&self) -> u64 {
+        let dir = self.spool_dir.clone();
+        tokio::task::spawn_blocking(move || scan_spool_bytes_sync(&dir))
+            .await
+            .unwrap_or(0)
+    }
+
     fn total_spool_bytes_sync(&self) -> u64 {
-        let Ok(servers) = fs::read_dir(&self.spool_dir) else {
-            return 0;
-        };
-        let mut total = 0u64;
-        for srv in servers.flatten() {
-            if !srv.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            if let Ok(files) = fs::read_dir(srv.path()) {
-                for f in files.flatten() {
-                    if f.file_name().to_string_lossy().ends_with(".ndjson")
-                        && let Ok(meta) = f.metadata()
-                        && meta.is_file()
-                    {
-                        total = total.saturating_add(meta.len());
-                    }
-                }
-            }
-        }
-        total
+        scan_spool_bytes_sync(&self.spool_dir)
     }
 
     pub fn spool_path(&self, server_id: &str, run_id: &str) -> EdgeResult<PathBuf> {
@@ -361,6 +349,40 @@ impl TransientRunSpool {
         format!("{server_id}::{run_id}")
     }
 
+    async fn check_quotas(&self, path: &Path, run_id: &str, added_bytes: u64) -> EdgeResult<u64> {
+        let current_size = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let next_size = current_size.saturating_add(added_bytes);
+        if next_size > self.max_bytes {
+            return Err(EdgeError::Harness {
+                code: "SPOOL_LIMIT_EXCEEDED",
+                message: format!(
+                    "transient spool for run '{run_id}' exceeded {} byte limit",
+                    self.max_bytes
+                ),
+            });
+        }
+        let cached_global = self.cached_global_bytes.load(Ordering::Relaxed);
+        if cached_global.saturating_add(added_bytes) > self.global_max_bytes {
+            // Reconcile against disk before failing in case external cleanup removed files.
+            let actual_global = self.total_spool_bytes_async().await;
+            self.cached_global_bytes
+                .store(actual_global, Ordering::Relaxed);
+            if actual_global.saturating_add(added_bytes) > self.global_max_bytes {
+                return Err(EdgeError::Harness {
+                    code: "SPOOL_LIMIT_EXCEEDED",
+                    message: format!(
+                        "global transient spool exceeded {} byte disk ceiling",
+                        self.global_max_bytes
+                    ),
+                });
+            }
+        }
+        Ok(next_size)
+    }
+
     pub async fn write_header(
         &self,
         server_id: &str,
@@ -371,8 +393,13 @@ impl TransientRunSpool {
         let key = Self::key(server_id, run_id);
         let _guard = self.lock.lock().await;
         self.acknowledged.lock().await.remove(&key);
-        if let Some(parent) = path.parent() {
-            ensure_private_dir(parent)?;
+        if let Some(parent) = path.parent().map(Path::to_path_buf) {
+            tokio::task::spawn_blocking(move || ensure_private_dir(&parent))
+                .await
+                .map_err(|e| EdgeError::Harness {
+                    code: "SPOOL_ERROR",
+                    message: format!("spool dir creation task failed: {e}"),
+                })??;
         }
         let header = SpoolMetaHeader {
             __fdbase_spool_meta: true,
@@ -381,6 +408,7 @@ impl TransientRunSpool {
         let mut line = serde_json::to_string(&header)?;
         line.push('\n');
         let added = line.len() as u64;
+        self.check_quotas(&path, run_id, added).await?;
         append_private_bytes(&path, line.as_bytes()).await?;
         self.cached_global_bytes.fetch_add(added, Ordering::Relaxed);
         Ok(())
@@ -401,45 +429,21 @@ impl TransientRunSpool {
         if self.acknowledged.lock().await.contains(&key) {
             return Ok(0);
         }
-        if let Some(parent) = path.parent() {
-            ensure_private_dir(parent)?;
+        if let Some(parent) = path.parent().map(Path::to_path_buf) {
+            tokio::task::spawn_blocking(move || ensure_private_dir(&parent))
+                .await
+                .map_err(|e| EdgeError::Harness {
+                    code: "SPOOL_ERROR",
+                    message: format!("spool dir creation task failed: {e}"),
+                })??;
         }
         let mut payload = Vec::with_capacity(events.len().saturating_mul(160));
         for ev in events {
             serde_json::to_writer(&mut payload, ev)?;
             payload.push(b'\n');
         }
-        let current_size = tokio::fs::metadata(&path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let next_size = current_size + payload.len() as u64;
-        if next_size > self.max_bytes {
-            return Err(EdgeError::Harness {
-                code: "SPOOL_LIMIT_EXCEEDED",
-                message: format!(
-                    "transient spool for run '{run_id}' exceeded {} byte limit",
-                    self.max_bytes
-                ),
-            });
-        }
         let added_bytes = payload.len() as u64;
-        let cached_global = self.cached_global_bytes.load(Ordering::Relaxed);
-        if cached_global.saturating_add(added_bytes) > self.global_max_bytes {
-            // Reconcile against disk before failing in case external cleanup removed files.
-            let actual_global = self.total_spool_bytes_sync();
-            self.cached_global_bytes
-                .store(actual_global, Ordering::Relaxed);
-            if actual_global.saturating_add(added_bytes) > self.global_max_bytes {
-                return Err(EdgeError::Harness {
-                    code: "SPOOL_LIMIT_EXCEEDED",
-                    message: format!(
-                        "global transient spool exceeded {} byte disk ceiling",
-                        self.global_max_bytes
-                    ),
-                });
-            }
-        }
+        let next_size = self.check_quotas(&path, run_id, added_bytes).await?;
         append_private_bytes(&path, &payload).await?;
         self.cached_global_bytes
             .fetch_add(added_bytes, Ordering::Relaxed);
@@ -451,13 +455,25 @@ impl TransientRunSpool {
         server_id: &str,
         run_id: &str,
     ) -> EdgeResult<(Vec<LocalHarnessEvent>, SpoolRunMetadata)> {
+        use tokio::io::AsyncReadExt;
+
         let path = self.spool_path(server_id, run_id)?;
-        if !path.exists() {
-            return Ok((Vec::new(), SpoolRunMetadata::default()));
-        }
-        // Read raw bytes so a torn trailing UTF-8 sequence from a hard crash never breaks
-        // recovery of all preceding valid NDJSON lines.
-        let raw_bytes = tokio::fs::read(&path).await?;
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let file = match open_opts.open(&path).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), SpoolRunMetadata::default()));
+            }
+            Err(e) => return Err(EdgeError::Io(e)),
+        };
+        // Read raw bytes with a hard ceiling so a tampered/corrupted file cannot OOM the daemon
+        // and a torn trailing UTF-8 sequence never breaks recovery of preceding valid NDJSON lines.
+        let read_cap = self.max_bytes.saturating_add(64 * 1024);
+        let mut raw_bytes = Vec::new();
+        file.take(read_cap).read_to_end(&mut raw_bytes).await?;
         let mut events = Vec::new();
         let mut meta = SpoolRunMetadata::default();
         for line_bytes in raw_bytes.split(|&b| b == b'\n') {
@@ -503,37 +519,43 @@ impl TransientRunSpool {
             Err(e) => return Err(EdgeError::Io(e)),
         };
         if let Some(parent) = path.parent()
-            && let Ok(mut rd) = fs::read_dir(parent)
-            && rd.next().is_none()
+            && let Ok(mut rd) = tokio::fs::read_dir(parent).await
+            && rd.next_entry().await.ok().flatten().is_none()
         {
-            let _ = fs::remove_dir(parent);
+            let _ = tokio::fs::remove_dir(parent).await;
         }
         Ok(removed)
     }
 
-    pub async fn list_pending(&self, server_id: Option<&str>) -> EdgeResult<Vec<PendingSpoolEntry>> {
+    pub async fn list_pending(
+        &self,
+        server_id: Option<&str>,
+    ) -> EdgeResult<Vec<PendingSpoolEntry>> {
         let mut entries = Vec::new();
         let server_dirs: Vec<String> = if let Some(s) = server_id {
             vec![validate_safe_segment("serverId", s)?.to_string()]
         } else {
-            let Ok(rd) = fs::read_dir(&self.spool_dir) else {
+            let Ok(mut rd) = tokio::fs::read_dir(&self.spool_dir).await else {
                 return Ok(Vec::new());
             };
-            rd.filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
+            let mut dirs = Vec::new();
+            while let Ok(Some(dent)) = rd.next_entry().await {
+                if dent.file_type().await.is_ok_and(|t| t.is_dir()) {
+                    dirs.push(dent.file_name().to_string_lossy().to_string());
+                }
+            }
+            dirs
         };
 
         for srv in server_dirs {
             let srv_path = self.spool_dir.join(&srv);
-            let Ok(files) = fs::read_dir(&srv_path) else {
+            let Ok(mut files) = tokio::fs::read_dir(&srv_path).await else {
                 continue;
             };
-            for f in files.flatten() {
+            while let Ok(Some(f)) = files.next_entry().await {
                 let name = f.file_name().to_string_lossy().to_string();
                 if let Some(run_id) = name.strip_suffix(".ndjson")
-                    && let Ok(meta) = f.metadata()
+                    && let Ok(meta) = f.metadata().await
                     && meta.is_file()
                 {
                     entries.push(PendingSpoolEntry {
@@ -549,11 +571,35 @@ impl TransientRunSpool {
     }
 }
 
+fn scan_spool_bytes_sync(spool_dir: &Path) -> u64 {
+    let Ok(servers) = fs::read_dir(spool_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for srv in servers.flatten() {
+        if !srv.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(srv.path()) {
+            for f in files.flatten() {
+                if f.file_name().to_string_lossy().ends_with(".ndjson")
+                    && let Ok(meta) = f.metadata()
+                    && meta.is_file()
+                {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 fn validate_safe_segment<'a>(label: &str, value: &'a str) -> EdgeResult<&'a str> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.contains("..")
         || trimmed.len() > 128
         || !trimmed
             .bytes()
@@ -570,12 +616,17 @@ fn validate_safe_segment<'a>(label: &str, value: &'a str) -> EdgeResult<&'a str>
 async fn append_private_bytes(path: &Path, bytes: &[u8]) -> EdgeResult<()> {
     #[cfg(unix)]
     let mut file = {
-        tokio::fs::OpenOptions::new()
+        use std::os::unix::fs::PermissionsExt;
+        let f = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
-            .await?
+            .await?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+        f
     };
     #[cfg(not(unix))]
     let mut file = tokio::fs::OpenOptions::new()
@@ -585,6 +636,7 @@ async fn append_private_bytes(path: &Path, bytes: &[u8]) -> EdgeResult<()> {
         .await?;
     file.write_all(bytes).await?;
     file.flush().await?;
+    file.sync_data().await?;
     Ok(())
 }
 
@@ -678,7 +730,10 @@ mod tests {
                 message_id: None,
             },
         );
-        spool.append_batch("srv1", "run1", std::slice::from_ref(&ev)).await.unwrap();
+        spool
+            .append_batch("srv1", "run1", std::slice::from_ref(&ev))
+            .await
+            .unwrap();
         let (read_events, meta) = spool.read_all_with_meta("srv1", "run1").await.unwrap();
         assert_eq!(read_events.len(), 1);
         assert_eq!(meta.lease_epoch, Some(2));
@@ -726,5 +781,16 @@ mod tests {
         append_private_bytes(&p, &[0xff, 0xfe, 0x80]).await.unwrap();
         let (events, _) = spool.read_all_with_meta("srv1", "runB").await.unwrap();
         assert_eq!(events.len(), 1);
+
+        // Path traversal segments (including embedded `..`) are rejected
+        assert!(spool.spool_path("srv..bad", "run1").is_err());
+        assert!(spool.spool_path("srv1", "../escape").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

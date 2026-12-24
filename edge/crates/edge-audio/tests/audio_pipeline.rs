@@ -13,8 +13,7 @@ use edge_audio::dsp::{
     compute_rms_dbfs_and_peak, downmix_interleaved_to_mono, f32_to_i16,
 };
 use edge_audio::recorder::{
-    CrashSafeWavWriter, encode_pcm_i16_to_flac, recover_unfinalized_wav,
-    transcode_wav_to_flac_file,
+    CrashSafeWavWriter, encode_pcm_i16_to_flac, recover_unfinalized_wav, transcode_wav_to_flac_file,
 };
 use edge_audio::spool::{MeetingAudioSpool, SaveSpooledAudioParams};
 use tempfile::tempdir;
@@ -25,62 +24,79 @@ fn spool_save_list_delete_mime_limits_and_path_traversal_defense() {
     let spool = MeetingAudioSpool::open(dir.path().join("spool"), Some(4096)).unwrap();
 
     // Empty payload & oversized payload rejected
-    assert!(spool.save_bytes(SaveSpooledAudioParams {
-        server_id: "srv-1",
-        title: "Empty",
-        space_slug: None,
-        mime_type: "audio/wav",
-        bytes: &[],
-        duration_ms: None,
-        capture_mode: CaptureMode::Mic,
-    }).is_err());
-    assert!(spool.save_bytes(SaveSpooledAudioParams {
-        server_id: "srv-1",
-        title: "Too Big",
-        space_slug: None,
-        mime_type: "audio/wav",
-        bytes: &vec![1u8; 5000],
-        duration_ms: None,
-        capture_mode: CaptureMode::Mic,
-    }).is_err());
+    assert!(
+        spool
+            .save_bytes(SaveSpooledAudioParams {
+                server_id: "srv-1",
+                title: "Empty",
+                space_slug: None,
+                mime_type: "audio/wav",
+                bytes: &[],
+                duration_ms: None,
+                capture_mode: CaptureMode::Mic,
+            })
+            .is_err()
+    );
+    assert!(
+        spool
+            .save_bytes(SaveSpooledAudioParams {
+                server_id: "srv-1",
+                title: "Too Big",
+                space_slug: None,
+                mime_type: "audio/wav",
+                bytes: &vec![1u8; 5000],
+                duration_ms: None,
+                capture_mode: CaptureMode::Mic,
+            })
+            .is_err()
+    );
 
     // Invalid server IDs rejected
     for bad_srv in ["", "  ", ".hidden", "../escape", "a/b", "a\\b", "bad\0id"] {
-        assert!(MeetingAudioSpool::sanitize_server_id(bad_srv).is_err(), "{bad_srv} must fail");
+        assert!(
+            MeetingAudioSpool::sanitize_server_id(bad_srv).is_err(),
+            "{bad_srv} must fail"
+        );
     }
 
     // Save multiple MIME types & verify extension mapping
-    let e_wav = spool.save_bytes(SaveSpooledAudioParams {
-        server_id: "srv-1",
-        title: "Standup",
-        space_slug: Some("eng".into()),
-        mime_type: "audio/wav; codecs=pcm",
-        bytes: b"RIFFfakewav",
-        duration_ms: Some(1200),
-        capture_mode: CaptureMode::Mic,
-    }).unwrap();
+    let e_wav = spool
+        .save_bytes(SaveSpooledAudioParams {
+            server_id: "srv-1",
+            title: "Standup",
+            space_slug: Some("eng".into()),
+            mime_type: "audio/wav; codecs=pcm",
+            bytes: b"RIFFfakewav",
+            duration_ms: Some(1200),
+            capture_mode: CaptureMode::Mic,
+        })
+        .unwrap();
     assert!(e_wav.filename.ends_with(".wav"));
 
-    let e_flac = spool.save_bytes(SaveSpooledAudioParams {
-        server_id: "srv-1",
-        title: "Design Review",
-        space_slug: None,
-        mime_type: "audio/flac",
-        bytes: b"fLaCfake",
-        duration_ms: Some(3400),
-        capture_mode: CaptureMode::SystemAndMic,
-    }).unwrap();
+    let e_flac = spool
+        .save_bytes(SaveSpooledAudioParams {
+            server_id: "srv-1",
+            title: "Design Review",
+            space_slug: None,
+            mime_type: "audio/flac",
+            bytes: b"fLaCfake",
+            duration_ms: Some(3400),
+            capture_mode: CaptureMode::SystemAndMic,
+        })
+        .unwrap();
     assert!(e_flac.filename.ends_with(".flac"));
 
-    let e_m4a = spool.save_bytes(SaveSpooledAudioParams {
-        server_id: "srv-1",
-        title: "Voice Memo",
-        space_slug: None,
-        mime_type: "audio/mp4",
-        bytes: b"ftypm4a",
-        duration_ms: None,
-        capture_mode: CaptureMode::Mic,
-    }).unwrap();
+    let e_m4a = spool
+        .save_bytes(SaveSpooledAudioParams {
+            server_id: "srv-1",
+            title: "Voice Memo",
+            space_slug: None,
+            mime_type: "audio/mp4",
+            bytes: b"ftypm4a",
+            duration_ms: None,
+            capture_mode: CaptureMode::Mic,
+        })
+        .unwrap();
     assert!(e_m4a.filename.ends_with(".m4a"));
 
     let listed = spool.list("srv-1").unwrap();
@@ -90,13 +106,25 @@ fn spool_save_list_delete_mime_limits_and_path_traversal_defense() {
     // CRITICAL SECURITY TEST: path traversal on `delete(server_id, id)` MUST be rejected!
     let victim = dir.path().join("victim.json");
     fs::write(&victim, r#"{"important":true}"#).unwrap();
-    for bad_id in ["../../victim", "../victim", "a/b", "a\\b", ".", "..", "", "bad\0id"] {
+    for bad_id in [
+        "../../victim",
+        "../victim",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        "",
+        "bad\0id",
+    ] {
         assert!(
             spool.delete("srv-1", bad_id).is_err(),
             "delete must reject malicious id '{bad_id}'"
         );
     }
-    assert!(victim.exists(), "victim file outside spool must NEVER be deleted");
+    assert!(
+        victim.exists(),
+        "victim file outside spool must NEVER be deleted"
+    );
 
     // Malicious metadata JSON referencing `../victim.json` as filename must be ignored & not deleted
     let malicious_meta = dir.path().join("spool/srv-1/rec-evil.json");
@@ -108,7 +136,10 @@ fn spool_save_list_delete_mime_limits_and_path_traversal_defense() {
     let listed2 = spool.list("srv-1").unwrap();
     assert!(!listed2.iter().any(|e| e.id == "rec-evil"));
     assert!(spool.delete("srv-1", "rec-evil").unwrap());
-    assert!(victim.exists(), "malicious entry.filename must NEVER delete outside spool");
+    assert!(
+        victim.exists(),
+        "malicious entry.filename must NEVER delete outside spool"
+    );
 
     // Legitimate delete works and second delete returns false
     assert!(spool.delete("srv-1", &e_wav.id).unwrap());
@@ -118,7 +149,11 @@ fn spool_save_list_delete_mime_limits_and_path_traversal_defense() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let dir_mode = fs::metadata(dir.path().join("spool/srv-1")).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(dir.path().join("spool/srv-1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700);
         let file_mode = fs::metadata(dir.path().join("spool/srv-1").join(&e_flac.filename))
             .unwrap()
@@ -144,11 +179,20 @@ fn dsp_rms_downmix_i16_resampler_vad_and_silence_edge_cases() {
 
     // Downmix 1ch, 2ch, 4ch + partial trailing samples dropped cleanly
     assert_eq!(downmix_interleaved_to_mono(&[0.2, 0.4], 1), vec![0.2, 0.4]);
-    assert_eq!(downmix_interleaved_to_mono(&[1.0, 0.0, -0.5, 0.5, 0.9], 2), vec![0.5, 0.0]);
-    assert_eq!(downmix_interleaved_to_mono(&[1.0, 1.0, 0.0, 0.0], 4), vec![0.5]);
+    assert_eq!(
+        downmix_interleaved_to_mono(&[1.0, 0.0, -0.5, 0.5, 0.9], 2),
+        vec![0.5, 0.0]
+    );
+    assert_eq!(
+        downmix_interleaved_to_mono(&[1.0, 1.0, 0.0, 0.0], 4),
+        vec![0.5]
+    );
 
     // f32_to_i16 clamping
-    assert_eq!(f32_to_i16(&[-2.5, -1.0, 0.0, 1.0, 2.5]), vec![-32767, -32767, 0, 32767, 32767]);
+    assert_eq!(
+        f32_to_i16(&[-2.5, -1.0, 0.0, 1.0, 2.5]),
+        vec![-32767, -32767, 0, 32767, 32767]
+    );
 
     // Resampler error paths, same-rate passthrough, and 44.1k->16k streaming with perf check
     assert!(MonoResampler::new(0, 16_000).is_err());
@@ -157,7 +201,10 @@ fn dsp_rms_downmix_i16_resampler_vad_and_silence_edge_cases() {
     let mut passthrough = MonoResampler::new(16_000, 16_000).unwrap();
     assert_eq!(passthrough.source_rate(), 16_000);
     assert_eq!(passthrough.target_rate(), 16_000);
-    assert_eq!(passthrough.process(&[0.1, 0.2, 0.3]).unwrap(), vec![0.1, 0.2, 0.3]);
+    assert_eq!(
+        passthrough.process(&[0.1, 0.2, 0.3]).unwrap(),
+        vec![0.1, 0.2, 0.3]
+    );
 
     let mut resampler = MonoResampler::new(44_100, TARGET_ASR_SAMPLE_RATE).unwrap();
     // Feed 1 second of 44.1 kHz audio in odd 333-sample chunks (exercises reusable buffer & cursor)
@@ -168,7 +215,10 @@ fn dsp_rms_downmix_i16_resampler_vad_and_silence_edge_cases() {
         let out = resampler.process(&chunk).unwrap();
         total_out += out.len();
     }
-    assert!(total_out > 14_000 && total_out < 17_000, "unexpected resampled len: {total_out}");
+    assert!(
+        total_out > 14_000 && total_out < 17_000,
+        "unexpected resampled len: {total_out}"
+    );
     assert!(started.elapsed() < Duration::from_secs(1));
 
     // VadProcessor partial frame buffering & reset
@@ -271,7 +321,10 @@ async fn pcm_ring_buffer_concurrent_stress_and_audio_engine_idle_lifecycle() {
     let mut dst = Vec::with_capacity(512);
     while cons.wait_and_pop(&mut dst, 512).await {
         for &val in &dst {
-            assert_eq!(val, received as f32, "SPSC sample order mismatch at {received}");
+            assert_eq!(
+                val, received as f32,
+                "SPSC sample order mismatch at {received}"
+            );
             received += 1;
         }
     }
@@ -333,10 +386,7 @@ fn seal35_wav_recovery_parses_extra_riff_chunks_and_spool_enforces_total_cap() {
         u32::from_le_bytes(patched[4..8].try_into().unwrap()) as usize,
         patched.len() - 8
     );
-    assert_eq!(
-        u32::from_le_bytes(patched[60..64].try_into().unwrap()),
-        320
-    );
+    assert_eq!(u32::from_le_bytes(patched[60..64].try_into().unwrap()), 320);
     // JUNK chunk at offset 36..56 must NOT have been corrupted!
     assert_eq!(&patched[36..40], b"JUNK");
 
@@ -365,5 +415,8 @@ fn seal35_wav_recovery_parses_extra_riff_chunks_and_spool_enforces_total_cap() {
         duration_ms: Some(100),
         capture_mode: CaptureMode::Mic,
     });
-    assert!(second.is_err(), "total spool size cap must reject second recording");
+    assert!(
+        second.is_err(),
+        "total spool size cap must reject second recording"
+    );
 }

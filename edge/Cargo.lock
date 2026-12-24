@@ -931,7 +931,6 @@ checksum = "88d6e21bffead7abb6d9202cfb3285b34b2e750335d8cf3460b004f886c6f6db"
 name = "edge-audio"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
  "cidre",
  "cpal",
@@ -962,7 +961,6 @@ dependencies = [
  "fastcdc",
  "futures-util",
  "hex",
- "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -977,7 +975,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
- "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -1101,19 +1098,16 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
- "chrono",
  "clap",
  "edge-audio",
  "edge-core",
  "http-body-util",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "zeroize",
 ]
 
@@ -1122,7 +1116,6 @@ name = "fdbase-node"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "edge-core",
  "serde",

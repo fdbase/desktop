@@ -24,6 +24,14 @@ pub struct CrashSafeWavWriter {
 }
 
 fn create_private_file(path: &Path) -> AudioResult<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AudioError::Encode(format!(
+            "refusing to write audio file through symlink '{}'",
+            path.display()
+        )));
+    }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -44,7 +52,7 @@ impl CrashSafeWavWriter {
     pub fn create(path: impl AsRef<Path>, sample_rate: u32, channels: u16) -> AudioResult<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::spool::ensure_private_dir(parent)?;
         }
         let spec = WavSpec {
             channels: channels.max(1),
@@ -120,6 +128,9 @@ impl CrashSafeWavWriter {
             writer
                 .finalize()
                 .map_err(|e| AudioError::Encode(format!("WAV finalize failed: {e}")))?;
+        }
+        if let Ok(f) = File::open(&self.path) {
+            let _ = f.sync_data();
         }
         let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok((self.path, duration_ms, size))
@@ -344,14 +355,19 @@ pub fn transcode_wav_to_flac_file(
     let spec = reader.spec();
     let flac_path = flac_path.as_ref();
     if let Some(parent) = flac_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::spool::ensure_private_dir(parent)?;
     }
     let out_file = create_private_file(flac_path)?;
     let writer = BufWriter::with_capacity(64 * 1024, out_file);
     let iter = reader
         .samples::<i16>()
         .map(|r| r.map_err(|e| AudioError::Encode(format!("failed reading WAV samples: {e}"))));
-    encode_interleaved_i16_iter_to_flac_writer(iter, spec.sample_rate, spec.channels as usize, writer)
+    encode_interleaved_i16_iter_to_flac_writer(
+        iter,
+        spec.sample_rate,
+        spec.channels as usize,
+        writer,
+    )
 }
 
 /// Transcodes a finalized or recovered 16-bit PCM WAV file into lossless FLAC bytes
@@ -482,7 +498,10 @@ mod tests {
         // Verify fLaC header + STREAMINFO total_samples (36-bit big-endian at bytes 21..26) + non-zero MD5
         let mut header = [0u8; 42];
         use std::io::Read;
-        File::open(&flac_path).unwrap().read_exact(&mut header).unwrap();
+        File::open(&flac_path)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
         assert_eq!(&header[0..4], b"fLaC");
         assert_eq!(header[4] & 0x7f, 0); // STREAMINFO metadata block type = 0
         let decoded_total_samples: u64 = (((header[21] & 0x0f) as u64) << 32)

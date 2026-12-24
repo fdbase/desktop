@@ -126,7 +126,10 @@ impl EncryptedFileCredentialStore {
     }
 
     /// Creates a store backed by an explicit 32-byte key (useful for deterministic tests).
-    pub fn with_explicit_key(vault_path: PathBuf, raw_key: [u8; AES_KEY_BYTES]) -> EdgeResult<Self> {
+    pub fn with_explicit_key(
+        vault_path: PathBuf,
+        raw_key: [u8; AES_KEY_BYTES],
+    ) -> EdgeResult<Self> {
         if let Some(parent) = vault_path.parent() {
             ensure_private_dir(parent)?;
         }
@@ -356,15 +359,18 @@ impl CredentialStore for HybridCredentialStore {
 /// Safely acquires a token from an environment variable or a single stdin line,
 /// eliminating plaintext PAT leakage via process `argv`.
 pub fn read_secret_from_env_or_stdin(env_var: &str) -> EdgeResult<Zeroizing<String>> {
+    use std::io::Read;
     if let Ok(val) = std::env::var(env_var) {
+        let val = Zeroizing::new(val);
         let trimmed = val.trim().to_string();
         if !trimmed.is_empty() {
             return Ok(Zeroizing::new(trimmed));
         }
     }
     let stdin = std::io::stdin();
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line)?;
+    let mut line = Zeroizing::new(String::new());
+    let mut limited = std::io::BufReader::new(stdin.lock().take(16 * 1024));
+    limited.read_line(&mut line)?;
     let trimmed = line.trim().to_string();
     if trimmed.is_empty() {
         return Err(EdgeError::Auth(format!(
@@ -382,15 +388,17 @@ fn validate_secret_key(key: &str) -> EdgeResult<()> {
             .bytes()
             .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
     {
-        return Err(EdgeError::Credentials(format!("invalid secret key '{key}'")));
+        return Err(EdgeError::Credentials(format!(
+            "invalid secret key '{key}'"
+        )));
     }
     Ok(())
 }
 
-pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
+pub fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let expected_uid = unsafe { libc::geteuid() };
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
@@ -409,7 +417,10 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(dir)?;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
                 let meta = fs::symlink_metadata(dir)?;
                 if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
                     return Err(EdgeError::Credentials(format!(
@@ -454,7 +465,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
     Ok(())
 }
 
-pub(crate) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> EdgeResult<()> {
+pub fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> EdgeResult<()> {
     if let Some(parent) = target.parent() {
         ensure_private_dir(parent)?;
     }
@@ -470,10 +481,17 @@ pub(crate) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> EdgeResu
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
             f.write_all(bytes)?;
             f.sync_all()?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            fs::rename(&tmp, target)
+            drop(f);
+            fs::rename(&tmp, target)?;
+            if let Some(parent) = target.parent()
+                && let Ok(dir_fd) = fs::File::open(parent)
+            {
+                let _ = dir_fd.sync_all();
+            }
+            Ok(())
         })();
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
@@ -538,7 +556,13 @@ fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> EdgeResult<()> {
         }
 
         let mut needed: u32 = 0;
-        let _ = GetTokenInformation(token_handle, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        let _ = GetTokenInformation(
+            token_handle,
+            TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
         if needed == 0 {
             CloseHandle(token_handle);
             return Err(EdgeError::Credentials(
@@ -649,21 +673,36 @@ fn windows_atomic_replace(src: &Path, dst: &Path) -> EdgeResult<()> {
 }
 
 fn load_or_create_key_file(key_path: &Path) -> EdgeResult<Zeroizing<[u8; AES_KEY_BYTES]>> {
-    if key_path.exists() {
-        let raw_hex = Zeroizing::new(fs::read_to_string(key_path)?);
-        let decoded = Zeroizing::new(
-            hex::decode(raw_hex.trim())
-                .map_err(|e| EdgeError::Credentials(format!("invalid key file hex: {e}")))?,
-        );
-        if decoded.len() != AES_KEY_BYTES {
-            return Err(EdgeError::Credentials(format!(
-                "invalid key file length at {}",
-                key_path.display()
-            )));
+    match fs::symlink_metadata(key_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(EdgeError::Credentials(format!(
+                    "refusing to load non-regular or symlink key file at {}",
+                    key_path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+            }
+            let raw_hex = Zeroizing::new(fs::read_to_string(key_path)?);
+            let decoded = Zeroizing::new(
+                hex::decode(raw_hex.trim())
+                    .map_err(|e| EdgeError::Credentials(format!("invalid key file hex: {e}")))?,
+            );
+            if decoded.len() != AES_KEY_BYTES {
+                return Err(EdgeError::Credentials(format!(
+                    "invalid key file length at {}",
+                    key_path.display()
+                )));
+            }
+            let mut out = Zeroizing::new([0u8; AES_KEY_BYTES]);
+            out.copy_from_slice(&decoded);
+            return Ok(out);
         }
-        let mut out = Zeroizing::new([0u8; AES_KEY_BYTES]);
-        out.copy_from_slice(&decoded);
-        return Ok(out);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(EdgeError::Io(e)),
     }
 
     let mut key = Zeroizing::new([0u8; AES_KEY_BYTES]);

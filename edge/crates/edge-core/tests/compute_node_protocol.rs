@@ -48,14 +48,17 @@ async fn live_reverse_ws_register_dispatch_permission_cancel_and_resilience() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let ws = accept_hdr_async(stream, |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-            if let Some(auth) = req.headers().get("authorization")
-                && auth.to_str().ok() == Some("Bearer fdbnode_live_tok")
-            {
-                saw_auth_srv.store(true, Ordering::SeqCst);
-            }
-            Ok(resp)
-        })
+        let ws = accept_hdr_async(
+            stream,
+            |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                if let Some(auth) = req.headers().get("authorization")
+                    && auth.to_str().ok() == Some("Bearer fdbnode_live_tok")
+                {
+                    saw_auth_srv.store(true, Ordering::SeqCst);
+                }
+                Ok(resp)
+            },
+        )
         .await
         .unwrap();
 
@@ -64,7 +67,10 @@ async fn live_reverse_ws_register_dispatch_permission_cancel_and_resilience() {
         // 1. Expect node.register_capabilities immediately on connect
         let first = read.next().await.unwrap().unwrap();
         let cap_frame: NodeRpcFrame = serde_json::from_str(first.to_text().unwrap()).unwrap();
-        assert_eq!(cap_frame.method.as_deref(), Some(METHOD_NODE_REGISTER_CAPABILITIES));
+        assert_eq!(
+            cap_frame.method.as_deref(),
+            Some(METHOD_NODE_REGISTER_CAPABILITIES)
+        );
         saw_register_srv.store(true, Ordering::SeqCst);
         let ack = NodeRpcFrame::ok_response(
             cap_frame.id.unwrap(),
@@ -118,9 +124,11 @@ async fn live_reverse_ws_register_dispatch_permission_cancel_and_resilience() {
                         "note": "ok"
                     }),
                 );
-                sink.send(Message::Text(serde_json::to_string(&perm_resp).unwrap().into()))
-                    .await
-                    .unwrap();
+                sink.send(Message::Text(
+                    serde_json::to_string(&perm_resp).unwrap().into(),
+                ))
+                .await
+                .unwrap();
             } else if f.method.as_deref() == Some(METHOD_RUN_EVENT) {
                 saw_run_event_srv.store(true, Ordering::SeqCst);
             }
@@ -138,9 +146,11 @@ async fn live_reverse_ws_register_dispatch_permission_cancel_and_resilience() {
             METHOD_RUN_CANCEL,
             serde_json::json!({ "run_id": "live-run-1", "reason": "stop" }),
         );
-        sink.send(Message::Text(serde_json::to_string(&cancel_req).unwrap().into()))
-            .await
-            .unwrap();
+        sink.send(Message::Text(
+            serde_json::to_string(&cancel_req).unwrap().into(),
+        ))
+        .await
+        .unwrap();
         let cancel_msg = tokio::time::timeout(Duration::from_secs(3), read.next())
             .await
             .unwrap()
@@ -165,7 +175,9 @@ async fn live_reverse_ws_register_dispatch_permission_cancel_and_resilience() {
             browser_automation: false,
         })
         .await;
-    client.set_allowed_roots(vec![dir.path().to_path_buf()]).await;
+    client
+        .set_allowed_roots(vec![dir.path().to_path_buf()])
+        .await;
 
     let perm_approved = Arc::new(AtomicBool::new(false));
     let perm_approved_cb = perm_approved.clone();
@@ -306,7 +318,10 @@ async fn live_reverse_ws_http_401_triggers_offboarding_and_503_retries_with_back
     .await
     .expect("HTTP 401 must exit WS loop immediately")
     .unwrap();
-    assert_eq!(offboard_code.load(Ordering::SeqCst), WS_CLOSE_CODE_AUTH_REVOKED);
+    assert_eq!(
+        offboard_code.load(Ordering::SeqCst),
+        WS_CLOSE_CODE_AUTH_REVOKED
+    );
     srv_401.abort();
 
     // Case 2: Transient HTTP 503 retries with backoff (does NOT trigger offboarding)
@@ -347,7 +362,10 @@ async fn live_reverse_ws_http_401_triggers_offboarding_and_503_retries_with_back
     });
     client2.clone().run_ws_loop(tok2).await.unwrap();
     assert!(!offboarded2.load(Ordering::SeqCst));
-    assert!(attempts.load(Ordering::SeqCst) >= 2, "expected reconnect retries on 503");
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected reconnect retries on 503"
+    );
     srv_503.abort();
 }
 
@@ -366,7 +384,8 @@ async fn live_http_heartbeat_loop_handles_failures_recovery_and_offline_release(
         .route(
             "/api/v1/compute-nodes/heartbeat",
             post(
-                |State(st): State<Arc<HbState>>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                |State(st): State<Arc<HbState>>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
                     let n = st.calls.fetch_add(1, Ordering::SeqCst);
                     if body["status"] == "offline" {
                         st.saw_offline.store(true, Ordering::SeqCst);
@@ -436,14 +455,25 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
     };
 
     // Forbidden shell/exec parameters
-    for forbidden in ["shell", "command", "cmd", "binary", "executable", "bin", "execPath"] {
+    for forbidden in [
+        "shell",
+        "command",
+        "cmd",
+        "binary",
+        "executable",
+        "bin",
+        "execPath",
+    ] {
         let p = serde_json::json!({
             "run_id": "r1",
             "engine": "pi",
             "cwd": dir.path().to_string_lossy(),
             forbidden: "/bin/sh"
         });
-        assert!(validate_run_dispatch_params(&p, caps, &roots).is_err(), "{forbidden} must be rejected");
+        assert!(
+            validate_run_dispatch_params(&p, caps, &roots).is_err(),
+            "{forbidden} must be rejected"
+        );
     }
 
     // Forbidden env keys
@@ -462,7 +492,10 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
             "cwd": dir.path().to_string_lossy(),
             "env": { env_key: "evil" }
         });
-        assert!(validate_run_dispatch_params(&p, caps, &roots).is_err(), "env {env_key} must be rejected");
+        assert!(
+            validate_run_dispatch_params(&p, caps, &roots).is_err(),
+            "env {env_key} must be rejected"
+        );
     }
 
     // Disallowed engine, invalid run_id, >64 args, control char in arg
@@ -507,7 +540,13 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
     ))
     .unwrap();
     assert_eq!(
-        client.handle_raw_frame(&d1).await.unwrap().error.unwrap().code,
+        client
+            .handle_raw_frame(&d1)
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
         -32003
     );
 
@@ -522,7 +561,13 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
     assert!(client.handle_raw_frame(&d1).await.unwrap().error.is_none());
     // Duplicate run_id -> -32016
     assert_eq!(
-        client.handle_raw_frame(&d1).await.unwrap().error.unwrap().code,
+        client
+            .handle_raw_frame(&d1)
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
         -32016
     );
     // Second run when max_slots=1 -> -32017
@@ -533,31 +578,49 @@ async fn dispatch_validation_security_matrix_oversized_frame_and_llm_proxy_guard
     ))
     .unwrap();
     assert_eq!(
-        client.handle_raw_frame(&d2).await.unwrap().error.unwrap().code,
+        client
+            .handle_raw_frame(&d2)
+            .await
+            .unwrap()
+            .error
+            .unwrap()
+            .code,
         -32017
     );
 
     // local_llm.proxy validation guards
-    assert!(validate_local_llm_proxy_params(
-        &serde_json::json!({"engine": "ollama", "method": "GET", "path": "/api/tags"}),
-        LocalCapabilities::default()
-    ).is_err());
+    assert!(
+        validate_local_llm_proxy_params(
+            &serde_json::json!({"engine": "ollama", "method": "GET", "path": "/api/tags"}),
+            LocalCapabilities::default()
+        )
+        .is_err()
+    );
     assert!(validate_local_llm_proxy_params(
         &serde_json::json!({"engine": "ollama", "method": "GET", "path": "/api/tags", "url": "http://169.254.169.254"}),
         caps
     ).is_err());
-    assert!(validate_local_llm_proxy_params(
-        &serde_json::json!({"engine": "ollama", "method": "DELETE", "path": "/api/tags"}),
-        caps
-    ).is_err());
-    assert!(validate_local_llm_proxy_params(
-        &serde_json::json!({"engine": "ollama", "method": "GET", "path": "/admin/secret"}),
-        caps
-    ).is_err());
-    assert!(validate_local_llm_proxy_params(
-        &serde_json::json!({"engine": "unknown_llm", "method": "GET", "path": "/v1/models"}),
-        caps
-    ).is_err());
+    assert!(
+        validate_local_llm_proxy_params(
+            &serde_json::json!({"engine": "ollama", "method": "DELETE", "path": "/api/tags"}),
+            caps
+        )
+        .is_err()
+    );
+    assert!(
+        validate_local_llm_proxy_params(
+            &serde_json::json!({"engine": "ollama", "method": "GET", "path": "/admin/secret"}),
+            caps
+        )
+        .is_err()
+    );
+    assert!(
+        validate_local_llm_proxy_params(
+            &serde_json::json!({"engine": "unknown_llm", "method": "GET", "path": "/v1/models"}),
+            caps
+        )
+        .is_err()
+    );
 
     // send_permission_request when disconnected fails with WS_NOT_CONNECTED
     let perm_err = client
@@ -602,12 +665,14 @@ async fn local_llm_proxy_e2e_handles_get_post_redirect_block_and_oversized_respo
         )
         .route(
             "/api/chat",
-            post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
-                axum::Json(serde_json::json!({
-                    "echo_model": body["model"],
-                    "done": true
-                }))
-            }),
+            post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    axum::Json(serde_json::json!({
+                        "echo_model": body["model"],
+                        "done": true
+                    }))
+                },
+            ),
         )
         .route(
             "/api/generate",
@@ -672,7 +737,10 @@ async fn local_llm_proxy_e2e_handles_get_post_redirect_block_and_oversized_respo
     .unwrap();
     let post_resp = client.handle_raw_frame(&post_req).await.unwrap();
     assert!(post_resp.error.is_none());
-    assert_eq!(post_resp.result.unwrap()["body"]["echo_model"], "qwen2.5:7b");
+    assert_eq!(
+        post_resp.result.unwrap()["body"]["echo_model"],
+        "qwen2.5:7b"
+    );
 
     // 3. HTTP 302 redirect is blocked as SSRF (-32012)
     let redir_req = serde_json::to_string(&NodeRpcFrame::request(
@@ -769,7 +837,10 @@ async fn permission_request_timeout_cleans_up_pending_and_disconnect_wakes_waite
         )
         .await
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(2), "waiter should wake immediately on WS drop");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waiter should wake immediately on WS drop"
+    );
     assert!(matches!(d_err, edge_core::EdgeError::Ipc(_)));
 
     shutdown.cancel();
@@ -831,7 +902,11 @@ async fn seal35_security_utf8_truncation_ws_scheme_env_flags_and_discovery_unity
     assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "omp"));
     assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "cline"));
     assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "codex-acp"));
-    assert!(LOCAL_CLI_AGENT_SPECS.iter().any(|s| s.id == "claude-agent-acp"));
+    assert!(
+        LOCAL_CLI_AGENT_SPECS
+            .iter()
+            .any(|s| s.id == "claude-agent-acp")
+    );
 
     // 4. Expanded forbidden env keys & dangerous permission-bypass CLI flags (Finding #5)
     for bad_env in [
@@ -877,7 +952,10 @@ async fn seal35_security_utf8_truncation_ws_scheme_env_flags_and_discovery_unity
             caps,
             &roots,
         );
-        assert!(res.is_err(), "expected dangerous args {bad_args:?} to be rejected");
+        assert!(
+            res.is_err(),
+            "expected dangerous args {bad_args:?} to be rejected"
+        );
     }
 }
 
@@ -932,7 +1010,9 @@ async fn seal35_heartbeat_401_offboards_and_utf8_error_body_never_panics() {
 
 #[tokio::test]
 async fn seal35_task_executor_raii_slot_guard_releases_on_future_drop() {
-    use edge_core::task_executor::{LocalTaskExecutor, LocalTaskRequest, LocalOllamaChatInput, OllamaChatMessage};
+    use edge_core::task_executor::{
+        LocalOllamaChatInput, LocalTaskExecutor, LocalTaskRequest, OllamaChatMessage,
+    };
 
     // Slow mock Ollama server that stalls for 5s so we can drop the future mid-await.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -967,7 +1047,10 @@ async fn seal35_task_executor_raii_slot_guard_releases_on_future_drop() {
 
     // Start execute() and immediately cancel/drop the future after 80ms
     let res = tokio::time::timeout(Duration::from_millis(80), exec.execute(req)).await;
-    assert!(res.is_err(), "expected outer timeout to drop execute() future");
+    assert!(
+        res.is_err(),
+        "expected outer timeout to drop execute() future"
+    );
     assert_eq!(
         exec.active_slots(),
         0,

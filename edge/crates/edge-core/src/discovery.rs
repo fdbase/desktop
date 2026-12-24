@@ -64,9 +64,19 @@ const SCRUBBED_PROBE_ENV_KEYS: &[&str] = &[
     "FDBASE_DATABASE_URL",
     "FDBASE_DATABASE_DIRECT_URL",
     "FDBASE_MASTER_KEY",
+    "FDBASE_IPC_TOKEN",
+    "FDBASE_NODE_TOKEN",
+    "FDBASE_API_TOKEN",
+    "FDBASE_PAT",
+    "FDBASE_SERVER_TOKEN",
+    "FDBASE_SECRET_KEY",
+    "FDBASE_ENCRYPTION_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
 ];
+
+const MAX_CLI_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_LOCAL_MODEL_PROBE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Canonical deny-list of dangerous environment variable keys that must never be injected into
 /// spawned local CLI harness child processes (covers dynamic linker hijacking, interpreter
@@ -106,6 +116,13 @@ pub const FORBIDDEN_HARNESS_ENV_KEYS: &[&str] = &[
     "FDBASE_DATABASE_URL",
     "FDBASE_DATABASE_DIRECT_URL",
     "FDBASE_MASTER_KEY",
+    "FDBASE_IPC_TOKEN",
+    "FDBASE_NODE_TOKEN",
+    "FDBASE_API_TOKEN",
+    "FDBASE_PAT",
+    "FDBASE_SERVER_TOKEN",
+    "FDBASE_SECRET_KEY",
+    "FDBASE_ENCRYPTION_KEY",
 ];
 
 /// Returns true if `key` is forbidden for caller-supplied harness environment overrides.
@@ -113,9 +130,7 @@ pub fn is_forbidden_env_key(key: &str) -> bool {
     let trimmed = key.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
-        || trimmed
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || b == b'=')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'=')
     {
         return true;
     }
@@ -133,10 +148,7 @@ pub fn apply_sanitized_extra_env(
     extra_env: &HashMap<String, String>,
     extra_scrub: &[&str],
 ) {
-    let extra_upper: HashSet<String> = extra_scrub
-        .iter()
-        .map(|k| k.to_ascii_uppercase())
-        .collect();
+    let extra_upper: HashSet<String> = extra_scrub.iter().map(|k| k.to_ascii_uppercase()).collect();
     for (k, v) in extra_env {
         if is_forbidden_env_key(k) {
             continue;
@@ -378,9 +390,7 @@ pub const LOCAL_MODEL_SERVER_SPECS: &[LocalModelServerSpec] = &[
 ];
 
 pub fn get_local_model_server_spec(engine: &str) -> Option<&'static LocalModelServerSpec> {
-    LOCAL_MODEL_SERVER_SPECS
-        .iter()
-        .find(|s| s.engine == engine)
+    LOCAL_MODEL_SERVER_SPECS.iter().find(|s| s.engine == engine)
 }
 
 /// Resolves the loopback base URL for an allowlisted local model server.
@@ -675,10 +685,7 @@ pub fn default_edge_data_dir() -> PathBuf {
 
 /// Returns a sanitized copy of the current process environment with sensitive keys scrubbed.
 pub fn build_sanitized_env(extra_scrub: &[&str]) -> HashMap<String, String> {
-    let extra_upper: HashSet<String> = extra_scrub
-        .iter()
-        .map(|k| k.to_ascii_uppercase())
-        .collect();
+    let extra_upper: HashSet<String> = extra_scrub.iter().map(|k| k.to_ascii_uppercase()).collect();
     std::env::vars()
         .filter(|(k, _)| {
             let up = k.to_ascii_uppercase();
@@ -745,11 +752,7 @@ pub async fn discover_local_intelligence_with_options(
     });
 
     let (cli_agents, local_models) = tokio::join!(join_all(cli_futs), join_all(model_futs));
-    let installed_agents = cli_agents
-        .iter()
-        .filter(|a| a.available)
-        .cloned()
-        .collect();
+    let installed_agents = cli_agents.iter().filter(|a| a.available).cloned().collect();
 
     let result = LocalIntelligenceDiscoveryResult {
         discovered_at: Utc::now().to_rfc3339(),
@@ -762,13 +765,62 @@ pub async fn discover_local_intelligence_with_options(
     result
 }
 
+async fn resolve_binary_in_dirs_async(binary_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if binary_name.is_empty()
+        || binary_name.contains('/')
+        || binary_name.contains('\\')
+        || binary_name.contains("..")
+        || binary_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_string())
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    #[cfg(not(windows))]
+    let exts = vec![String::new()];
+
+    for dir in dirs {
+        for ext in &exts {
+            let candidate = dir.join(format!("{binary_name}{ext}"));
+            if is_executable_file_async(&candidate).await {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn is_executable_file_async(path: &Path) -> bool {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 async fn probe_single_cli_agent(
     spec: &LocalCliAgentSpec,
     search_dirs: &[PathBuf],
     sanitized_env: &HashMap<String, String>,
     home_dir: Option<&Path>,
 ) -> DiscoveredCliAgent {
-    let Some(resolved) = resolve_binary_in_dirs(spec.binary, search_dirs) else {
+    let Some(resolved) = resolve_binary_in_dirs_async(spec.binary, search_dirs).await else {
         return DiscoveredCliAgent {
             id: spec.id.to_string(),
             display_name: spec.display_name.to_string(),
@@ -783,7 +835,8 @@ async fn probe_single_cli_agent(
     };
 
     let version = probe_cli_version(&resolved, spec.version_args, sanitized_env).await;
-    let auth_ready = detect_auth_ready(spec, &resolved, version.is_some(), sanitized_env, home_dir).await;
+    let auth_ready =
+        detect_auth_ready(spec, &resolved, version.is_some(), sanitized_env, home_dir).await;
 
     DiscoveredCliAgent {
         id: spec.id.to_string(),
@@ -803,19 +856,55 @@ async fn probe_cli_version(
     args: &[&str],
     env: &HashMap<String, String>,
 ) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
     let mut cmd = Command::new(binary);
-    cmd.args(args).env_clear().envs(env).kill_on_drop(true);
-    let output = tokio::time::timeout(
+    cmd.args(args)
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let res = tokio::time::timeout(
         Duration::from_millis(DEFAULT_CLI_PROBE_TIMEOUT_MS),
-        cmd.output(),
+        async move {
+            let read_bounded = |stream: Option<tokio::process::ChildStdout>| async move {
+                let mut buf = Vec::new();
+                if let Some(s) = stream {
+                    let _ = s
+                        .take(MAX_CLI_PROBE_OUTPUT_BYTES)
+                        .read_to_end(&mut buf)
+                        .await;
+                }
+                buf
+            };
+            let read_err_bounded = |stream: Option<tokio::process::ChildStderr>| async move {
+                let mut buf = Vec::new();
+                if let Some(s) = stream {
+                    let _ = s
+                        .take(MAX_CLI_PROBE_OUTPUT_BYTES)
+                        .read_to_end(&mut buf)
+                        .await;
+                }
+                buf
+            };
+            let (out_bytes, err_bytes, _) =
+                tokio::join!(read_bounded(stdout), read_err_bounded(stderr), child.wait());
+            (out_bytes, err_bytes)
+        },
     )
     .await
-    .ok()?
     .ok()?;
+
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&res.0),
+        String::from_utf8_lossy(&res.1)
     );
     combined
         .lines()
@@ -862,7 +951,7 @@ async fn detect_auth_ready(
     }
     if let Some(home) = home_dir {
         for rel in spec.auth_marker_rel_paths {
-            if let Ok(meta) = std::fs::metadata(home.join(rel))
+            if let Ok(meta) = tokio::fs::metadata(home.join(rel)).await
                 && (meta.is_dir() || (meta.is_file() && meta.len() > 0))
             {
                 return true;
@@ -909,7 +998,22 @@ async fn probe_local_model_server(
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let Ok(payload) = resp.json::<serde_json::Value>().await else {
+    let Ok(raw_body) =
+        crate::compute_node::read_reqwest_body_bounded(resp, MAX_LOCAL_MODEL_PROBE_RESPONSE_BYTES)
+            .await
+    else {
+        return DiscoveredLocalModelServer {
+            engine: spec.engine.to_string(),
+            base_url,
+            probe_url,
+            protocol: spec.protocol.to_string(),
+            status: "unreachable".to_string(),
+            latency_ms: None,
+            models: Vec::new(),
+            model_details: None,
+        };
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&raw_body) else {
         return DiscoveredLocalModelServer {
             engine: spec.engine.to_string(),
             base_url,
@@ -961,7 +1065,9 @@ async fn probe_local_model_server(
     }
 }
 
-pub fn parse_ollama_tags_details(payload: &serde_json::Value) -> Option<Vec<DiscoveredLocalModelDetail>> {
+pub fn parse_ollama_tags_details(
+    payload: &serde_json::Value,
+) -> Option<Vec<DiscoveredLocalModelDetail>> {
     let arr = payload.get("models")?.as_array()?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -1065,7 +1171,11 @@ mod tests {
         for (got, spec) in cold.cli_agents.iter().zip(LOCAL_CLI_AGENT_SPECS.iter()) {
             assert_eq!(got.id, spec.id);
         }
-        for (got, spec) in cold.local_models.iter().zip(LOCAL_MODEL_SERVER_SPECS.iter()) {
+        for (got, spec) in cold
+            .local_models
+            .iter()
+            .zip(LOCAL_MODEL_SERVER_SPECS.iter())
+        {
             assert_eq!(got.engine, spec.engine);
         }
         // Even cold concurrent discovery should complete well below the old serial worst-case (33s)
@@ -1088,5 +1198,33 @@ mod tests {
         let t_client = Instant::now();
         let _client = build_loopback_http_client(Duration::from_millis(500)).unwrap();
         assert!(t_client.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn forbidden_env_keys_scrub_fdbase_and_linker_secrets() {
+        for forbidden in [
+            "FDBASE_IPC_TOKEN",
+            "FDBASE_NODE_TOKEN",
+            "FDBASE_API_TOKEN",
+            "FDBASE_PAT",
+            "FDBASE_MASTER_KEY",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(
+                is_forbidden_env_key(forbidden),
+                "expected {forbidden} to be forbidden"
+            );
+        }
+        let mut base = HashMap::new();
+        let mut extra = HashMap::new();
+        extra.insert("FDBASE_IPC_TOKEN".to_string(), "secret".to_string());
+        extra.insert("FDBASE_NODE_TOKEN".to_string(), "secret".to_string());
+        extra.insert("SAFE_VAR".to_string(), "ok".to_string());
+        apply_sanitized_extra_env(&mut base, &extra, &[]);
+        assert!(!base.contains_key("FDBASE_IPC_TOKEN"));
+        assert!(!base.contains_key("FDBASE_NODE_TOKEN"));
+        assert_eq!(base.get("SAFE_VAR").map(String::as_str), Some("ok"));
     }
 }
