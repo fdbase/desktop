@@ -771,14 +771,24 @@ export function formatUpdateStatusText(st) {
 
 export function normalizeInputUrl(raw) {
   const trimmed = String(raw || "").trim();
-  if (!trimmed) return "";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return trimmed;
-  const isLoopback = RE_LOOPBACK_INPUT.test(trimmed);
-  return `${isLoopback ? "http" : "https"}://${trimmed}`;
+  if (!trimmed || /[\u0000-\u001f\u007f-\u009f]/.test(trimmed)) return "";
+  if (/^(?:javascript|data|file|vbscript|blob|smb|about):/i.test(trimmed)) return "";
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+    ? trimmed
+    : `${RE_LOOPBACK_INPUT.test(trimmed) ? "http" : "https"}://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname || parsed.username || parsed.password) {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
 }
 
 export function isPairDeepLinkInput(raw) {
-  return /^fdb:\/\/pair(?:\?|$)/i.test(String(raw || "").trim());
+  return /^fdb:\/\/pair\/?(?:\?|$)/i.test(String(raw || "").trim());
 }
 
 export function formatSpkiGroups(raw) {

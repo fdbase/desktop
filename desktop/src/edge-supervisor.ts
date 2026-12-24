@@ -31,7 +31,7 @@ export interface EdgeSupervisorOptions {
   readonly appVersion: string; readonly dataDir: string; readonly ipcPath?: string; readonly binaryPath?: string;
   readonly fileKeystore?: boolean; readonly strictVersionCheck?: boolean; readonly readyTimeoutMs?: number; readonly shutdownTimeoutMs?: number;
   readonly ipcMaxSockets?: number; readonly audioLevelThrottleMs?: number; readonly localRunEventBatchMs?: number; readonly isPackaged?: boolean;
-  readonly autoRestartOnCrash?: boolean; readonly maxCrashRestarts?: number; readonly crashBackoffBaseMs?: number;
+  readonly autoRestartOnCrash?: boolean; readonly maxCrashRestarts?: number; readonly crashBackoffBaseMs?: number; readonly sseReconnectBaseMs?: number;
   readonly maxIpcResponseBytes?: number; readonly maxSseBufferBytes?: number; readonly onRestarted?: () => void | Promise<void>;
   readonly logger?: { info(m: string, ...a: unknown[]): void; warn(m: string, ...a: unknown[]): void; error(m: string, ...a: unknown[]): void };
 }
@@ -143,7 +143,7 @@ export class EdgeSupervisor {
     });
 
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (c: string) => { for (const line of c.split(/\r?\n/)) if (line.trim()) this.recordLog("info", line); });
+    child.stderr?.on("data", (c: string) => { for (const line of c.split(/\r?\n/)) if (line.trim()) this.recordLog("info", line.replaceAll(token, "[REDACTED]")); });
     if (!child.stdin || !child.stdout) { await this.forceKill(); throw new Error("fdbase-edge spawned without stdin/stdout pipes"); }
     child.stdin.on("error", () => {});
     // Inject 256-bit token via stdin first-line JSON; keep stdin open (NEVER end/unref).
@@ -342,7 +342,8 @@ export class EdgeSupervisor {
 
   private scheduleSseReconnect(): void {
     if (this.shuttingDown || !this.isRunning || this.sseReconnectTimer) return;
-    const delayMs = Math.min(500 * (2 ** Math.min(this.sseReconnectAttempt, 5)), MAX_SSE_BACKOFF_MS);
+    const baseMs = Math.max(10, this.opts.sseReconnectBaseMs ?? 500);
+    const delayMs = Math.min(baseMs * (2 ** Math.min(this.sseReconnectAttempt, 5)), MAX_SSE_BACKOFF_MS);
     this.sseReconnectAttempt += 1;
     this.sseReconnectTimer = setTimeout(() => { this.sseReconnectTimer = null; this.connectSse(); }, delayMs);
     this.sseReconnectTimer.unref();

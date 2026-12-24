@@ -101,16 +101,18 @@ export class DesktopOidcLoopbackManager {
   cancelAll(reason = "cancelled"): void { if (this.pending && !this.pending.settled) this.finishPending({ ok: false, errorCode: "OIDC_CANCELLED", rawDetail: reason }); }
 
   private async handleLoopbackHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (req.method !== "GET") { res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", Allow: "GET", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }); res.end("Method Not Allowed"); return; }
+    const plainHeaders = { ...LOOPBACK_HEADERS, "Content-Type": "text/plain; charset=utf-8" };
+    if (req.method !== "GET") { res.writeHead(405, { ...plainHeaders, Allow: "GET" }); res.end("Method Not Allowed"); return; }
     const acceptLang = typeof req.headers["accept-language"] === "string" ? req.headers["accept-language"] : undefined;
     const sendHtml = (status: number, ok: boolean, kind?: OidcLoopbackErrorKind, extra?: Record<string, string>, cb?: () => void) => {
       res.writeHead(status, extra ? { ...LOOPBACK_HEADERS, ...extra } : LOOPBACK_HEADERS);
       res.end(renderLoopbackHtml(ok, acceptLang, kind), cb);
     };
     const flow = this.pending;
-    if (!flow || flow.settled) return sendHtml(410, false, "expired");
-    const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${flow.port}`);
-    if (reqUrl.pathname !== "/cb") { res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" }); res.end("Not Found"); return; }
+    if (!flow || flow.settled || Date.now() > flow.expiresAt) return sendHtml(410, false, "expired");
+    let reqUrl: URL;
+    try { reqUrl = new URL(req.url || "/", `http://127.0.0.1:${flow.port}`); } catch { return sendHtml(400, false, "missing_params"); }
+    if (reqUrl.pathname !== "/cb") { res.writeHead(404, plainHeaders); res.end("Not Found"); return; }
     const code = reqUrl.searchParams.get("code")?.trim() ?? "";
     const rawOrigin = reqUrl.searchParams.get("origin")?.trim() ?? "";
     if (!isValidOidcCode(code) || !rawOrigin) return sendHtml(400, false, "missing_params");
