@@ -546,12 +546,11 @@ pub fn validate_run_dispatch_params(
         }
     }
 
-    let mut params: WsRunDispatchParams =
-        serde_json::from_value(raw.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32602,
-            error_code: "INVALID_PARAMS",
-            message: format!("invalid run.dispatch params: {e}"),
-        })?;
+    let mut params = WsRunDispatchParams::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+        rpc_code: -32602,
+        error_code: "INVALID_PARAMS",
+        message: format!("invalid run.dispatch params: {e}"),
+    })?;
     params.run_id = params.run_id.trim().to_string();
     if params.run_id.is_empty()
         || params.run_id.len() > 128
@@ -647,12 +646,11 @@ pub fn validate_local_llm_proxy_params(
         });
     }
 
-    let mut req: LocalLlmProxyRequest =
-        serde_json::from_value(raw.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
-            rpc_code: -32602,
-            error_code: "INVALID_PARAMS",
-            message: format!("invalid local_llm.proxy params: {e}"),
-        })?;
+    let mut req = LocalLlmProxyRequest::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+        rpc_code: -32602,
+        error_code: "INVALID_PARAMS",
+        message: format!("invalid local_llm.proxy params: {e}"),
+    })?;
     req.method = req.method.to_ascii_uppercase();
     if req.method != "GET" && req.method != "POST" {
         return Err(EdgeError::ComputeNodeRpc {
@@ -871,9 +869,9 @@ impl ComputeNodeClient {
         self.set_dispatch_handler(Arc::new(move |params, ev_tx, cancel_token| {
             let client = Arc::clone(&client_ref);
             tokio::spawn(async move {
-                let run_id = params.run_id.clone();
-                let dispatch_conv_id = params.conversation_id.clone();
-                let dispatch_space_id = params.space_id.clone();
+                let run_id = params.run_id;
+                let dispatch_conv_id = params.conversation_id;
+                let dispatch_space_id = params.space_id;
                 let roots = client.allowed_roots.read().await.clone();
                 let req = LocalHarnessRunRequest {
                     run_id: run_id.clone(),
@@ -881,13 +879,13 @@ impl ComputeNodeClient {
                     conversation_id: dispatch_conv_id.clone(),
                     lease_epoch: None,
                     external_message_id: None,
-                    engine: params.engine.clone(),
-                    prompt: params.prompt.clone().unwrap_or_default(),
-                    cwd: params.cwd.clone(),
+                    engine: params.engine,
+                    prompt: params.prompt.unwrap_or_default(),
+                    cwd: params.cwd,
                     model: None,
                     external_session_id: None,
-                    args: params.args.clone(),
-                    env: params.env.clone().unwrap_or_default(),
+                    args: params.args,
+                    env: params.env.unwrap_or_default(),
                     mcp_servers: Vec::new(),
                     billing_mode: None,
                     allow_personal_cli_opt_in: false,
@@ -1150,7 +1148,6 @@ impl ComputeNodeClient {
     pub async fn build_heartbeat_payload(&self, status: &str) -> ComputeNodeHeartbeatPayload {
         let hw = collect_host_hardware_info();
         let caps = *self.local_capabilities.read().await;
-        let discovery = self.last_discovery.read().await.clone();
         let active_slots = if status == "offline" {
             0
         } else {
@@ -1175,23 +1172,29 @@ impl ComputeNodeClient {
 
         let cap_map = build_capabilities_map(caps);
 
-        let installed_agents = if caps.local_cli_agents {
-            discovery
-                .as_ref()
-                .map(|d| d.installed_agents.iter().map(HeartbeatInstalledAgent::from).collect())
+        let (installed_agents, local_models) = if caps.local_cli_agents || caps.local_model_bridge {
+            let discovery = self.last_discovery.read().await;
+            let agents = if caps.local_cli_agents {
+                discovery
+                    .as_ref()
+                    .map(|d| d.installed_agents.iter().map(HeartbeatInstalledAgent::from).collect())
+            } else {
+                None
+            };
+            let models = if caps.local_model_bridge {
+                discovery.as_ref().map(|d| {
+                    d.local_models
+                        .iter()
+                        .filter(|m| m.status == "online")
+                        .map(HeartbeatLocalModel::from)
+                        .collect()
+                })
+            } else {
+                None
+            };
+            (agents, models)
         } else {
-            None
-        };
-        let local_models = if caps.local_model_bridge {
-            discovery.as_ref().map(|d| {
-                d.local_models
-                    .iter()
-                    .filter(|m| m.status == "online")
-                    .map(HeartbeatLocalModel::from)
-                    .collect()
-            })
-        } else {
-            None
+            (None, None)
         };
 
         ComputeNodeHeartbeatPayload {
@@ -1213,31 +1216,36 @@ impl ComputeNodeClient {
 
     pub async fn build_register_capabilities_payload(&self) -> NodeCapabilitiesPayload {
         let caps = *self.local_capabilities.read().await;
-        let discovery = self.last_discovery.read().await.clone();
         let active_slots = self.active_runs.lock().await.len();
         let allowed_roots_count = self.allowed_roots.read().await.len();
 
-        let installed_agents = if caps.local_cli_agents {
-            discovery
-                .as_ref()
-                .map(|d| d.installed_agents.clone())
-                .unwrap_or_default()
+        let (installed_agents, local_models) = if caps.local_cli_agents || caps.local_model_bridge {
+            let discovery = self.last_discovery.read().await;
+            let agents = if caps.local_cli_agents {
+                discovery
+                    .as_ref()
+                    .map(|d| d.installed_agents.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let models = if caps.local_model_bridge {
+                discovery
+                    .as_ref()
+                    .map(|d| {
+                        d.local_models
+                            .iter()
+                            .filter(|m| m.status == "online")
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (agents, models)
         } else {
-            Vec::new()
-        };
-        let local_models = if caps.local_model_bridge {
-            discovery
-                .as_ref()
-                .map(|d| {
-                    d.local_models
-                        .iter()
-                        .filter(|m| m.status == "online")
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         NodeCapabilitiesPayload {
@@ -1470,9 +1478,9 @@ impl ComputeNodeClient {
     }
 
     async fn handle_inbound_request(&self, frame: NodeRpcFrame) -> Option<NodeRpcFrame> {
-        let method = frame.method.as_deref().unwrap_or_default();
-        let req_id = frame.id.clone();
+        let req_id = frame.id;
         let params = frame.params.unwrap_or(serde_json::Value::Null);
+        let method = frame.method.as_deref().unwrap_or_default();
 
         let result: EdgeResult<serde_json::Value> = match method {
             METHOD_RUN_DISPATCH => self.handle_run_dispatch(&params).await,
@@ -1551,22 +1559,23 @@ impl ComputeNodeClient {
                 }
             }
         });
-        let _handle = handler(validated.clone(), ev_tx, cancel_token);
+        let ack_run_id = validated.run_id.clone();
+        let ack_engine = validated.engine.clone();
+        let _handle = handler(validated, ev_tx, cancel_token);
 
         Ok(serde_json::json!({
-            "run_id": validated.run_id,
-            "engine": validated.engine,
+            "run_id": ack_run_id,
+            "engine": ack_engine,
             "status": "dispatched",
         }))
     }
 
     async fn handle_run_cancel(&self, params: &serde_json::Value) -> EdgeResult<serde_json::Value> {
-        let parsed: WsRunCancelParams =
-            serde_json::from_value(params.clone()).map_err(|e| EdgeError::ComputeNodeRpc {
-                rpc_code: -32602,
-                error_code: "INVALID_PARAMS",
-                message: format!("invalid run.cancel params: {e}"),
-            })?;
+        let parsed = WsRunCancelParams::deserialize(params).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid run.cancel params: {e}"),
+        })?;
         let cancelled = if let Some(tok) = self.active_runs.lock().await.remove(&parsed.run_id) {
             tok.cancel();
             true
@@ -2133,5 +2142,61 @@ mod tests {
         assert!(ag.get("resolved_path").is_none(), "Huma rejects resolved_path");
         let lm = &val["local_models"][0];
         assert!(lm.get("model_details").is_none(), "Huma rejects model_details");
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_respects_multibyte_char_boundaries() {
+        let s = "hello世界!";
+        assert_eq!(truncate_utf8_bytes(s, 100), s);
+        assert_eq!(truncate_utf8_bytes(s, 5), "hello");
+        // '世' occupies bytes 5..8 -> slicing at 6 or 7 must step back to 5 without panicking.
+        assert_eq!(truncate_utf8_bytes(s, 6), "hello");
+        assert_eq!(truncate_utf8_bytes(s, 7), "hello");
+        assert_eq!(truncate_utf8_bytes(s, 8), "hello世");
+        assert_eq!(truncate_utf8_bytes(s, 0), "");
+    }
+
+    #[test]
+    fn validate_run_dispatch_and_proxy_reject_injection_and_ssrf() {
+        let dir = tempdir().unwrap();
+        let caps = LocalCapabilities {
+            local_cli_agents: true,
+            local_model_bridge: true,
+            local_files: true,
+            browser_automation: false,
+        };
+        // Forbidden shell parameter blocked without cloning params.
+        let bad_shell = serde_json::json!({
+            "run_id": "r1",
+            "engine": "pi",
+            "shell": "/bin/sh",
+            "cwd": dir.path().to_string_lossy()
+        });
+        assert!(validate_run_dispatch_params(&bad_shell, caps, &[dir.path().to_path_buf()]).is_err());
+
+        // Forbidden env key blocked.
+        let bad_env = serde_json::json!({
+            "run_id": "r2",
+            "engine": "pi",
+            "cwd": dir.path().to_string_lossy(),
+            "env": { "LD_PRELOAD": "/tmp/evil.so" }
+        });
+        assert!(validate_run_dispatch_params(&bad_env, caps, &[dir.path().to_path_buf()]).is_err());
+
+        // SSRF URL override & non-allowlisted inference path blocked.
+        let bad_url = serde_json::json!({
+            "engine": "ollama",
+            "method": "POST",
+            "path": "/api/tags",
+            "url": "http://169.254.169.254/latest/meta-data"
+        });
+        assert!(validate_local_llm_proxy_params(&bad_url, caps).is_err());
+
+        let bad_path = serde_json::json!({
+            "engine": "ollama",
+            "method": "GET",
+            "path": "/etc/passwd"
+        });
+        assert!(validate_local_llm_proxy_params(&bad_path, caps).is_err());
     }
 }

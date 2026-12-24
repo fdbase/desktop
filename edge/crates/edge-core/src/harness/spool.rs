@@ -6,6 +6,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -88,14 +89,20 @@ impl DeltaCoalescer {
                             }
                             break;
                         };
-                        match &ev.payload {
-                            LocalHarnessEventPayload::TextDelta { text, message_id }
-                            | LocalHarnessEventPayload::ThinkingDelta { text, message_id } => {
-                                let is_thinking = matches!(ev.payload, LocalHarnessEventPayload::ThinkingDelta { .. });
+                        let LocalHarnessEvent {
+                            run_id,
+                            server_id,
+                            conversation_id,
+                            seq,
+                            timestamp,
+                            payload,
+                        } = ev;
+                        match payload {
+                            LocalHarnessEventPayload::TextDelta { text, message_id } => {
                                 let can_merge = pending.as_ref().is_some_and(|p| {
-                                    p.is_thinking == is_thinking
-                                        && p.run_id == ev.run_id
-                                        && p.message_id == *message_id
+                                    !p.is_thinking
+                                        && p.run_id == run_id
+                                        && p.message_id == message_id
                                 });
                                 if !can_merge
                                     && let Some(p) = pending.take()
@@ -104,19 +111,19 @@ impl DeltaCoalescer {
                                     on_flush(vec![p.into_event()]);
                                 }
                                 if let Some(ref mut p) = pending {
-                                    p.text.push_str(text);
-                                    p.seq = ev.seq;
-                                    p.timestamp = ev.timestamp;
+                                    p.text.push_str(&text);
+                                    p.seq = seq;
+                                    p.timestamp = timestamp;
                                 } else {
                                     pending = Some(PendingDelta {
-                                        is_thinking,
-                                        run_id: ev.run_id,
-                                        server_id: ev.server_id,
-                                        conversation_id: ev.conversation_id,
-                                        message_id: message_id.clone(),
-                                        seq: ev.seq,
-                                        timestamp: ev.timestamp,
-                                        text: text.clone(),
+                                        is_thinking: false,
+                                        run_id,
+                                        server_id,
+                                        conversation_id,
+                                        message_id,
+                                        seq,
+                                        timestamp,
+                                        text,
                                     });
                                 }
                                 if pending.as_ref().is_some_and(|p| p.text.len() >= max_bytes) {
@@ -129,14 +136,59 @@ impl DeltaCoalescer {
                                     timer_active = true;
                                 }
                             }
-                            _ => {
+                            LocalHarnessEventPayload::ThinkingDelta { text, message_id } => {
+                                let can_merge = pending.as_ref().is_some_and(|p| {
+                                    p.is_thinking
+                                        && p.run_id == run_id
+                                        && p.message_id == message_id
+                                });
+                                if !can_merge
+                                    && let Some(p) = pending.take()
+                                {
+                                    timer_active = false;
+                                    on_flush(vec![p.into_event()]);
+                                }
+                                if let Some(ref mut p) = pending {
+                                    p.text.push_str(&text);
+                                    p.seq = seq;
+                                    p.timestamp = timestamp;
+                                } else {
+                                    pending = Some(PendingDelta {
+                                        is_thinking: true,
+                                        run_id,
+                                        server_id,
+                                        conversation_id,
+                                        message_id,
+                                        seq,
+                                        timestamp,
+                                        text,
+                                    });
+                                }
+                                if pending.as_ref().is_some_and(|p| p.text.len() >= max_bytes) {
+                                    if let Some(p) = pending.take() {
+                                        timer_active = false;
+                                        on_flush(vec![p.into_event()]);
+                                    }
+                                } else if !timer_active {
+                                    sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+                                    timer_active = true;
+                                }
+                            }
+                            other => {
                                 // Immediate 0ms flush preserving causal order.
                                 let mut batch = Vec::with_capacity(2);
                                 if let Some(p) = pending.take() {
                                     timer_active = false;
                                     batch.push(p.into_event());
                                 }
-                                batch.push(ev);
+                                batch.push(LocalHarnessEvent {
+                                    run_id,
+                                    server_id,
+                                    conversation_id,
+                                    seq,
+                                    timestamp,
+                                    payload: other,
+                                });
                                 on_flush(batch);
                             }
                         }
@@ -189,8 +241,8 @@ pub struct PendingSpoolEntry {
 }
 
 struct BoundedTombstones {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+    set: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
     cap: usize,
 }
 
@@ -208,7 +260,7 @@ impl BoundedTombstones {
     }
 
     fn insert(&mut self, key: String) {
-        if self.set.contains(&key) {
+        if self.set.contains(key.as_str()) {
             return;
         }
         if self.order.len() >= self.cap
@@ -216,13 +268,14 @@ impl BoundedTombstones {
         {
             self.set.remove(&oldest);
         }
-        self.order.push_back(key.clone());
-        self.set.insert(key);
+        let shared: Arc<str> = Arc::from(key);
+        self.order.push_back(Arc::clone(&shared));
+        self.set.insert(shared);
     }
 
     fn remove(&mut self, key: &str) {
         if self.set.remove(key)
-            && let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(pos) = self.order.iter().position(|k| k.as_ref() == key)
         {
             self.order.remove(pos);
         }
@@ -236,6 +289,7 @@ pub struct TransientRunSpool {
     spool_dir: PathBuf,
     max_bytes: u64,
     global_max_bytes: u64,
+    cached_global_bytes: AtomicU64,
     lock: Mutex<()>,
     acknowledged: Mutex<BoundedTombstones>,
 }
@@ -259,13 +313,19 @@ impl TransientRunSpool {
         ensure_private_dir(&dir)?;
         let per_run = max_bytes.max(1024);
         let global = global_max_bytes.max(per_run);
-        Ok(Arc::new(Self {
+        let spool = Arc::new(Self {
             spool_dir: dir,
             max_bytes: per_run,
             global_max_bytes: global,
+            cached_global_bytes: AtomicU64::new(0),
             lock: Mutex::new(()),
             acknowledged: Mutex::new(BoundedTombstones::new(MAX_ACK_TOMBSTONES)),
-        }))
+        });
+        let initial_bytes = spool.total_spool_bytes_sync();
+        spool
+            .cached_global_bytes
+            .store(initial_bytes, Ordering::Relaxed);
+        Ok(spool)
     }
 
     fn total_spool_bytes_sync(&self) -> u64 {
@@ -320,7 +380,10 @@ impl TransientRunSpool {
         };
         let mut line = serde_json::to_string(&header)?;
         line.push('\n');
-        append_private_bytes(&path, line.as_bytes()).await
+        let added = line.len() as u64;
+        append_private_bytes(&path, line.as_bytes()).await?;
+        self.cached_global_bytes.fetch_add(added, Ordering::Relaxed);
+        Ok(())
     }
 
     pub async fn append_batch(
@@ -360,17 +423,26 @@ impl TransientRunSpool {
                 ),
             });
         }
-        let global_total = self.total_spool_bytes_sync();
-        if global_total.saturating_add(payload.len() as u64) > self.global_max_bytes {
-            return Err(EdgeError::Harness {
-                code: "SPOOL_LIMIT_EXCEEDED",
-                message: format!(
-                    "global transient spool exceeded {} byte disk ceiling",
-                    self.global_max_bytes
-                ),
-            });
+        let added_bytes = payload.len() as u64;
+        let cached_global = self.cached_global_bytes.load(Ordering::Relaxed);
+        if cached_global.saturating_add(added_bytes) > self.global_max_bytes {
+            // Reconcile against disk before failing in case external cleanup removed files.
+            let actual_global = self.total_spool_bytes_sync();
+            self.cached_global_bytes
+                .store(actual_global, Ordering::Relaxed);
+            if actual_global.saturating_add(added_bytes) > self.global_max_bytes {
+                return Err(EdgeError::Harness {
+                    code: "SPOOL_LIMIT_EXCEEDED",
+                    message: format!(
+                        "global transient spool exceeded {} byte disk ceiling",
+                        self.global_max_bytes
+                    ),
+                });
+            }
         }
         append_private_bytes(&path, &payload).await?;
+        self.cached_global_bytes
+            .fetch_add(added_bytes, Ordering::Relaxed);
         Ok(next_size)
     }
 
@@ -416,8 +488,17 @@ impl TransientRunSpool {
         let key = Self::key(server_id, run_id);
         let _guard = self.lock.lock().await;
         self.acknowledged.lock().await.insert(key);
+        let file_len = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         let removed = match tokio::fs::remove_file(&path).await {
-            Ok(()) => true,
+            Ok(()) => {
+                let cur = self.cached_global_bytes.load(Ordering::Relaxed);
+                self.cached_global_bytes
+                    .store(cur.saturating_sub(file_len), Ordering::Relaxed);
+                true
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(EdgeError::Io(e)),
         };
@@ -605,5 +686,44 @@ mod tests {
         assert!(spool.acknowledge("srv1", "run1").await.unwrap());
         assert_eq!(spool.append_batch("srv1", "run1", &[ev]).await.unwrap(), 0);
         assert!(spool.list_pending(Some("srv1")).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_spool_global_cap_reconciles_after_ack_and_recovers_torn_utf8() {
+        let dir = tempdir().unwrap();
+        let spool = TransientRunSpool::new_with_limits(dir.path(), 2048, 2500).unwrap();
+        let big_ev = LocalHarnessEvent::new(
+            "runA",
+            Some("srv1".into()),
+            None,
+            1,
+            LocalHarnessEventPayload::TextDelta {
+                text: "x".repeat(1400),
+                message_id: None,
+            },
+        );
+        spool
+            .append_batch("srv1", "runA", std::slice::from_ref(&big_ev))
+            .await
+            .unwrap();
+        // Second run would exceed 2500-byte global ceiling -> rejected cleanly.
+        let err = spool
+            .append_batch("srv1", "runB", std::slice::from_ref(&big_ev))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("global transient spool"));
+
+        // Acknowledging runA releases cached global bytes so runB succeeds immediately.
+        assert!(spool.acknowledge("srv1", "runA").await.unwrap());
+        spool
+            .append_batch("srv1", "runB", std::slice::from_ref(&big_ev))
+            .await
+            .unwrap();
+
+        // Append torn trailing invalid UTF-8 bytes directly to runB -> valid prefix still recovers!
+        let p = spool.spool_path("srv1", "runB").unwrap();
+        append_private_bytes(&p, &[0xff, 0xfe, 0x80]).await.unwrap();
+        let (events, _) = spool.read_all_with_meta("srv1", "runB").await.unwrap();
+        assert_eq!(events.len(), 1);
     }
 }
