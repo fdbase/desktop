@@ -1,33 +1,32 @@
-# Environment & secrets
+# Environment, secrets & signing material
 .env
 .env.*
 !.env.example
 .release-keys/
 *.priv.pem
+*.p12
+*.pfx
+*.cer
 
-# Data & runtime mounts
-data/
-server/bin/
+# Rust edge workspace build outputs
+edge/target/
+**/*.rs.bk
+
+# Electron desktop build & packaging outputs
+desktop/dist/
+desktop/release/
 dist/
 coverage/
+*.tsbuildinfo
+*.dmg
+*.AppImage
+*.blockmap
 
 # Node / pnpm
 node_modules/
-web/dist/
-web/.vite/
-site/dist/
-site/.vite/
-site/.wrangler/
-*.tsbuildinfo
 
-# Go
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-*.test
-*.out
+# Runtime & local test data
+data/
 
 # Python
 __pycache__/

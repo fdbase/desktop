@@ -22,7 +22,7 @@ on:
         default: false
         type: boolean
       publish_release:
-        description: "Upload signed desktop installers, .blockmap & latest*.yml feeds to GitHub Release / R2 (requires sign=true)"
+        description: "Upload signed desktop installers, .blockmap, latest*.yml & SHA256SUMS.txt to GitHub Release / R2 (requires sign=true)"
         required: true
         default: false
         type: boolean
@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   gate:
-    name: Desktop Typecheck, Security & Unit Test Gate
+    name: Release Version, Hygiene & Matrix Gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -93,32 +93,18 @@ jobs:
           echo "sign=${SIGN}" >> "${GITHUB_OUTPUT}"
           echo "publish_release=${PUBLISH}" >> "${GITHUB_OUTPUT}"
 
-      - name: Verify desktop & edge versions match root VERSION
-        run: |
-          python3 - <<'PY'
-          import json, pathlib, re
-
-          root_ver = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
-          pkg_ver = json.loads(pathlib.Path("desktop/package.json").read_text(encoding="utf-8"))["version"].strip()
-          cargo_toml = pathlib.Path("edge/Cargo.toml").read_text(encoding="utf-8")
-          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
-          assert m, "Could not locate workspace version in edge/Cargo.toml"
-          cargo_ver = m.group(1).strip()
-
-          assert root_ver == pkg_ver == cargo_ver, (
-              f"Version mismatch: VERSION={root_ver}, desktop/package.json={pkg_ver}, edge/Cargo.toml={cargo_ver}"
-          )
-          print(f"PASS: versions aligned ({root_ver})")
-          PY
-
-      - name: Gate — Zero embedded PostgreSQL / pgvector in desktop/package.json
+      - name: Gate — Version parity, tag match, LOC budget, zero-DB & repo hygiene
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.resolve-version.outputs.release_tag }}
+          PUBLISH_RELEASE: ${{ steps.resolve-version.outputs.publish_release }}
         run: |
           set -euo pipefail
-          if grep -iE '"(pg-embed|embedded-postgres|postgresql|pgvector)"' desktop/package.json; then
-            echo "ERROR: Desktop thin client must NEVER embed PostgreSQL / pgvector." >&2
-            exit 1
+          if [[ "${EVENT_NAME}" == "push" || "${PUBLISH_RELEASE}" == "true" ]]; then
+            python3 scripts/check-repo-hygiene.py --require-yaml --expect-tag "${RELEASE_TAG}"
+          else
+            python3 scripts/check-repo-hygiene.py --require-yaml
           fi
-          echo "PASS: zero embedded PostgreSQL / pgvector dependencies."
 
       - name: Resolve per-architecture cross-platform build matrix
         id: resolve-matrix
@@ -211,8 +197,10 @@ jobs:
       - name: Install Linux audio build libraries (ALSA / pkg-config)
         if: ${{ matrix.target == 'linux' }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev pkg-config
+          if ! pkg-config --exists alsa 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev pkg-config
+          fi
 
       - name: Setup Rust toolchain for fdbase-edge (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -229,6 +217,7 @@ jobs:
         working-directory: edge
         shell: bash
         env:
+          CARGO_INCREMENTAL: "0"
           TARGET_OS: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
           RUST_TARGET: ${{ matrix.rust_target }}
@@ -238,6 +227,9 @@ jobs:
           cargo build --release --target "${RUST_TARGET}" --bin fdbase-edge
           mkdir -p target/release
           cp -f "target/${RUST_TARGET}/release/${BIN_NAME}" "target/release/${BIN_NAME}"
+          if [[ "${TARGET_OS}" != "windows" ]]; then
+            chmod +x "target/release/${BIN_NAME}"
+          fi
           ls -lh "target/release/${BIN_NAME}"
 
           # Fail-closed architecture verification so a wrong-arch sidecar can never be packaged.
@@ -321,21 +313,62 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          npx electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+          set -euo pipefail
+          pnpm exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
 
       - name: Package signed desktop installers (sign=true)
         if: ${{ needs.gate.outputs.sign == 'true' }}
         working-directory: desktop
         shell: bash
         env:
+          TARGET_OS: ${{ matrix.target }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          npx electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+          set -euo pipefail
+          if [[ "${TARGET_OS}" == "macos" && -z "${CSC_LINK}" ]]; then
+            echo "ERROR: sign=true on macOS requires secrets.CSC_LINK (Developer ID certificate)." >&2
+            exit 1
+          fi
+          if [[ "${TARGET_OS}" == "windows" ]]; then
+            if [[ -z "${WIN_CSC_LINK}" && -z "${CSC_LINK}" ]]; then
+              echo "ERROR: sign=true on Windows requires secrets.WIN_CSC_LINK (or secrets.CSC_LINK)." >&2
+              exit 1
+            fi
+            # Prevent a macOS .p12 in CSC_LINK from colliding when WIN_CSC_LINK is explicitly configured.
+            if [[ -n "${WIN_CSC_LINK}" ]]; then
+              unset CSC_LINK CSC_KEY_PASSWORD
+            fi
+          fi
+          pnpm exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+
+      - name: Log packaged artifact SHA-256 digests
+        working-directory: desktop/release
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(*.dmg *.zip *.exe *.AppImage *.deb *.blockmap latest*.yml)
+          if (( ${#files[@]} == 0 )); then
+            echo "ERROR: no packaged desktop artifacts found in desktop/release" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${files[@]}"
+          elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "${files[@]}"
+          else
+            ls -lh "${files[@]}"
+          fi
 
       - name: Upload packaged desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -348,12 +381,12 @@ jobs:
             desktop/release/*.AppImage
             desktop/release/*.deb
             desktop/release/*.blockmap
-            desktop/release/*.yml
+            desktop/release/latest*.yml
           if-no-files-found: error
           retention-days: 14
 
   publish:
-    name: Upload Signed Desktop Release & OTA Feeds
+    name: Upload Signed Desktop Release, SHA256SUMS & OTA Feeds
     needs: [gate, package]
     if: ${{ needs.gate.outputs.publish_release == 'true' && needs.gate.outputs.sign == 'true' }}
     runs-on: ubuntu-latest
@@ -370,21 +403,33 @@ jobs:
           path: dist/desktop-raw
           merge-multiple: false
 
-      - name: Merge multi-arch installers and electron-updater latest*.yml feeds
+      - name: Merge multi-arch installers, latest*.yml feeds & generate SHA256SUMS.txt
         run: |
           python3 - <<'PY'
-          import pathlib, shutil, yaml
+          import hashlib, pathlib, shutil, yaml
 
           raw_root = pathlib.Path("dist/desktop-raw")
           out_dir = pathlib.Path("dist/desktop")
           out_dir.mkdir(parents=True, exist_ok=True)
 
-          merged_feeds = {}
-          for artifact_dir in sorted(p for p in raw_root.iterdir() if p.is_dir()):
+          def sha256_of(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          # Prefer x64 before arm64 when seeding legacy top-level path/sha512 in merged feeds
+          # (e.g. Windows latest.yml), while preserving all arch entries in `files`.
+          def dir_sort_key(p: pathlib.Path) -> tuple[int, str]:
+              return (0 if "-x64-" in p.name else 1, p.name)
+
+          merged_feeds: dict[str, dict] = {}
+          for artifact_dir in sorted((p for p in raw_root.iterdir() if p.is_dir()), key=dir_sort_key):
               for item in sorted(artifact_dir.iterdir()):
                   if not item.is_file():
                       continue
-                  if item.suffix == ".yml":
+                  if item.name.startswith("latest") and item.suffix == ".yml":
                       data = yaml.safe_load(item.read_text(encoding="utf-8")) or {}
                       if item.name not in merged_feeds:
                           merged_feeds[item.name] = data
@@ -398,7 +443,12 @@ jobs:
                                   seen_urls.add(entry.get("url"))
                           existing["files"] = existing_files
                   else:
-                      shutil.copy2(item, out_dir / item.name)
+                      dest = out_dir / item.name
+                      if dest.exists() and sha256_of(dest) != sha256_of(item):
+                          raise SystemExit(
+                              f"ERROR: artifact filename collision with differing SHA-256: {item.name}"
+                          )
+                      shutil.copy2(item, dest)
 
           for name, feed in sorted(merged_feeds.items()):
               (out_dir / name).write_text(
@@ -406,12 +456,27 @@ jobs:
                   encoding="utf-8",
               )
               print(f"Prepared OTA feed {name} with {len(feed.get('files') or [])} file entries")
-          PY
 
-      - name: Upload desktop installers, .blockmap & latest*.yml to GitHub Release
+          checksum_lines: list[str] = []
+          for asset in sorted(p for p in out_dir.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt"):
+              checksum_lines.append(f"{sha256_of(asset)}  {asset.name}")
+
+          if not checksum_lines:
+              raise SystemExit("ERROR: no release assets produced in dist/desktop")
+
+          sums_path = out_dir / "SHA256SUMS.txt"
+          sums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          print(f"Generated SHA256SUMS.txt for {len(checksum_lines)} release assets:")
+          for line in checksum_lines:
+              print(f"  {line}")
+          PY
+          (cd dist/desktop && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload desktop installers, .blockmap, latest*.yml & SHA256SUMS.txt to GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.gate.outputs.release_tag }}
+          generate_release_notes: true
           files: |
             dist/desktop/*.dmg
             dist/desktop/*.zip
@@ -419,7 +484,8 @@ jobs:
             dist/desktop/*.AppImage
             dist/desktop/*.deb
             dist/desktop/*.blockmap
-            dist/desktop/*.yml
+            dist/desktop/latest*.yml
+            dist/desktop/SHA256SUMS.txt
 
       - name: Sync signed desktop OTA feed to Cloudflare R2 (when configured)
         env:
@@ -437,14 +503,16 @@ jobs:
           # Upload immutable installers and .blockmap files first.
           aws s3 cp dist/desktop/ "s3://${CF_R2_BUCKET}/desktop/stable/" \
             --recursive \
-            --exclude "*.yml" \
+            --exclude "latest*.yml" \
+            --exclude "SHA256SUMS.txt" \
             --endpoint-url "${CF_R2_ENDPOINT}" \
             --cache-control "public, max-age=31536000, immutable"
 
-          # Upload mutable latest*.yml feed pointers last.
+          # Upload mutable latest*.yml feed pointers and SHA256SUMS.txt last.
           aws s3 cp dist/desktop/ "s3://${CF_R2_BUCKET}/desktop/stable/" \
             --recursive \
             --exclude "*" \
-            --include "*.yml" \
+            --include "latest*.yml" \
+            --include "SHA256SUMS.txt" \
             --endpoint-url "${CF_R2_ENDPOINT}" \
             --cache-control "public, max-age=300, stale-while-revalidate=86400"
