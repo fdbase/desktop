@@ -41,9 +41,8 @@ mod unix_e2e {
             .expect("spawn fdbase-edge");
 
         let mut stdin = child.stdin.take().unwrap();
-        let handshake = format!(
-            r#"{{"token":"{token}","app_version":"0.3.0","protocol_version":1}}"#
-        );
+        let handshake =
+            format!(r#"{{"token":"{token}","app_version":"0.3.0","protocol_version":1}}"#);
         writeln!(stdin, "{handshake}").unwrap();
         stdin.flush().unwrap();
 
@@ -109,7 +108,10 @@ mod unix_e2e {
             .await
             .unwrap()
             .unwrap();
-        assert!(status.success(), "fdbase-edge must exit cleanly after /v1/shutdown");
+        assert!(
+            status.success(),
+            "fdbase-edge must exit cleanly after /v1/shutdown"
+        );
     }
 
     #[test]

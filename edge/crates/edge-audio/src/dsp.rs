@@ -220,7 +220,9 @@ impl SilenceDetector {
         let duration_ms = ((samples.len() as u64) * 1000) / sample_rate as u64;
         let all_zero = samples.iter().all(|s| s.abs() <= self.zero_epsilon);
         if all_zero {
-            self.consecutive_silent_ms = self.consecutive_silent_ms.saturating_add(duration_ms.max(1));
+            self.consecutive_silent_ms = self
+                .consecutive_silent_ms
+                .saturating_add(duration_ms.max(1));
         } else {
             self.saw_non_zero_ever = true;
             self.consecutive_silent_ms = 0;
@@ -295,7 +297,10 @@ impl MonoResampler {
         if chunks == 0 {
             return Ok(Vec::new());
         }
-        let est_out = ((chunks * self.chunk_size) as f64 * (self.target_rate as f64 / self.source_rate as f64)).ceil() as usize + 16;
+        let est_out = ((chunks * self.chunk_size) as f64
+            * (self.target_rate as f64 / self.source_rate as f64))
+            .ceil() as usize
+            + 16;
         let mut out = Vec::with_capacity(est_out);
         let mut offset = 0usize;
         while self.pending_in.len() - offset >= self.chunk_size {
@@ -413,7 +418,8 @@ mod tests {
             let amp = if i == 25 { 0.9_f32 } else { 0.1_f32 };
             let speech = i == 30;
             let samples = [amp; 16];
-            if let Some(frame) = agg.observe(&samples, speech, 0, false, t0 + Duration::from_millis(i))
+            if let Some(frame) =
+                agg.observe(&samples, speech, 0, false, t0 + Duration::from_millis(i))
             {
                 emitted.push(frame);
             }

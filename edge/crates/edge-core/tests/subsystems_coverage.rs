@@ -11,7 +11,9 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use edge_core::compute_node::LocalCapabilities;
-use edge_core::credentials::{CredentialStore, EncryptedFileCredentialStore, HybridCredentialStore};
+use edge_core::credentials::{
+    CredentialStore, EncryptedFileCredentialStore, HybridCredentialStore,
+};
 use edge_core::discovery::{
     build_sanitized_env, default_edge_data_dir, parse_ollama_tags_details,
     parse_openai_models_list, resolve_binary_in_path,
@@ -103,11 +105,23 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
     );
 
     // MIME detection coverage
-    assert_eq!(detect_mime_type(Path::new("a.MD")), "text/markdown; charset=utf-8");
-    assert_eq!(detect_mime_type(Path::new("a.rs")), "text/x-rust; charset=utf-8");
-    assert_eq!(detect_mime_type(Path::new("a.go")), "text/x-go; charset=utf-8");
+    assert_eq!(
+        detect_mime_type(Path::new("a.MD")),
+        "text/markdown; charset=utf-8"
+    );
+    assert_eq!(
+        detect_mime_type(Path::new("a.rs")),
+        "text/x-rust; charset=utf-8"
+    );
+    assert_eq!(
+        detect_mime_type(Path::new("a.go")),
+        "text/x-go; charset=utf-8"
+    );
     assert_eq!(detect_mime_type(Path::new("a.flac")), "audio/flac");
-    assert_eq!(detect_mime_type(Path::new("a.unknownbin")), "application/octet-stream");
+    assert_eq!(
+        detect_mime_type(Path::new("a.unknownbin")),
+        "application/octet-stream"
+    );
 
     // CRUD + validation
     let data_dir = tempdir().unwrap();
@@ -115,54 +129,77 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
     let mgr = WatchFolderManager::open(data_dir.path(), Arc::new(NoopUploader)).unwrap();
 
     // Reject empty server_id, invalid space_slug, traversal prefix, sensitive dir
-    assert!(mgr.add(AddWatchFolderInput {
-        server_id: "  ".into(),
-        local_dir: watch_dir.path().to_string_lossy().into(),
-        space_slug: "kb".into(),
-        remote_prefix: "".into(),
-        enabled: Some(false),
-    }).await.is_err());
-    assert!(mgr.add(AddWatchFolderInput {
-        server_id: "srv1".into(),
-        local_dir: watch_dir.path().to_string_lossy().into(),
-        space_slug: "bad/slug".into(),
-        remote_prefix: "".into(),
-        enabled: Some(false),
-    }).await.is_err());
-    assert!(mgr.add(AddWatchFolderInput {
-        server_id: "srv1".into(),
-        local_dir: watch_dir.path().to_string_lossy().into(),
-        space_slug: "kb".into(),
-        remote_prefix: "../escape".into(),
-        enabled: Some(false),
-    }).await.is_err());
+    assert!(
+        mgr.add(AddWatchFolderInput {
+            server_id: "  ".into(),
+            local_dir: watch_dir.path().to_string_lossy().into(),
+            space_slug: "kb".into(),
+            remote_prefix: "".into(),
+            enabled: Some(false),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        mgr.add(AddWatchFolderInput {
+            server_id: "srv1".into(),
+            local_dir: watch_dir.path().to_string_lossy().into(),
+            space_slug: "bad/slug".into(),
+            remote_prefix: "".into(),
+            enabled: Some(false),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        mgr.add(AddWatchFolderInput {
+            server_id: "srv1".into(),
+            local_dir: watch_dir.path().to_string_lossy().into(),
+            space_slug: "kb".into(),
+            remote_prefix: "../escape".into(),
+            enabled: Some(false),
+        })
+        .await
+        .is_err()
+    );
     let ssh_dir = watch_dir.path().join(".ssh");
     std::fs::create_dir_all(&ssh_dir).unwrap();
-    assert!(mgr.add(AddWatchFolderInput {
-        server_id: "srv1".into(),
-        local_dir: ssh_dir.to_string_lossy().into(),
-        space_slug: "kb".into(),
-        remote_prefix: "".into(),
-        enabled: Some(false),
-    }).await.is_err());
+    assert!(
+        mgr.add(AddWatchFolderInput {
+            server_id: "srv1".into(),
+            local_dir: ssh_dir.to_string_lossy().into(),
+            space_slug: "kb".into(),
+            remote_prefix: "".into(),
+            enabled: Some(false),
+        })
+        .await
+        .is_err()
+    );
 
     // Valid add, duplicate rejection, toggle, list, remove
-    let added = mgr.add(AddWatchFolderInput {
-        server_id: "srv1".into(),
-        local_dir: watch_dir.path().to_string_lossy().into(),
-        space_slug: "kb".into(),
-        remote_prefix: "/docs/./sub/".into(),
-        enabled: Some(false),
-    }).await.unwrap();
+    let added = mgr
+        .add(AddWatchFolderInput {
+            server_id: "srv1".into(),
+            local_dir: watch_dir.path().to_string_lossy().into(),
+            space_slug: "kb".into(),
+            remote_prefix: "/docs/./sub/".into(),
+            enabled: Some(false),
+        })
+        .await
+        .unwrap();
     assert_eq!(added.remote_prefix, "docs/sub");
 
-    assert!(mgr.add(AddWatchFolderInput {
-        server_id: "srv1".into(),
-        local_dir: watch_dir.path().to_string_lossy().into(),
-        space_slug: "kb".into(),
-        remote_prefix: "docs/sub".into(),
-        enabled: Some(false),
-    }).await.is_err());
+    assert!(
+        mgr.add(AddWatchFolderInput {
+            server_id: "srv1".into(),
+            local_dir: watch_dir.path().to_string_lossy().into(),
+            space_slug: "kb".into(),
+            remote_prefix: "docs/sub".into(),
+            enabled: Some(false),
+        })
+        .await
+        .is_err()
+    );
 
     let toggled = mgr.toggle(&added.id, true).await.unwrap().unwrap();
     assert!(toggled.enabled);
@@ -252,7 +289,13 @@ async fn task_executor_file_read_ollama_chat_system_probe_and_slots() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(too_big, EdgeError::TaskExecutor { code: "FILE_TOO_LARGE", .. }));
+    assert!(matches!(
+        too_big,
+        EdgeError::TaskExecutor {
+            code: "FILE_TOO_LARGE",
+            ..
+        }
+    ));
 
     // Directory target rejected
     let dir_err = exec
@@ -267,7 +310,13 @@ async fn task_executor_file_read_ollama_chat_system_probe_and_slots() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(dir_err, EdgeError::Sandbox { code: "OUTSIDE_ALLOWED_ROOTS", .. }));
+    assert!(matches!(
+        dir_err,
+        EdgeError::Sandbox {
+            code: "OUTSIDE_ALLOWED_ROOTS",
+            ..
+        }
+    ));
 
     // Outside allowed roots rejected
     let out_err = exec
@@ -282,7 +331,13 @@ async fn task_executor_file_read_ollama_chat_system_probe_and_slots() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(out_err, EdgeError::Sandbox { code: "OUTSIDE_ALLOWED_ROOTS", .. }));
+    assert!(matches!(
+        out_err,
+        EdgeError::Sandbox {
+            code: "OUTSIDE_ALLOWED_ROOTS",
+            ..
+        }
+    ));
 
     // Ollama chat roundtrip
     let chat_res = exec
@@ -306,17 +361,21 @@ async fn task_executor_file_read_ollama_chat_system_probe_and_slots() {
     assert_eq!(chat_res.output["evalCount"], 7);
 
     // Empty model/messages rejected
-    assert!(exec.execute(LocalTaskRequest::LocalOllamaChat {
-        task_id: None,
-        payload: LocalOllamaChatInput {
-            model: " ".into(),
-            messages: vec![],
-            endpoint_url: None,
-            options: None,
-            keep_alive: None,
-        },
-        timeout_ms: None,
-    }).await.is_err());
+    assert!(
+        exec.execute(LocalTaskRequest::LocalOllamaChat {
+            task_id: None,
+            payload: LocalOllamaChatInput {
+                model: " ".into(),
+                messages: vec![],
+                endpoint_url: None,
+                options: None,
+                keep_alive: None,
+            },
+            timeout_ms: None,
+        })
+        .await
+        .is_err()
+    );
 
     // System probe discovers mock Ollama models
     let probe_res = exec
@@ -537,12 +596,20 @@ async fn ipc_full_routes_auth_headers_persistence_and_shutdown() {
 
     // 7. Handshake validation negative cases
     assert!(IpcHandshake::read_from_reader(&mut Cursor::new("")).is_err());
-    assert!(IpcHandshake::read_from_reader(&mut Cursor::new(
-        format!(r#"{{"token":"{}","app_version":"0.3.0","protocol_version":99}}"#, "a".repeat(64))
-    )).is_err());
-    assert!(IpcHandshake::read_from_reader(&mut Cursor::new(
-        format!(r#"{{"token":"{}","app_version":""}}"#, "a".repeat(64))
-    )).is_err());
+    assert!(
+        IpcHandshake::read_from_reader(&mut Cursor::new(format!(
+            r#"{{"token":"{}","app_version":"0.3.0","protocol_version":99}}"#,
+            "a".repeat(64)
+        )))
+        .is_err()
+    );
+    assert!(
+        IpcHandshake::read_from_reader(&mut Cursor::new(format!(
+            r#"{{"token":"{}","app_version":""}}"#,
+            "a".repeat(64)
+        )))
+        .is_err()
+    );
     assert!(!verify_ipc_token_ct("", ""));
 
     #[cfg(unix)]
@@ -557,20 +624,16 @@ async fn ipc_full_routes_auth_headers_persistence_and_shutdown() {
 fn credentials_tls_lifecycle_and_discovery_edge_cases() {
     // Credentials: invalid key chars, wrong key decryption, hybrid file fallback
     let dir = tempdir().unwrap();
-    let store = EncryptedFileCredentialStore::with_explicit_key(
-        dir.path().join("vault.json"),
-        [0x11; 32],
-    )
-    .unwrap();
+    let store =
+        EncryptedFileCredentialStore::with_explicit_key(dir.path().join("vault.json"), [0x11; 32])
+            .unwrap();
     assert!(store.set_secret("bad/key", "v").is_err());
     assert!(store.set_secret("", "v").is_err());
     assert!(store.set_secret(&"k".repeat(161), "v").is_err());
     let enc = store.encrypt_value("secret-value").unwrap();
-    let wrong_store = EncryptedFileCredentialStore::with_explicit_key(
-        dir.path().join("vault2.json"),
-        [0x22; 32],
-    )
-    .unwrap();
+    let wrong_store =
+        EncryptedFileCredentialStore::with_explicit_key(dir.path().join("vault2.json"), [0x22; 32])
+            .unwrap();
     assert!(wrong_store.decrypt_value(&enc).is_err());
     assert!(store.decrypt_value("bad-prefix").is_err());
     assert!(store.decrypt_value("enc:aes256gcm:v1:notcolon").is_err());

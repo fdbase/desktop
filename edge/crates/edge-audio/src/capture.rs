@@ -156,7 +156,10 @@ impl PcmRingProducer {
         let mask = self.inner.mask;
         for (i, &s) in samples[..to_write].iter().enumerate() {
             let idx = head.wrapping_add(i) & mask;
-            self.inner.slots[idx].store(((s as f32 - 32768.0) / 32768.0).to_bits(), Ordering::Relaxed);
+            self.inner.slots[idx].store(
+                ((s as f32 - 32768.0) / 32768.0).to_bits(),
+                Ordering::Relaxed,
+            );
         }
         self.inner
             .head
@@ -260,9 +263,7 @@ pub fn list_audio_devices() -> AudioResult<Vec<AudioDeviceInfo>> {
 
     if let Ok(input_devs) = host.input_devices() {
         for (idx, dev) in input_devs.enumerate() {
-            let name = dev
-                .name()
-                .unwrap_or_else(|_| format!("Input Device {idx}"));
+            let name = dev.name().unwrap_or_else(|_| format!("Input Device {idx}"));
             let cfg = dev.default_input_config().ok();
             let sample_rate = cfg.as_ref().map(|c| c.sample_rate().0).unwrap_or(48_000);
             let channels = cfg.as_ref().map(|c| c.channels()).unwrap_or(1);
@@ -419,10 +420,7 @@ impl MicCaptureStream {
         })
     }
 
-    pub fn start(
-        device_name: Option<String>,
-        pcm_tx: mpsc::Sender<Vec<f32>>,
-    ) -> AudioResult<Self> {
+    pub fn start(device_name: Option<String>, pcm_tx: mpsc::Sender<Vec<f32>>) -> AudioResult<Self> {
         let (init_tx, init_rx) = std::sync::mpsc::channel::<AudioResult<(u32, u16)>>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
 
@@ -433,21 +431,27 @@ impl MicCaptureStream {
                 let device = if let Some(ref wanted) = device_name {
                     host.input_devices()
                         .ok()
-                        .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
+                        .and_then(|mut it| {
+                            it.find(|d| d.name().ok().as_deref() == Some(wanted.as_str()))
+                        })
                         .or_else(|| host.default_input_device())
                 } else {
                     host.default_input_device()
                 };
 
                 let Some(device) = device else {
-                    let _ = init_tx.send(Err(AudioError::Device("no default audio input device found".into())));
+                    let _ = init_tx.send(Err(AudioError::Device(
+                        "no default audio input device found".into(),
+                    )));
                     return;
                 };
 
                 let config = match device.default_input_config() {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = init_tx.send(Err(AudioError::Device(format!("default input config failed: {e}"))));
+                        let _ = init_tx.send(Err(AudioError::Device(format!(
+                            "default input config failed: {e}"
+                        ))));
                         return;
                     }
                 };
@@ -614,17 +618,20 @@ pub mod windows_wasapi_loopback {
                 .name("fdbase-wasapi-loopback".to_string())
                 .spawn(move || {
                     let res = (|| -> AudioResult<()> {
-                        wasapi::initialize_mta()
-                            .ok()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI COM init failed: {e:?}")))?;
-                        let enumerator = wasapi::DeviceEnumerator::new()
-                            .map_err(|e| AudioError::Device(format!("WASAPI enumerator failed: {e}")))?;
+                        wasapi::initialize_mta().ok().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI COM init failed: {e:?}"))
+                        })?;
+                        let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
+                            AudioError::Device(format!("WASAPI enumerator failed: {e}"))
+                        })?;
                         let device = enumerator
                             .get_default_device(&wasapi::Direction::Render)
-                            .map_err(|e| AudioError::Device(format!("default render device failed: {e}")))?;
-                        let mut audio_client = device
-                            .get_iaudioclient()
-                            .map_err(|e| AudioError::Capture(format!("IAudioClient failed: {e}")))?;
+                            .map_err(|e| {
+                                AudioError::Device(format!("default render device failed: {e}"))
+                            })?;
+                        let mut audio_client = device.get_iaudioclient().map_err(|e| {
+                            AudioError::Capture(format!("IAudioClient failed: {e}"))
+                        })?;
                         let desired = wasapi::WaveFormat::new(
                             32,
                             32,
@@ -633,25 +640,28 @@ pub mod windows_wasapi_loopback {
                             2,
                             None,
                         );
-                        let (def_time, _) = audio_client
-                            .get_device_period()
-                            .map_err(|e| AudioError::Capture(format!("device period failed: {e}")))?;
+                        let (def_time, _) = audio_client.get_device_period().map_err(|e| {
+                            AudioError::Capture(format!("device period failed: {e}"))
+                        })?;
                         let mode = wasapi::StreamMode::EventsShared {
                             autoconvert: true,
                             buffer_duration_hns: def_time,
                         };
                         audio_client
                             .initialize_client(&desired, &wasapi::Direction::Capture, &mode)
-                            .map_err(|e| AudioError::Capture(format!("WASAPI loopback init failed: {e}")))?;
-                        let h_event = audio_client
-                            .set_get_eventhandle()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI event handle failed: {e}")))?;
-                        let capture_client = audio_client
-                            .get_audiocaptureclient()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI capture client failed: {e}")))?;
-                        audio_client
-                            .start_stream()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI start_stream failed: {e}")))?;
+                            .map_err(|e| {
+                                AudioError::Capture(format!("WASAPI loopback init failed: {e}"))
+                            })?;
+                        let h_event = audio_client.set_get_eventhandle().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI event handle failed: {e}"))
+                        })?;
+                        let capture_client =
+                            audio_client.get_audiocaptureclient().map_err(|e| {
+                                AudioError::Capture(format!("WASAPI capture client failed: {e}"))
+                            })?;
+                        audio_client.start_stream().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI start_stream failed: {e}"))
+                        })?;
 
                         let _ = init_tx.send(Ok((48_000, 2)));
                         let mut sample_queue = std::collections::VecDeque::with_capacity(8192);
@@ -688,9 +698,9 @@ pub mod windows_wasapi_loopback {
                 })
                 .map_err(|e| AudioError::Capture(format!("failed spawning WASAPI thread: {e}")))?;
 
-            let (sample_rate, channels) = init_rx
-                .recv()
-                .map_err(|_| AudioError::Capture("WASAPI loopback thread exited unexpectedly".into()))??;
+            let (sample_rate, channels) = init_rx.recv().map_err(|_| {
+                AudioError::Capture("WASAPI loopback thread exited unexpectedly".into())
+            })??;
             Ok(Self {
                 stop_tx: Some(stop_tx),
                 sample_rate,
@@ -706,17 +716,20 @@ pub mod windows_wasapi_loopback {
                 .name("fdbase-wasapi-loopback".to_string())
                 .spawn(move || {
                     let res = (|| -> AudioResult<()> {
-                        wasapi::initialize_mta()
-                            .ok()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI COM init failed: {e:?}")))?;
-                        let enumerator = wasapi::DeviceEnumerator::new()
-                            .map_err(|e| AudioError::Device(format!("WASAPI enumerator failed: {e}")))?;
+                        wasapi::initialize_mta().ok().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI COM init failed: {e:?}"))
+                        })?;
+                        let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
+                            AudioError::Device(format!("WASAPI enumerator failed: {e}"))
+                        })?;
                         let device = enumerator
                             .get_default_device(&wasapi::Direction::Render)
-                            .map_err(|e| AudioError::Device(format!("default render device failed: {e}")))?;
-                        let mut audio_client = device
-                            .get_iaudioclient()
-                            .map_err(|e| AudioError::Capture(format!("IAudioClient failed: {e}")))?;
+                            .map_err(|e| {
+                                AudioError::Device(format!("default render device failed: {e}"))
+                            })?;
+                        let mut audio_client = device.get_iaudioclient().map_err(|e| {
+                            AudioError::Capture(format!("IAudioClient failed: {e}"))
+                        })?;
                         let desired = wasapi::WaveFormat::new(
                             32,
                             32,
@@ -725,25 +738,28 @@ pub mod windows_wasapi_loopback {
                             2,
                             None,
                         );
-                        let (def_time, _) = audio_client
-                            .get_device_period()
-                            .map_err(|e| AudioError::Capture(format!("device period failed: {e}")))?;
+                        let (def_time, _) = audio_client.get_device_period().map_err(|e| {
+                            AudioError::Capture(format!("device period failed: {e}"))
+                        })?;
                         let mode = wasapi::StreamMode::EventsShared {
                             autoconvert: true,
                             buffer_duration_hns: def_time,
                         };
                         audio_client
                             .initialize_client(&desired, &wasapi::Direction::Capture, &mode)
-                            .map_err(|e| AudioError::Capture(format!("WASAPI loopback init failed: {e}")))?;
-                        let h_event = audio_client
-                            .set_get_eventhandle()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI event handle failed: {e}")))?;
-                        let capture_client = audio_client
-                            .get_audiocaptureclient()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI capture client failed: {e}")))?;
-                        audio_client
-                            .start_stream()
-                            .map_err(|e| AudioError::Capture(format!("WASAPI start_stream failed: {e}")))?;
+                            .map_err(|e| {
+                                AudioError::Capture(format!("WASAPI loopback init failed: {e}"))
+                            })?;
+                        let h_event = audio_client.set_get_eventhandle().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI event handle failed: {e}"))
+                        })?;
+                        let capture_client =
+                            audio_client.get_audiocaptureclient().map_err(|e| {
+                                AudioError::Capture(format!("WASAPI capture client failed: {e}"))
+                            })?;
+                        audio_client.start_stream().map_err(|e| {
+                            AudioError::Capture(format!("WASAPI start_stream failed: {e}"))
+                        })?;
 
                         let _ = init_tx.send(Ok((48_000, 2)));
                         let mut sample_queue = std::collections::VecDeque::new();
@@ -778,9 +794,9 @@ pub mod windows_wasapi_loopback {
                 })
                 .map_err(|e| AudioError::Capture(format!("failed spawning WASAPI thread: {e}")))?;
 
-            let (sample_rate, channels) = init_rx
-                .recv()
-                .map_err(|_| AudioError::Capture("WASAPI loopback thread exited unexpectedly".into()))??;
+            let (sample_rate, channels) = init_rx.recv().map_err(|_| {
+                AudioError::Capture("WASAPI loopback thread exited unexpectedly".into())
+            })??;
             Ok(Self {
                 stop_tx: Some(stop_tx),
                 sample_rate,

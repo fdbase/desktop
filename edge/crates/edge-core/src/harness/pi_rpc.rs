@@ -11,9 +11,10 @@ use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::EdgeResult;
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessEvent, LocalHarnessEventPayload, LocalHarnessProtocol,
-    LocalHarnessSession, ManagedProcess, PermissionDecision, PermissionOption,
-    RunRaceStateMachine, read_ndjson_lines_to_channel, sanitize_cli_option_value,
-    sanitize_extra_args, spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
+    LocalHarnessSession, MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess, POST_EOF_EXIT_WAIT,
+    PermissionDecision, PermissionOption, RunRaceStateMachine, append_bounded_text,
+    read_ndjson_lines_to_channel, sanitize_cli_option_value, sanitize_extra_args,
+    spawn_stderr_collector, spawn_stdin_json_writer_with_shutdown,
 };
 
 pub struct PiRpcAdapter;
@@ -35,7 +36,8 @@ impl PiRpcAdapter {
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
-        let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &env)?;
+        let spawned =
+            ManagedProcess::spawn_async(&ctx.binary_path, &args, &ctx.resolved_cwd, &env).await?;
         let pid = spawned.process.pid();
         let done_token = CancellationToken::new();
         let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
@@ -60,7 +62,9 @@ impl PiRpcAdapter {
                     _ = done_for_steer.cancelled() => None,
                     item = steer_rx.recv() => item,
                 };
-                let Some((prompt, mode)) = maybe_item else { break };
+                let Some((prompt, mode)) = maybe_item else {
+                    break;
+                };
                 let dispatch_now = sm_for_steer
                     .lock()
                     .await
@@ -95,7 +99,10 @@ impl PiRpcAdapter {
             if let Some(reason) = maybe_reason {
                 let first = sm_for_cancel.lock().await.begin_cancel(&reason);
                 if first {
-                    let id = format!("abort-{}", seq_for_cancel.fetch_add(1, Ordering::Relaxed) + 1);
+                    let id = format!(
+                        "abort-{}",
+                        seq_for_cancel.fetch_add(1, Ordering::Relaxed) + 1
+                    );
                     let _ = stdin_for_cancel
                         .send(serde_json::json!({ "id": id, "type": "abort" }))
                         .await;
@@ -198,15 +205,17 @@ impl PiRpcAdapter {
                             .get("assistantMessageEvent")
                             .or_else(|| obj.get("event"))
                             .and_then(|v| v.as_object());
-                        let inner_type = inner
-                            .and_then(|m| m.get("type"))
-                            .and_then(|v| v.as_str());
+                        let inner_type = inner.and_then(|m| m.get("type")).and_then(|v| v.as_str());
                         if inner_type == Some("text_delta") {
                             if let Some(delta) = inner
                                 .and_then(|m| m.get("delta").or_else(|| m.get("text")))
                                 .and_then(|v| v.as_str())
                             {
-                                accumulated_text.push_str(delta);
+                                append_bounded_text(
+                                    &mut accumulated_text,
+                                    delta,
+                                    MAX_ACCUMULATED_OUTPUT_BYTES,
+                                );
                                 let seq = sm_reader.lock().await.next_seq();
                                 let _ = event_tx
                                     .send(LocalHarnessEvent::new(
@@ -241,7 +250,11 @@ impl PiRpcAdapter {
                                     .await;
                             }
                         } else if let Some(delta) = obj.get("delta").and_then(|v| v.as_str()) {
-                            accumulated_text.push_str(delta);
+                            append_bounded_text(
+                                &mut accumulated_text,
+                                delta,
+                                MAX_ACCUMULATED_OUTPUT_BYTES,
+                            );
                             let seq = sm_reader.lock().await.next_seq();
                             let _ = event_tx
                                 .send(LocalHarnessEvent::new(
@@ -263,7 +276,11 @@ impl PiRpcAdapter {
                             .or_else(|| obj.get("text"))
                             .and_then(|v| v.as_str())
                         {
-                            accumulated_text.push_str(text);
+                            append_bounded_text(
+                                &mut accumulated_text,
+                                text,
+                                MAX_ACCUMULATED_OUTPUT_BYTES,
+                            );
                             let seq = sm_reader.lock().await.next_seq();
                             let _ = event_tx
                                 .send(LocalHarnessEvent::new(
@@ -308,7 +325,10 @@ impl PiRpcAdapter {
                             .and_then(|v| v.as_str())
                             .map(ToString::to_string)
                             .unwrap_or_else(|| {
-                                format!("pi-tool-{}", seq_for_reader.fetch_add(1, Ordering::Relaxed))
+                                format!(
+                                    "pi-tool-{}",
+                                    seq_for_reader.fetch_add(1, Ordering::Relaxed)
+                                )
                             });
                         let tool_name = obj
                             .get("toolName")
@@ -431,9 +451,9 @@ impl PiRpcAdapter {
                                 request_id.clone(),
                                 Box::new(move |dec: PermissionDecision| {
                                     let allowed = dec.behavior == "allow";
-                                    let value = dec
-                                        .option_id
-                                        .unwrap_or_else(|| if allowed { "allow" } else { "deny" }.into());
+                                    let value = dec.option_id.unwrap_or_else(|| {
+                                        if allowed { "allow" } else { "deny" }.into()
+                                    });
                                     let payload = serde_json::json!({
                                         "type": "extension_ui_response",
                                         "id": req_id_clone,
@@ -458,7 +478,10 @@ impl PiRpcAdapter {
                                         tool_name: method,
                                         title: Some(title),
                                         description,
-                                        input: obj.get("params").or_else(|| obj.get("input")).cloned(),
+                                        input: obj
+                                            .get("params")
+                                            .or_else(|| obj.get("input"))
+                                            .cloned(),
                                         options,
                                         raw_kind: Some("extension_ui_request".to_string()),
                                     },
@@ -578,20 +601,16 @@ impl PiRpcAdapter {
             drop(line_rx);
 
             let status = if broke_on_turn_end {
-                match tokio::time::timeout(
-                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
-                    proc_reader.wait(),
-                )
-                .await
-                {
-                    Ok(st) => st,
-                    Err(_) => {
-                        proc_reader.kill_tree(kill_grace).await;
-                        proc_reader.wait().await
-                    }
-                }
+                proc_reader
+                    .wait_or_kill(
+                        kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                        kill_grace,
+                    )
+                    .await
             } else {
-                proc_reader.wait().await
+                proc_reader
+                    .wait_or_kill(POST_EOF_EXIT_WAIT, kill_grace)
+                    .await
             };
             reader_task.abort();
             let _ = reader_task.await;

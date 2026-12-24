@@ -19,14 +19,11 @@ bytes.workspace = true
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-tower.workspace = true
-http.workspace = true
 http-body-util.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
 
 rustls.workspace = true
-rustls-pki-types.workspace = true
 rustls-platform-verifier.workspace = true
 tokio-rustls.workspace = true
 x509-parser.workspace = true
@@ -65,3 +62,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 rcgen.workspace = true
+tower.workspace = true

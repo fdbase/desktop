@@ -11,7 +11,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, OtherError, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, OtherError,
+    SignatureScheme,
+};
 use rustls_platform_verifier::Verifier as PlatformVerifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -612,8 +615,7 @@ mod tests {
         // 1. Expired cert MUST be rejected even when SPKI matches
         let (expired_der, expired_spki) = make_cert(2020, 2021);
         let expired_verifier = SpkiPinningVerifier::new(&expired_spki).unwrap();
-        let expired_res =
-            expired_verifier.verify_server_cert(&expired_der, &[], &sni, &[], now);
+        let expired_res = expired_verifier.verify_server_cert(&expired_der, &[], &sni, &[], now);
         assert!(
             matches!(
                 expired_res,

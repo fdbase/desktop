@@ -266,16 +266,7 @@ fn watch_parent_macos_kqueue(initial_ppid: libc::pid_t, controller: ShutdownCont
         udata: std::ptr::null_mut(),
     };
 
-    let reg = unsafe {
-        libc::kevent(
-            kq,
-            &change,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
+    let reg = unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
     if reg < 0 {
         unsafe { libc::close(kq) };
         // Parent may have already exited (ESRCH) or refused registration -> verify via getppid.

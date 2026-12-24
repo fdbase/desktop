@@ -123,7 +123,10 @@ printf '{{"type":"agent_end","stopReason":"end_turn"}}\n'
                 })
                 .await;
             assert!(resolved, "first permission response must win CAS");
-            session.steer("keep going".to_string(), "follow_up").await.unwrap();
+            session
+                .steer("keep going".to_string(), "follow_up")
+                .await
+                .unwrap();
         }
         let is_done = matches!(ev.payload, LocalHarnessEventPayload::Done { .. });
         events.push(ev);
@@ -150,7 +153,11 @@ printf '{{"type":"agent_end","stopReason":"end_turn"}}\n'
 async fn pi_rpc_adapter_e2e_error_exit_and_cancel() {
     let dir = tempdir().unwrap();
     // 1. Non-zero exit emits PROCESS_EXIT with stderr detail
-    let fail_script = write_exec_script(dir.path(), "mock-pi-fail.sh", "echo 'boom stderr' >&2; exit 2");
+    let fail_script = write_exec_script(
+        dir.path(),
+        "mock-pi-fail.sh",
+        "echo 'boom stderr' >&2; exit 2",
+    );
     let (tx, mut rx) = mpsc::channel(32);
     let sess_fail = PiRpcAdapter::start(AdapterStartContext {
         request: base_run_request("run-pi-fail", "pi", dir.path()),
@@ -303,7 +310,10 @@ fn codex_adr08_subscription_env_scrubbing_and_billing_modes() {
     let (env_no_marker, billing1) =
         build_codex_child_env(&extra, Some(dir.path()), LocalHarnessBillingMode::Auto);
     assert_eq!(billing1, "byok_api");
-    assert_eq!(env_no_marker.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-123"));
+    assert_eq!(
+        env_no_marker.get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-openai-123")
+    );
 
     // Create non-empty ~/.codex/auth.json -> Auto mode scrubs OPENAI_API_KEY & CODEX_API_KEY
     std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
@@ -321,7 +331,10 @@ fn codex_adr08_subscription_env_scrubbing_and_billing_modes() {
     let (env_byok, billing3) =
         build_codex_child_env(&extra, Some(dir.path()), LocalHarnessBillingMode::ByokApi);
     assert_eq!(billing3, "byok_api");
-    assert_eq!(env_byok.get("OPENAI_API_KEY").map(String::as_str), Some("sk-openai-123"));
+    assert_eq!(
+        env_byok.get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-openai-123")
+    );
 }
 
 #[cfg(unix)]
@@ -486,7 +499,9 @@ printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}\n'
     {
         if let LocalHarnessEventPayload::PermissionRequest { ref request_id, .. } = ev.payload {
             // Queue a steer while AwaitingPermission -> drains after first session/prompt completes!
-            sess.steer("follow up question".into(), "follow_up").await.unwrap();
+            sess.steer("follow up question".into(), "follow_up")
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(
                 sess.respond_permission(PermissionDecision {
@@ -592,7 +607,10 @@ fn race_state_machine_full_lifecycle_and_cancel_denies_pending() {
     let mut sm = RunRaceStateMachine::new();
     assert_eq!(sm.state(), RunLifecycleState::Idle);
     sm.mark_starting().unwrap();
-    assert!(sm.mark_starting().is_err(), "double mark_starting must fail");
+    assert!(
+        sm.mark_starting().is_err(),
+        "double mark_starting must fail"
+    );
     // Steer during Starting queues cleanly
     assert!(!sm.prepare_steer("early".into(), "steer".into()).unwrap());
     sm.mark_running();
@@ -671,8 +689,12 @@ fn engine_protocol_resolution_arg_sanitization_and_cwd_sandbox() {
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("not-a-dir.txt");
     std::fs::write(&file_path, "hi").unwrap();
-    assert!(resolve_sandboxed_cwd(&file_path.to_string_lossy(), &[dir.path().to_path_buf()]).is_err());
-    assert!(resolve_sandboxed_cwd(&dir.path().to_string_lossy(), &[dir.path().to_path_buf()]).is_ok());
+    assert!(
+        resolve_sandboxed_cwd(&file_path.to_string_lossy(), &[dir.path().to_path_buf()]).is_err()
+    );
+    assert!(
+        resolve_sandboxed_cwd(&dir.path().to_string_lossy(), &[dir.path().to_path_buf()]).is_ok()
+    );
 }
 
 #[tokio::test]
@@ -738,9 +760,15 @@ async fn coalescer_flushes_on_max_bytes_kind_switch_and_drop() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let locked = batches.lock().unwrap();
     assert_eq!(locked.len(), 3);
-    assert!(matches!(&locked[0][0].payload, LocalHarnessEventPayload::TextDelta { text, .. } if text.len() == 70));
-    assert!(matches!(&locked[1][0].payload, LocalHarnessEventPayload::ThinkingDelta { text, .. } if text == "think"));
-    assert!(matches!(&locked[2][0].payload, LocalHarnessEventPayload::TextDelta { text, .. } if text == "tail"));
+    assert!(
+        matches!(&locked[0][0].payload, LocalHarnessEventPayload::TextDelta { text, .. } if text.len() == 70)
+    );
+    assert!(
+        matches!(&locked[1][0].payload, LocalHarnessEventPayload::ThinkingDelta { text, .. } if text == "think")
+    );
+    assert!(
+        matches!(&locked[2][0].payload, LocalHarnessEventPayload::TextDelta { text, .. } if text == "tail")
+    );
 }
 
 #[tokio::test]
@@ -766,7 +794,12 @@ async fn transient_spool_security_limits_multi_server_and_throughput() {
             message_id: None,
         },
     );
-    assert!(spool.append_batch("srv1", "run-big", &[big_ev]).await.is_err());
+    assert!(
+        spool
+            .append_batch("srv1", "run-big", &[big_ev])
+            .await
+            .is_err()
+    );
 
     // Multi-server listing
     let ev1 = LocalHarnessEvent::new(
@@ -824,8 +857,14 @@ async fn transient_spool_security_limits_multi_server_and_throughput() {
         })
         .collect();
     let started = Instant::now();
-    perf_spool.append_batch("srv-perf", "run-perf", &batch).await.unwrap();
-    let (loaded, meta) = perf_spool.read_all_with_meta("srv-perf", "run-perf").await.unwrap();
+    perf_spool
+        .append_batch("srv-perf", "run-perf", &batch)
+        .await
+        .unwrap();
+    let (loaded, meta) = perf_spool
+        .read_all_with_meta("srv-perf", "run-perf")
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(loaded.len(), 2000);
     assert_eq!(meta.conversation_id.as_deref(), Some("c1"));
@@ -934,7 +973,10 @@ async fn sync_replayer_handles_all_status_codes_tool_merging_and_http_transport(
     let sent = transport.sent.lock().await;
     assert_eq!(sent[0].content_md.as_deref(), Some("part1"));
     assert_eq!(sent[0].tool_meta.len(), 1);
-    assert_eq!(sent[0].tool_meta[0].output, Some(serde_json::json!("content")));
+    assert_eq!(
+        sent[0].tool_meta[0].output,
+        Some(serde_json::json!("content"))
+    );
     assert_eq!(sent[0].billing_mode.as_deref(), Some("byok_api"));
     drop(sent);
 
@@ -987,12 +1029,10 @@ async fn sync_replayer_handles_all_status_codes_tool_merging_and_http_transport(
         let _ = axum::serve(listener, app).await;
     });
 
-    let http_client = edge_core::discovery::build_loopback_http_client(Duration::from_secs(5)).unwrap();
-    let http_transport = HttpRunSyncTransport::new(
-        http_client,
-        format!("http://{addr}"),
-        "tok-sync".into(),
-    );
+    let http_client =
+        edge_core::discovery::build_loopback_http_client(Duration::from_secs(5)).unwrap();
+    let http_transport =
+        HttpRunSyncTransport::new(http_client, format!("http://{addr}"), "tok-sync".into());
     let status = http_transport
         .post_sync(
             "srv1",
@@ -1040,9 +1080,12 @@ async fn seal35_managed_process_concurrent_wait_and_kill_tree_no_deadlock() {
 
     // Concurrent kill_tree() MUST complete without deadlocking wait().
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(2), proc_kill.kill_tree(Duration::from_millis(80)))
-        .await
-        .expect("kill_tree deadlocked with concurrent wait()");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        proc_kill.kill_tree(Duration::from_millis(80)),
+    )
+    .await
+    .expect("kill_tree deadlocked with concurrent wait()");
     let wait_res = tokio::time::timeout(Duration::from_secs(2), wait_task)
         .await
         .expect("wait() did not finish after kill_tree()")
@@ -1220,7 +1263,10 @@ printf '{"type":"agent_end","stopReason":"end_turn"}\n'
         }
     }
     sess.wait_for_exit().await;
-    assert_eq!(delta_count, 1000, "ZERO lines may be dropped in a 1,000-line burst");
+    assert_eq!(
+        delta_count, 1000,
+        "ZERO lines may be dropped in a 1,000-line burst"
+    );
     assert_eq!(done_content_len, 1000);
 }
 
@@ -1284,9 +1330,18 @@ async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
     .unwrap();
     sess.wait_for_exit().await;
     let dumped = std::fs::read_to_string(&env_dump_path).unwrap();
-    assert!(!dumped.contains("sk-should-be-scrubbed"), "ADR-08 must scrub OPENAI/CODEX_API_KEY for codex-acp");
-    assert!(!dumped.contains("LD_AUDIT="), "forbidden LD_AUDIT must not reach child");
-    assert!(!dumped.contains("PYTHONSTARTUP="), "forbidden PYTHONSTARTUP must not reach child");
+    assert!(
+        !dumped.contains("sk-should-be-scrubbed"),
+        "ADR-08 must scrub OPENAI/CODEX_API_KEY for codex-acp"
+    );
+    assert!(
+        !dumped.contains("LD_AUDIT="),
+        "forbidden LD_AUDIT must not reach child"
+    );
+    assert!(
+        !dumped.contains("PYTHONSTARTUP="),
+        "forbidden PYTHONSTARTUP must not reach child"
+    );
     assert!(dumped.contains("SAFE_TRACE=ok-123"));
 
     // 3. model/external_session_id flag injection is rejected
@@ -1327,8 +1382,15 @@ async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
     // Append raw invalid/torn UTF-8 bytes simulating crash mid-write
     let spath = spool.spool_path("srv1", "run-utf8").unwrap();
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(&spath).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&spath)
+        .unwrap();
     f.write_all(&[0xFF, 0xFE, 0xC3]).unwrap();
     let (recovered, _) = spool.read_all_with_meta("srv1", "run-utf8").await.unwrap();
-    assert_eq!(recovered.len(), 1, "torn trailing UTF-8 must not break recovery of prior valid events");
+    assert_eq!(
+        recovered.len(),
+        1,
+        "torn trailing UTF-8 must not break recovery of prior valid events"
+    );
 }

@@ -27,7 +27,9 @@ use crate::harness::types::{
 };
 
 /// Resolves the canonical protocol and binary name for any supported local harness engine ID.
-pub fn resolve_engine_protocol_and_binary(engine: &str) -> EdgeResult<(LocalHarnessProtocol, &'static str)> {
+pub fn resolve_engine_protocol_and_binary(
+    engine: &str,
+) -> EdgeResult<(LocalHarnessProtocol, &'static str)> {
     match engine {
         "pi" => Ok((LocalHarnessProtocol::PiRpc, "pi")),
         "codex" => Ok((LocalHarnessProtocol::CodexAppServer, "codex")),
@@ -52,11 +54,21 @@ pub async fn start_harness_session(
     event_tx: mpsc::Sender<LocalHarnessEvent>,
 ) -> EdgeResult<LocalHarnessSession> {
     let (protocol, binary_name) = resolve_engine_protocol_and_binary(&request.engine)?;
-    let resolved_cwd = resolve_sandboxed_cwd(&request.cwd, allowed_roots)?;
-    let binary_path = resolve_binary_in_path(binary_name).ok_or_else(|| EdgeError::Harness {
-        code: "BINARY_NOT_FOUND",
-        message: format!("allowlisted binary '{binary_name}' is not installed on PATH"),
-    })?;
+    let raw_cwd = request.cwd.clone();
+    let roots_owned = allowed_roots.to_vec();
+    let (resolved_cwd, binary_path) = tokio::task::spawn_blocking(move || -> EdgeResult<_> {
+        let cwd = resolve_sandboxed_cwd(&raw_cwd, &roots_owned)?;
+        let bin = resolve_binary_in_path(binary_name).ok_or_else(|| EdgeError::Harness {
+            code: "BINARY_NOT_FOUND",
+            message: format!("allowlisted binary '{binary_name}' is not installed on PATH"),
+        })?;
+        Ok((cwd, bin))
+    })
+    .await
+    .map_err(|e| EdgeError::Harness {
+        code: "SPAWN_ERROR",
+        message: format!("harness preflight task failed: {e}"),
+    })??;
 
     let ctx = AdapterStartContext {
         env: request.env.clone(),

@@ -16,8 +16,9 @@ use crate::discovery::{apply_sanitized_extra_env, build_sanitized_env};
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::types::{
     AdapterStartContext, LocalHarnessBillingMode, LocalHarnessEvent, LocalHarnessEventPayload,
-    LocalHarnessProtocol, LocalHarnessSession, ManagedProcess, PermissionDecision,
-    PermissionOption, RunLifecycleState, RunRaceStateMachine, read_ndjson_lines_to_channel,
+    LocalHarnessProtocol, LocalHarnessSession, MAX_ACCUMULATED_OUTPUT_BYTES, ManagedProcess,
+    POST_EOF_EXIT_WAIT, PermissionDecision, PermissionOption, RunLifecycleState,
+    RunRaceStateMachine, append_bounded_text, read_ndjson_lines_to_channel,
     sanitize_cli_option_value, sanitize_extra_args, spawn_stderr_collector,
     spawn_stdin_json_writer_with_shutdown,
 };
@@ -36,8 +37,8 @@ pub fn build_codex_child_env(
     home_dir: Option<&Path>,
     billing_mode: LocalHarnessBillingMode,
 ) -> (HashMap<String, String>, &'static str) {
-    let use_subscription =
-        has_codex_subscription_auth_marker(home_dir) && billing_mode != LocalHarnessBillingMode::ByokApi;
+    let use_subscription = has_codex_subscription_auth_marker(home_dir)
+        && billing_mode != LocalHarnessBillingMode::ByokApi;
     let scrub: &[&str] = if use_subscription {
         &["OPENAI_API_KEY", "CODEX_API_KEY"]
     } else {
@@ -45,7 +46,48 @@ pub fn build_codex_child_env(
     };
     let mut env = build_sanitized_env(scrub);
     apply_sanitized_extra_env(&mut env, extra_env, scrub);
-    (env, if use_subscription { "byos_local" } else { "byok_api" })
+    (
+        env,
+        if use_subscription {
+            "byos_local"
+        } else {
+            "byok_api"
+        },
+    )
+}
+
+/// Async non-blocking check for `~/.codex/auth.json` (NEVER reads file contents).
+pub async fn has_codex_subscription_auth_marker_async(home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else { return false };
+    tokio::fs::metadata(home.join(".codex").join("auth.json"))
+        .await
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// Async variant of `build_codex_child_env` avoiding blocking `std::fs::metadata` on Tokio workers.
+pub async fn build_codex_child_env_async(
+    extra_env: &HashMap<String, String>,
+    home_dir: Option<&Path>,
+    billing_mode: LocalHarnessBillingMode,
+) -> (HashMap<String, String>, &'static str) {
+    let use_subscription = has_codex_subscription_auth_marker_async(home_dir).await
+        && billing_mode != LocalHarnessBillingMode::ByokApi;
+    let scrub: &[&str] = if use_subscription {
+        &["OPENAI_API_KEY", "CODEX_API_KEY"]
+    } else {
+        &[]
+    };
+    let mut env = build_sanitized_env(scrub);
+    apply_sanitized_extra_env(&mut env, extra_env, scrub);
+    (
+        env,
+        if use_subscription {
+            "byos_local"
+        } else {
+            "byok_api"
+        },
+    )
 }
 
 pub struct CodexAppServerAdapter;
@@ -54,11 +96,14 @@ impl CodexAppServerAdapter {
     pub const PROTOCOL: LocalHarnessProtocol = LocalHarnessProtocol::CodexAppServer;
 
     pub async fn start(ctx: AdapterStartContext) -> EdgeResult<LocalHarnessSession> {
-        let (child_env, effective_billing) = build_codex_child_env(
+        let (child_env, effective_billing) = build_codex_child_env_async(
             &ctx.env,
             ctx.home_dir.as_deref(),
-            ctx.request.billing_mode.unwrap_or(LocalHarnessBillingMode::Auto),
-        );
+            ctx.request
+                .billing_mode
+                .unwrap_or(LocalHarnessBillingMode::Auto),
+        )
+        .await;
 
         let model = match ctx.request.model {
             Some(ref m) => Some(sanitize_cli_option_value("model", m)?),
@@ -79,7 +124,9 @@ impl CodexAppServerAdapter {
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
-        let spawned = ManagedProcess::spawn(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)?;
+        let spawned =
+            ManagedProcess::spawn_async(&ctx.binary_path, &args, &ctx.resolved_cwd, &child_env)
+                .await?;
         let pid = spawned.process.pid();
         let done_token = CancellationToken::new();
         let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());
@@ -108,7 +155,9 @@ impl CodexAppServerAdapter {
                         _ = done.cancelled() => None,
                         item = steer_rx.recv() => item,
                     };
-                    let Some((prompt, mode)) = maybe_item else { break };
+                    let Some((prompt, mode)) = maybe_item else {
+                        break;
+                    };
                     let dispatch_now = sm
                         .lock()
                         .await
@@ -409,13 +458,13 @@ impl CodexAppServerAdapter {
                             .as_str()
                             .map(ToString::to_string)
                             .unwrap_or_else(|| rpc_id.to_string());
-                        let tool_name = if method.contains("fileChange") || method.contains("Patch")
-                        {
-                            "file_change"
-                        } else {
-                            "command_execution"
-                        }
-                        .to_string();
+                        let tool_name =
+                            if method.contains("fileChange") || method.contains("Patch") {
+                                "file_change"
+                            } else {
+                                "command_execution"
+                            }
+                            .to_string();
                         let reply_id = rpc_id.clone();
                         let reply_tx = stdin_reader.clone();
                         let maybe_ev = {
@@ -506,7 +555,11 @@ impl CodexAppServerAdapter {
                             .and_then(|v| v.as_str())
                         {
                             saw_delta = true;
-                            accumulated_text.push_str(delta);
+                            append_bounded_text(
+                                &mut accumulated_text,
+                                delta,
+                                MAX_ACCUMULATED_OUTPUT_BYTES,
+                            );
                             let seq = sm_loop.lock().await.next_seq();
                             let _ = event_tx
                                 .send(LocalHarnessEvent::new(
@@ -596,7 +649,11 @@ impl CodexAppServerAdapter {
                                 if !saw_delta
                                     && let Some(text) = item.get("text").and_then(|v| v.as_str())
                                 {
-                                    accumulated_text.push_str(text);
+                                    append_bounded_text(
+                                        &mut accumulated_text,
+                                        text,
+                                        MAX_ACCUMULATED_OUTPUT_BYTES,
+                                    );
                                     let seq = sm_loop.lock().await.next_seq();
                                     let _ = event_tx
                                         .send(LocalHarnessEvent::new(
@@ -629,8 +686,8 @@ impl CodexAppServerAdapter {
                                 let exit_code =
                                     item.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0);
                                 let status = item.get("status").and_then(|v| v.as_str());
-                                let is_error = matches!(status, Some("failed" | "declined"))
-                                    || exit_code != 0;
+                                let is_error =
+                                    matches!(status, Some("failed" | "declined")) || exit_code != 0;
                                 let seq = sm_loop.lock().await.next_seq();
                                 let _ = event_tx
                                     .send(LocalHarnessEvent::new(
@@ -761,20 +818,14 @@ impl CodexAppServerAdapter {
             let _ = handshake_task.await;
 
             let status = if broke_on_turn_end {
-                match tokio::time::timeout(
-                    kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
-                    proc_loop.wait(),
-                )
-                .await
-                {
-                    Ok(st) => st,
-                    Err(_) => {
-                        proc_loop.kill_tree(kill_grace).await;
-                        proc_loop.wait().await
-                    }
-                }
+                proc_loop
+                    .wait_or_kill(
+                        kill_grace.clamp(Duration::from_millis(50), Duration::from_millis(300)),
+                        kill_grace,
+                    )
+                    .await
             } else {
-                proc_loop.wait().await
+                proc_loop.wait_or_kill(POST_EOF_EXIT_WAIT, kill_grace).await
             };
             reader_task.abort();
             let _ = reader_task.await;

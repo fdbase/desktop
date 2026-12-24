@@ -13,8 +13,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use edge_core::compute_node::{ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug};
-use edge_core::credentials::{CredentialStore, HybridCredentialStore, read_secret_from_env_or_stdin};
+use edge_core::compute_node::{
+    ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug,
+};
+use edge_core::credentials::{
+    CredentialStore, HybridCredentialStore, atomic_write_private_file,
+    read_secret_from_env_or_stdin,
+};
 use edge_core::discovery::{
     default_edge_data_dir, discover_lan_fdbase_services, discover_local_intelligence,
 };
@@ -122,38 +127,10 @@ fn load_profile(data_dir: &Path) -> Option<PersistedNodeProfile> {
 }
 
 fn save_profile(data_dir: &Path, profile: &PersistedNodeProfile) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
-    }
     let path = data_dir.join(NODE_CONFIG_FILENAME);
     let mut text = serde_json::to_string_pretty(profile)?;
     text.push('\n');
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, text.as_bytes())?;
-    }
-    std::fs::rename(&tmp, &path)?;
+    atomic_write_private_file(&path, text.as_bytes())?;
     Ok(())
 }
 
@@ -264,7 +241,10 @@ async fn main() -> Result<()> {
                 println!("FDBase Headless Node v{}", env!("CARGO_PKG_VERSION"));
                 println!("  Data dir:    {}", data_dir.display());
                 println!("  Credentials: {}", creds.backend_name());
-                println!("  Host:        {} ({}/{}, {} CPUs, {} MiB RAM)", hw.hostname, hw.platform, hw.arch, hw.cpu_count, hw.total_mem_mb);
+                println!(
+                    "  Host:        {} ({}/{}, {} CPUs, {} MiB RAM)",
+                    hw.hostname, hw.platform, hw.arch, hw.cpu_count, hw.total_mem_mb
+                );
                 if let Some(p) = &profile {
                     println!("  Server:      {}", p.server_url);
                     println!("  Slug:        {} (token stored: {})", p.slug, has_token);
@@ -332,8 +312,11 @@ async fn main() -> Result<()> {
             if let Some(n) = name.or_else(|| saved.as_ref().map(|p| p.name.clone())) {
                 cfg.name = n;
             }
-            cfg.pinned_cert_spki_sha256 = pinned_spki
-                .or_else(|| saved.as_ref().and_then(|p| p.pinned_cert_spki_sha256.clone()));
+            cfg.pinned_cert_spki_sha256 = pinned_spki.or_else(|| {
+                saved
+                    .as_ref()
+                    .and_then(|p| p.pinned_cert_spki_sha256.clone())
+            });
             cfg.allow_insecure_remote_ws = allow_insecure_remote_ws;
 
             let creds = Arc::new(HybridCredentialStore::open(&data_dir, cli.file_keystore)?);

@@ -210,13 +210,14 @@ impl RunAccumulator {
     }
 
     fn build_payload(&self, phase: &str) -> ExternalRunSyncPayload {
-        let content_md = self
-            .final_content_override
-            .clone()
-            .or_else(|| {
-                let joined = self.text_chunks.concat();
-                if joined.is_empty() { None } else { Some(joined) }
-            });
+        let content_md = self.final_content_override.clone().or_else(|| {
+            let joined = self.text_chunks.concat();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        });
         ExternalRunSyncPayload {
             lease_epoch: self.lease_epoch.max(1),
             phase: phase.to_string(),
@@ -331,7 +332,10 @@ impl SyncReplayer {
                 .read_all_with_meta(&entry.server_id, &entry.run_id)
                 .await?;
             if events.is_empty() {
-                let _ = self.spool.acknowledge(&entry.server_id, &entry.run_id).await;
+                let _ = self
+                    .spool
+                    .acknowledge(&entry.server_id, &entry.run_id)
+                    .await;
                 continue;
             }
             let acc = reconstruct_accumulator(&entry.run_id, &events, &meta);

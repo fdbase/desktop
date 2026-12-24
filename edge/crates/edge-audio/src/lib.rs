@@ -139,7 +139,7 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(recordings_dir: impl Into<PathBuf>) -> AudioResult<Arc<Self>> {
         let recordings_dir = recordings_dir.into();
-        std::fs::create_dir_all(&recordings_dir)?;
+        crate::spool::ensure_private_dir(&recordings_dir)?;
         let spool = MeetingAudioSpool::open(recordings_dir.join("spool"), None)?;
         let (level_tx, _) = broadcast::channel(128);
         Ok(Arc::new(Self {
@@ -182,7 +182,10 @@ impl AudioEngine {
         }
     }
 
-    pub async fn start_capture(&self, req: StartCaptureRequest) -> AudioResult<CaptureStatusSnapshot> {
+    pub async fn start_capture(
+        &self,
+        req: StartCaptureRequest,
+    ) -> AudioResult<CaptureStatusSnapshot> {
         let mut guard = self.active.lock().await;
         if guard.is_some() {
             return Err(AudioError::Capture(
@@ -212,7 +215,8 @@ impl AudioEngine {
         };
 
         #[cfg(target_os = "windows")]
-        let (wasapi_loopback, loopback_consumer) = if req.capture_mode == CaptureMode::SystemAndMic {
+        let (wasapi_loopback, loopback_consumer) = if req.capture_mode == CaptureMode::SystemAndMic
+        {
             let (lb_prod, lb_cons) = PcmRingBuffer::split(DEFAULT_PCM_RING_CAPACITY);
             match crate::capture::windows_wasapi_loopback::WasapiLoopbackStream::start_ringbuf(
                 lb_prod,
@@ -326,12 +330,10 @@ impl AudioEngine {
     }
 
     pub async fn stop_capture(&self) -> AudioResult<StopCaptureResult> {
-        let mut session = self
-            .active
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| AudioError::Capture("no active audio capture session".to_string()))?;
+        let mut session =
+            self.active.lock().await.take().ok_or_else(|| {
+                AudioError::Capture("no active audio capture session".to_string())
+            })?;
 
         session.mic_stream.stop();
         drop(session.mic_stream);
@@ -340,10 +342,11 @@ impl AudioEngine {
         #[cfg(target_os = "windows")]
         drop(session._wasapi_loopback);
 
-        let (wav_path, duration_ms, size_bytes, tcc_permission_suspected) = session
-            .worker
-            .await
-            .map_err(|e| AudioError::Capture(format!("audio worker join error: {e}")))??;
+        let (wav_path, duration_ms, size_bytes, tcc_permission_suspected) =
+            session
+                .worker
+                .await
+                .map_err(|e| AudioError::Capture(format!("audio worker join error: {e}")))??;
 
         let flac_path = if session.encode_flac && size_bytes > 44 {
             let fp = wav_path.with_extension("flac");

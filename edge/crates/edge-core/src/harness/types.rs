@@ -19,6 +19,24 @@ use crate::task_executor::validate_path_in_allowed_roots;
 
 pub const DEFAULT_KILL_GRACE_MS: u64 = 300;
 pub const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Hard ceiling for in-memory accumulated assistant text per harness run (prevents OOM).
+pub const MAX_ACCUMULATED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling for captured child stderr output per harness run.
+pub const MAX_STDERR_CAPTURE_BYTES: usize = 16_384;
+/// Hard ceiling for queued steers while awaiting permission or starting.
+pub const MAX_QUEUED_STEERS: usize = 64;
+/// Maximum time to wait for child exit after stdout EOF before killing the process tree.
+pub const POST_EOF_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Appends UTF-8 `chunk` into `dst` without exceeding `max_bytes` (char-boundary safe).
+pub fn append_bounded_text(dst: &mut String, chunk: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes || chunk.is_empty() {
+        return;
+    }
+    let remaining = max_bytes - dst.len();
+    let slice = crate::compute_node::truncate_utf8_bytes(chunk, remaining);
+    dst.push_str(slice);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -290,9 +308,7 @@ impl RunRaceStateMachine {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.state,
-            RunLifecycleState::Completed
-                | RunLifecycleState::Cancelled
-                | RunLifecycleState::Failed
+            RunLifecycleState::Completed | RunLifecycleState::Cancelled | RunLifecycleState::Failed
         )
     }
 
@@ -355,14 +371,16 @@ impl RunRaceStateMachine {
 
     /// Atomically resolves a pending permission request (first writer wins CAS).
     pub fn resolve_permission(&mut self, decision: PermissionDecision) -> bool {
-        if self.is_cancelling_or_terminal() || self.resolved_permissions.contains(&decision.request_id)
+        if self.is_cancelling_or_terminal()
+            || self.resolved_permissions.contains(&decision.request_id)
         {
             return false;
         }
         let Some(responder) = self.pending_permissions.remove(&decision.request_id) else {
             return false;
         };
-        self.resolved_permissions.insert(decision.request_id.clone());
+        self.resolved_permissions
+            .insert(decision.request_id.clone());
         if self.pending_permissions.is_empty() && !self.is_cancelling_or_terminal() {
             self.state = RunLifecycleState::Running;
         }
@@ -381,6 +399,12 @@ impl RunRaceStateMachine {
             self.state,
             RunLifecycleState::AwaitingPermission | RunLifecycleState::Starting
         ) {
+            if self.queued_steers.len() >= MAX_QUEUED_STEERS {
+                return Err(EdgeError::Harness {
+                    code: "QUEUE_FULL",
+                    message: format!("queued steers exceeded limit ({MAX_QUEUED_STEERS})"),
+                });
+            }
             self.queued_steers.push(QueuedSteerEntry { prompt, mode });
             return Ok(false);
         }
@@ -565,12 +589,12 @@ pub struct SpawnedManagedProcess {
 }
 
 impl ManagedProcess {
-    pub fn spawn(
+    fn build_command_wrap(
         binary: &Path,
         args: &[String],
         cwd: &Path,
         env: &HashMap<String, String>,
-    ) -> EdgeResult<SpawnedManagedProcess> {
+    ) -> CommandWrap {
         let mut wrap = CommandWrap::with_new(binary, |cmd| {
             cmd.args(args)
                 .current_dir(cwd)
@@ -596,29 +620,10 @@ impl ManagedProcess {
         }
 
         wrap.wrap(KillOnDrop);
+        wrap
+    }
 
-        let mut child = {
-            let mut attempt = 0u8;
-            loop {
-                match wrap.spawn() {
-                    Ok(c) => break c,
-                    Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
-                        // Retry transient Linux ETXTBSY when another thread forks while a script fd is closing.
-                        attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            10 * u64::from(attempt),
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(EdgeError::Harness {
-                            code: "SPAWN_ERROR",
-                            message: format!("failed to spawn '{}': {e}", binary.display()),
-                        });
-                    }
-                }
-            }
-        };
-
+    fn finish_spawn(mut child: Box<dyn ChildWrapper>) -> EdgeResult<SpawnedManagedProcess> {
         let pid = child.id();
         let stdin = child.stdin().take().ok_or_else(|| EdgeError::Harness {
             code: "SPAWN_ERROR",
@@ -674,6 +679,61 @@ impl ManagedProcess {
         })
     }
 
+    /// Async-hygienic process spawner that retries transient Linux `ETXTBSY` using non-blocking
+    /// `tokio::time::sleep` (never blocks Tokio worker threads).
+    pub async fn spawn_async(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &HashMap<String, String>,
+    ) -> EdgeResult<SpawnedManagedProcess> {
+        let mut wrap = Self::build_command_wrap(binary, args, cwd, env);
+        let mut attempt = 0u8;
+        let child = loop {
+            match wrap.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+                }
+                Err(e) => {
+                    return Err(EdgeError::Harness {
+                        code: "SPAWN_ERROR",
+                        message: format!("failed to spawn '{}': {e}", binary.display()),
+                    });
+                }
+            }
+        };
+        Self::finish_spawn(child)
+    }
+
+    pub fn spawn(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &HashMap<String, String>,
+    ) -> EdgeResult<SpawnedManagedProcess> {
+        let mut wrap = Self::build_command_wrap(binary, args, cwd, env);
+        let mut attempt = 0u8;
+        let child = loop {
+            match wrap.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
+                    // Retry transient Linux ETXTBSY when another thread forks while a script fd is closing.
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                }
+                Err(e) => {
+                    return Err(EdgeError::Harness {
+                        code: "SPAWN_ERROR",
+                        message: format!("failed to spawn '{}': {e}", binary.display()),
+                    });
+                }
+            }
+        };
+        Self::finish_spawn(child)
+    }
+
     async fn terminate_child(
         child: &mut dyn ChildWrapper,
         grace: Duration,
@@ -726,6 +786,22 @@ impl ManagedProcess {
             Some(Ok(status)) => Ok(*status),
             Some(Err(msg)) => Err(std::io::Error::other(msg.clone())),
             None => Err(std::io::Error::other("managed process status unavailable")),
+        }
+    }
+
+    /// Waits up to `wait_timeout` for the child process to exit; if it hangs (e.g. closed stdout
+    /// while keeping background grandchildren alive), forcefully terminates the entire process tree.
+    pub async fn wait_or_kill(
+        &self,
+        wait_timeout: Duration,
+        kill_grace: Duration,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        match tokio::time::timeout(wait_timeout, self.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                self.kill_tree(kill_grace).await;
+                self.wait().await
+            }
         }
     }
 }
@@ -820,7 +896,8 @@ where
             }
         }
     }
-    if !discarding && !buf.is_empty()
+    if !discarding
+        && !buf.is_empty()
         && let Ok(text) = std::str::from_utf8(&buf)
     {
         let trimmed = text.trim_end_matches(['\r', '\n']);
@@ -894,7 +971,7 @@ where
     }
 }
 
-/// Captures bounded stderr output (up to 16 KiB) in the background.
+/// Captures bounded stderr output (strictly capped at `MAX_STDERR_CAPTURE_BYTES`) in the background.
 pub fn spawn_stderr_collector(mut stderr: ChildStderr) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     let target = buf.clone();
@@ -906,8 +983,9 @@ pub fn spawn_stderr_collector(mut stderr: ChildStderr) -> Arc<Mutex<String>> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let mut guard = target.lock().await;
-                    if guard.len() < 16_384 {
-                        guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if guard.len() < MAX_STDERR_CAPTURE_BYTES {
+                        let lossy = String::from_utf8_lossy(&chunk[..n]);
+                        append_bounded_text(&mut guard, &lossy, MAX_STDERR_CAPTURE_BYTES);
                     }
                 }
             }
@@ -1052,6 +1130,53 @@ mod tests {
 
         // Verify grandchild is dead (`kill(gpid, 0)` returns -1 with ESRCH)
         let alive = unsafe { libc::kill(gpid, 0) } == 0;
-        assert!(!alive, "grandchild process {gpid} should have been killed with process group");
+        assert!(
+            !alive,
+            "grandchild process {gpid} should have been killed with process group"
+        );
+    }
+
+    #[test]
+    fn append_bounded_text_and_queued_steer_cap_prevent_unbounded_growth() {
+        let mut buf = String::new();
+        append_bounded_text(&mut buf, "hello世界!", 7);
+        // '世' starts at byte 5 (3 bytes), so capping at 7 bytes stops cleanly at byte 5.
+        assert_eq!(buf, "hello");
+        append_bounded_text(&mut buf, "XY", 7);
+        assert_eq!(buf, "helloXY");
+        append_bounded_text(&mut buf, "Z", 7);
+        assert_eq!(buf, "helloXY");
+
+        let mut sm = RunRaceStateMachine::new();
+        sm.mark_starting().unwrap();
+        for i in 0..MAX_QUEUED_STEERS {
+            assert!(!sm.prepare_steer(format!("s-{i}"), "steer".into()).unwrap());
+        }
+        assert!(sm.prepare_steer("overflow".into(), "steer".into()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_or_kill_terminates_hanging_child_after_stdout_eof() {
+        let dir = tempdir().unwrap();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        // Close stdout immediately (`exec >&-`) then sleep 30s
+        let spawned = ManagedProcess::spawn_async(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "exec >&-; sleep 30".to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        let _ = spawned
+            .process
+            .wait_or_kill(Duration::from_millis(80), Duration::from_millis(80))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_or_kill must terminate hanging child promptly"
+        );
     }
 }

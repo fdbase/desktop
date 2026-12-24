@@ -80,7 +80,8 @@ const SENSITIVE_FILE_NAMES: &[&str] = &[
 ];
 
 const SENSITIVE_FILE_PREFIXES: &[&str] = &[".env."];
-const SENSITIVE_FILE_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".jks"];
+const SENSITIVE_FILE_SUFFIXES: &[&str] =
+    &[".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".jks"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,8 +116,7 @@ pub fn collect_host_hardware_info() -> HostHardwareInfo {
 
 #[inline]
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 #[inline]
@@ -160,10 +160,7 @@ pub fn assert_no_traversal_or_control_chars(raw_path: &str) -> EdgeResult<()> {
             message: "path must be a non-empty string".to_string(),
         });
     }
-    if raw_path
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f)
-    {
+    if raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(EdgeError::Sandbox {
             code: "INVALID_PATH",
             message: "path contains disallowed control or NUL characters".to_string(),
@@ -188,7 +185,9 @@ pub fn assert_not_sensitive_path(target_path: &Path) -> EdgeResult<()> {
             if is_sensitive_path_segment(&seg) {
                 return Err(EdgeError::Sandbox {
                     code: "SENSITIVE_PATH",
-                    message: format!("access to sensitive path segment '{seg}' is strictly forbidden"),
+                    message: format!(
+                        "access to sensitive path segment '{seg}' is strictly forbidden"
+                    ),
                 });
             }
         }
@@ -227,7 +226,10 @@ pub fn normalize_and_validate_allowed_root(raw_dir: &str) -> EdgeResult<PathBuf>
     if resolved.parent().is_none() {
         return Err(EdgeError::Sandbox {
             code: "INVALID_PATH",
-            message: format!("refusing to whitelist filesystem root '{}'", resolved.display()),
+            message: format!(
+                "refusing to whitelist filesystem root '{}'",
+                resolved.display()
+            ),
         });
     }
     assert_not_sensitive_path(&resolved)?;
@@ -253,7 +255,10 @@ pub fn normalize_and_validate_allowed_root(raw_dir: &str) -> EdgeResult<PathBuf>
     if canonical.parent().is_none() {
         return Err(EdgeError::Sandbox {
             code: "INVALID_PATH",
-            message: format!("refusing to whitelist filesystem root '{}'", canonical.display()),
+            message: format!(
+                "refusing to whitelist filesystem root '{}'",
+                canonical.display()
+            ),
         });
     }
     assert_not_sensitive_path(&canonical)?;
@@ -329,7 +334,10 @@ pub fn validate_path_in_allowed_roots(
             "OUTSIDE_ALLOWED_ROOTS"
         },
         message: if originated_inside {
-            format!("symlink '{}' escapes allowed_roots jail", resolved.display())
+            format!(
+                "symlink '{}' escapes allowed_roots jail",
+                resolved.display()
+            )
         } else {
             format!("path '{}' is outside all allowed_roots", resolved.display())
         },
@@ -359,10 +367,7 @@ pub fn assert_loopback_url(raw_url: &str) -> EdgeResult<Url> {
             "loopback URL must not contain embedded credentials".to_string(),
         ));
     }
-    let host = parsed
-        .host_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
         return Err(EdgeError::SsrfBlocked(format!(
             "non-loopback host '{host}' is blocked (SSRF protection)"
@@ -594,14 +599,23 @@ impl LocalTaskExecutor {
     }
 
     pub async fn set_allowed_roots(&self, roots: &[String]) -> EdgeResult<Vec<String>> {
-        let mut normalized = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in roots {
-            let clean = normalize_and_validate_allowed_root(raw)?;
-            if seen.insert(clean.clone()) {
-                normalized.push(clean);
+        let owned = roots.to_vec();
+        let normalized = tokio::task::spawn_blocking(move || -> EdgeResult<Vec<PathBuf>> {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for raw in &owned {
+                let clean = normalize_and_validate_allowed_root(raw)?;
+                if seen.insert(clean.clone()) {
+                    out.push(clean);
+                }
             }
-        }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| EdgeError::TaskExecutor {
+            code: "INTERNAL_ERROR",
+            message: format!("allowed_roots validation task failed: {e}"),
+        })??;
         let strings = normalized
             .iter()
             .map(|p| p.to_string_lossy().to_string())
@@ -611,7 +625,14 @@ impl LocalTaskExecutor {
     }
 
     pub async fn add_allowed_root(&self, raw: &str) -> EdgeResult<Vec<String>> {
-        let clean = normalize_and_validate_allowed_root(raw)?;
+        let owned = raw.to_string();
+        let clean =
+            tokio::task::spawn_blocking(move || normalize_and_validate_allowed_root(&owned))
+                .await
+                .map_err(|e| EdgeError::TaskExecutor {
+                    code: "INTERNAL_ERROR",
+                    message: format!("allowed_root validation task failed: {e}"),
+                })??;
         let mut guard = self.allowed_roots.write().await;
         if !guard.contains(&clean) {
             guard.push(clean);
@@ -776,10 +797,29 @@ impl LocalTaskExecutor {
         }
     }
 
-    async fn run_local_file_read(&self, input: LocalFileReadInput) -> EdgeResult<LocalFileReadOutput> {
+    async fn run_local_file_read(
+        &self,
+        input: LocalFileReadInput,
+    ) -> EdgeResult<LocalFileReadOutput> {
         let roots = self.allowed_roots.read().await.clone();
-        let canonical = validate_path_in_allowed_roots(&input.path, &roots, false)?;
-        let meta = tokio::fs::metadata(&canonical).await?;
+        let req_path = input.path.clone();
+        let canonical = tokio::task::spawn_blocking(move || {
+            validate_path_in_allowed_roots(&req_path, &roots, false)
+        })
+        .await
+        .map_err(|e| EdgeError::TaskExecutor {
+            code: "INTERNAL_ERROR",
+            message: format!("path validation task failed: {e}"),
+        })??;
+
+        // Open with O_NOFOLLOW on Unix and inspect `fstat` on the open descriptor to eliminate
+        // symlink-swap TOCTOU between canonicalization and open.
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let mut file = open_opts.open(&canonical).await?;
+        let meta = file.metadata().await?;
         if !meta.is_file() {
             return Err(EdgeError::TaskExecutor {
                 code: "NOT_A_REGULAR_FILE",
@@ -800,7 +840,6 @@ impl LocalTaskExecutor {
         }
 
         // Bounded read guarding against TOCTOU file growth beyond `max_bytes`.
-        let mut file = tokio::fs::File::open(&canonical).await?;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
         let mut limited = (&mut file).take((max_bytes + 1) as u64);
         limited.read_to_end(&mut buf).await?;
@@ -942,11 +981,20 @@ impl LocalTaskExecutor {
     }
 
     async fn run_system_probe(&self, input: SystemProbeInput) -> EdgeResult<SystemProbeOutput> {
-        let mut sys = System::new();
-        sys.refresh_memory();
-        let hardware = collect_host_hardware_info();
-        let free_mem_bytes = sys.available_memory();
-        let uptime_sec = System::uptime();
+        let (hardware, free_mem_bytes, uptime_sec) = tokio::task::spawn_blocking(|| {
+            let mut sys = System::new();
+            sys.refresh_memory();
+            (
+                collect_host_hardware_info(),
+                sys.available_memory(),
+                System::uptime(),
+            )
+        })
+        .await
+        .map_err(|e| EdgeError::TaskExecutor {
+            code: "INTERNAL_ERROR",
+            message: format!("system probe task failed: {e}"),
+        })?;
         let allowed_root_count = self.allowed_roots.read().await.len();
 
         let ollama_base = assert_loopback_url(
@@ -973,7 +1021,9 @@ impl LocalTaskExecutor {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Ok(raw) = read_reqwest_body_bounded(resp, 1024 * 1024).await
+                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw)
+                {
                     let models = json
                         .get("models")
                         .and_then(|v| v.as_array())
@@ -1119,7 +1169,11 @@ mod tests {
                 .execute(LocalTaskRequest::LocalFileRead {
                     task_id: None,
                     payload: LocalFileReadInput {
-                        path: root_dir.path().join("escape.txt").to_string_lossy().to_string(),
+                        path: root_dir
+                            .path()
+                            .join("escape.txt")
+                            .to_string_lossy()
+                            .to_string(),
                         encoding: "utf8".to_string(),
                         max_bytes: None,
                     },
@@ -1137,7 +1191,9 @@ mod tests {
         }
 
         // SSRF check rejects remote hosts
-        assert!(assert_loopback_ollama_chat_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(
+            assert_loopback_ollama_chat_url("http://169.254.169.254/latest/meta-data").is_err()
+        );
         assert_eq!(
             assert_loopback_ollama_chat_url("http://127.0.0.1:11434").unwrap(),
             "http://127.0.0.1:11434/api/chat"

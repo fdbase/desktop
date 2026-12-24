@@ -222,7 +222,10 @@ async fn run_daemon_offboards_wipes_credential_and_exits_on_401_ws_revocation() 
     .await
     .expect("fdbase-node must exit promptly upon 401 offboarding")
     .unwrap();
-    assert!(run_status.success(), "offboarded daemon should exit gracefully");
+    assert!(
+        run_status.success(),
+        "offboarded daemon should exit gracefully"
+    );
 
     // Verify stored token was wiped by offboarding hook (status now reports paired=false!)
     let st = Command::new(env!("CARGO_BIN_EXE_fdbase-node"))
@@ -235,6 +238,9 @@ async fn run_daemon_offboards_wipes_credential_and_exits_on_401_ws_revocation() 
         .unwrap();
     assert!(st.status.success());
     let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
-    assert_eq!(st_json["paired"], false, "offboarding must wipe stored credential");
+    assert_eq!(
+        st_json["paired"], false,
+        "offboarding must wipe stored credential"
+    );
     srv.abort();
 }
