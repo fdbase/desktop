@@ -237,9 +237,10 @@ export class EdgeSupervisor {
       const req = http.request({ agent: this.ensureIpcAgent(), socketPath: sock, path: urlPath, method, headers }, (res) => {
         const chunks: Buffer[] = []; let total = 0;
         res.on("data", (c: Buffer | string) => {
+          if (settled) return;
           const b = typeof c === "string" ? Buffer.from(c) : c;
           total += b.byteLength;
-          if (total > maxBytes) { req.destroy(new Error(`[IPC_RESPONSE_TOO_LARGE] Edge IPC ${method} ${urlPath}`)); return; }
+          if (total > maxBytes) { fail(new Error(`[IPC_RESPONSE_TOO_LARGE] Edge IPC ${method} ${urlPath}`)); res.destroy(); req.destroy(); return; }
           chunks.push(b);
         });
         res.on("error", fail);
@@ -253,8 +254,8 @@ export class EdgeSupervisor {
           else { const p = parsed as { error?: string; message?: string }; reject(new EdgeIpcError(status, p.error || p.message || `Edge IPC ${method} ${urlPath} failed (${status})`)); }
         });
       });
-      req.setTimeout(timeoutMs, () => req.destroy(new Error(`[TIMEOUT] Edge IPC ${method} ${urlPath}`)));
-      req.once("error", fail);
+      req.setTimeout(timeoutMs, () => { fail(new Error(`[TIMEOUT] Edge IPC ${method} ${urlPath}`)); req.destroy(); });
+      req.on("error", fail);
       if (payload) req.write(payload);
       req.end();
     });
