@@ -1,19 +1,37 @@
 # FDBase Desktop
 
-Cross-platform desktop client and local edge compute supervisor for **[FDBase](https://github.com/fdbase/fdbase)** — combining an ultra-thin, hardened Electron security shell (`desktop/`) with a native Rust local compute, audio, and file-sync daemon (`edge/`).
+Cross-platform desktop client and local edge compute supervisor for **[FDBase](https://github.com/fdbase/fdbase)** — combining an ultra-thin, anti-RCE Electron shell (`desktop/`) with a native Rust local compute, audio, and file-sync daemon (`edge/`).
 
-## Architecture & Hard Redlines
+## Architecture Overview
 
-- **Zero Embedded Database / Zero Docker**: `desktop/` NEVER bundles PostgreSQL, `pgvector`, Docker, or Podman. All control-plane state lives on your FDBase server ([github.com/fdbase/fdbase](https://github.com/fdbase/fdbase)).
-- **Thin Hardened Electron Shell (`desktop/`)**:
-  - Strict non-test source budget (`< 3,000 LOC`), context isolation, sandboxed renderers, hardened navigation/redirect/window-open guards, SPKI TLS pinning, and OS-native OIDC loopback login.
-  - Communicates exclusively with `fdbase-edge` over a `0600` UID-verified Unix Domain Socket (macOS/Linux) or current-user DACL Named Pipe (Windows) with a 256-bit `stdin` handshake token.
-- **Native Rust Local Compute Daemon (`edge/`)**:
-  - `edge-core`: credential vault (OS keychain / AES-256-GCM fallback), watch-folder VFS uploader with hard secret blacklist (`.env`, `.ssh`), local CLI harness runner (`pi`, `codex`, `claude`, `acp`), local LLM proxy, and three-line zero-orphan parent-exit defense.
-  - `edge-audio`: dual-track meeting audio capture (macOS CoreAudio Process Tap + mic), 16 kHz resampling, VAD, and crash-safe WAV/FLAC spooling.
-  - `fdbase-edge` & `fdbase-node`: sidecar binary bundled with the desktop app and standalone headless node CLI.
-- **Upstream Protocol Contract**:
-  - Wire protocol parity with the Go control plane is verified by [`edge/crates/edge-core/tests/wire_parity.rs`](edge/crates/edge-core/tests/wire_parity.rs) against the pinned golden fixture [`edge/crates/edge-core/tests/fixtures/compute_node_wire_golden.json`](edge/crates/edge-core/tests/fixtures/compute_node_wire_golden.json) (mirrored from `github.com/fdbase/fdbase:server/internal/ext/bridge/testdata/compute_node_wire_golden.json`).
+```text
++------------------------------------------+         +------------------------------------------+
+|     Electron Thin Shell (desktop/)       |         |   Rust Local Compute Daemon (edge/)      |
+|  - Strict < 3,000 LOC non-test TS        |  0600   |  - edge-core: OS keychain / AES-256-GCM  |
+|  - contextIsolation + sandbox + CSP      |  UDS /  |    vault, watch-folder VFS sync, local   |
+|  - Navigation/redirect/openExternal      |  Named  |    CLI harness (pi/codex/claude/acp),    |
+|    allowlists & SPKI TLS pinning         |  Pipe + |    local LLM proxy, zero-orphan exit     |
+|  - OS-native OIDC loopback login         | 256-bit |  - edge-audio: dual-track CoreAudio tap  |
+|  - Zero embedded DB / zero Docker        |  stdin  |    + mic, 16 kHz resample, VAD, spool    |
++------------------------------------------+  token  +---------------------+--------------------+
+                                                                           |
+                                                   wss:// JSON-RPC 2.0 +   |
+                                                   SPKI TLS Pinning        v
+                                                     +------------------------------------------+
+                                                     |   FDBase Control Plane (fdbase/fdbase)   |
+                                                     |   Go static binary + Standard PG17       |
+                                                     +------------------------------------------+
+```
+
+## Security Model & Hard Redlines
+
+See [AGENTS.md](AGENTS.md) for the complete engineering constitution enforced in CI:
+
+- **Zero Embedded Database / Zero Docker**: `desktop/` never bundles PostgreSQL, `pgvector`, Docker, or Podman. All durable state lives on your FDBase server ([github.com/fdbase/fdbase](https://github.com/fdbase/fdbase)).
+- **Hardened Electron Shell (`desktop/`)**: Enforces `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `realpath` traversal defense on custom shell protocols, allowlisted `http:`/`https:`/`mailto:` external URL handling, and a strict `< 3,000 LOC` CI gate.
+- **Authenticated Local IPC**: `desktop/` spawns `fdbase-edge` and hands a 256-bit CSPRNG token over `stdin` (never `argv` or env). Traffic uses a `0600` UID-verified Unix Domain Socket (macOS/Linux) or current-user DACL Named Pipe (Windows) with constant-time bearer auth.
+- **Local Secret & Process Hygiene**: Watch-folder sync blocks `.env`, `.ssh`, and private key files; local CLI harness processes scrub sensitive env vars and guarantee zero-orphan teardown on parent exit.
+- **Signed Cross-Platform Packaging**: `.github/workflows/release.yml` builds native-architecture `fdbase-edge` binaries across macOS (`arm64`/`x64`), Windows (`x64`/`arm64`), and Linux (`x64`/`arm64`), fail-closed verifies Mach-O/ELF/PE target archs, merges `latest*.yml` OTA feeds, and publishes `SHA256SUMS.txt` alongside signed installers.
 
 ## Repository Layout
 
@@ -21,24 +39,37 @@ Cross-platform desktop client and local edge compute supervisor for **[FDBase](h
 .
 ├── desktop/        # Hardened Electron thin client (TypeScript + Tone UI v1.3 launcher)
 ├── edge/           # Rust workspace: edge-core, edge-audio, fdbase-edge, fdbase-node
+├── scripts/        # Repo hygiene gate (check-repo-hygiene.py) & upstream wire parity check
+├── AGENTS.md       # Repository architecture redlines & contributor/AI constitution
 ├── VERSION         # Single version source synced with desktop/package.json & edge/Cargo.toml
-└── .github/        # Fast ubuntu-latest CI & cross-platform macOS/Windows/Linux release workflows
+└── .github/        # SHA-pinned ubuntu-latest CI, cache warm, wire parity & 6-target release
 ```
 
 ## Local Development & Verification
 
 ### Prerequisites
-- Rust stable toolchain (`cargo`, plus `libasound2-dev` & `pkg-config` on Linux)
-- Node.js `>= 22` and `pnpm` `12`
 
-### Build & Test Rust `edge/` Workspace
+- Rust stable toolchain (`cargo`, `rustfmt`, `clippy`; on Linux also `libasound2-dev` and `pkg-config`)
+- Node.js `>= 22`, `pnpm` `12`, and Python `3`
+
+### 1. Repository Hygiene & Architecture Gate
+
+```bash
+python3 scripts/check-repo-hygiene.py
+```
+
+### 2. Build & Verify Rust `edge/` Workspace
+
 ```bash
 cd edge
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --bin fdbase-edge
 ```
 
-### Typecheck & Test Electron `desktop/` Shell
+### 3. Typecheck & Test Electron `desktop/` Shell
+
 ```bash
 cd desktop
 pnpm install --frozen-lockfile
@@ -47,6 +78,16 @@ pnpm test
 ```
 
 > `desktop/src/__tests__/edge-supervisor.test.ts` runs live E2E tests against `edge/target/release/fdbase-edge` (or `FDBASE_EDGE_BIN`). Build `fdbase-edge` first before running `pnpm test`.
+
+### 4. Upstream Wire Protocol Drift Check (Manual / Weekly)
+
+Wire protocol parity with the Go control plane is tested offline by [`edge/crates/edge-core/tests/wire_parity.rs`](edge/crates/edge-core/tests/wire_parity.rs) against the pinned golden fixture [`edge/crates/edge-core/tests/fixtures/compute_node_wire_golden.json`](edge/crates/edge-core/tests/fixtures/compute_node_wire_golden.json). To check for drift against upstream `fdbase/fdbase`:
+
+```bash
+bash scripts/check-wire-parity.sh
+# Or offline against a local fdbase/fdbase checkout:
+bash scripts/check-wire-parity.sh --local /path/to/fdbase
+```
 
 ## Related Repositories
 

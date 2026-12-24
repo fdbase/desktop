@@ -1,0 +1,33 @@
+name: Upstream Wire Protocol Parity
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC drift check against upstream github.com/fdbase/fdbase
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream fdbase/fdbase branch, tag, or commit to compare against"
+        required: false
+        default: "main"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  wire-parity:
+    name: Check Golden Wire Contract vs fdbase/fdbase
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Compare compute_node_wire_golden.json against upstream
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+        run: bash scripts/check-wire-parity.sh --ref "${UPSTREAM_REF}"
