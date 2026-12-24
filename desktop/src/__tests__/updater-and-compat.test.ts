@@ -451,6 +451,7 @@ test("Hard invariants: zero embedded PG/Docker deps in desktop/package.json and 
 
   const builderYml = fs.readFileSync(path.join(desktopRoot, "electron-builder.yml"), "utf8");
   assert.ok(builderYml.includes("provider: github"));
-  assert.ok(builderYml.includes("owner: realchendahuang"));
+  assert.ok(builderYml.includes("owner: fdbase"));
   assert.ok(builderYml.includes("repo: fdbase"));
+  assert.ok(builderYml.includes("publisherName"));
 });

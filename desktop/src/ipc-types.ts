@@ -1,7 +1,7 @@
 export interface IpcRendererEventLike { readonly senderId?: number; }
 export interface IpcMainInvokeEventLike {
   readonly senderFrame: { readonly url: string } | null;
-  readonly sender?: { readonly id?: number; getURL?(): string };
+  readonly sender?: { readonly id?: number; readonly mainFrame?: { readonly url: string } | null; getURL?(): string };
 }
 export interface IpcRendererLike {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
@@ -101,7 +101,7 @@ export const DEFAULT_LOCAL_CAPABILITY_FLAGS: LocalCapabilities = Object.freeze({
 export interface AllowedRootsSnapshot { readonly allowedRoots: readonly string[]; readonly count: number; readonly failClosed: boolean; }
 export interface SelectAllowedRootResult { readonly canceled: boolean; readonly selectedPath?: string; readonly snapshot: AllowedRootsSnapshot; }
 export interface ComputeNodeSnapshot {
-  readonly state: string; readonly enabled: boolean; readonly slug?: string; readonly status?: string;
+  readonly state: string; readonly enabled: boolean; readonly slug?: string; readonly status?: string; readonly wsState?: WsStateKind;
   readonly maxSlots: number; readonly activeSlots: number; readonly lastError?: string;
 }
 

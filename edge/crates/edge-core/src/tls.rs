@@ -159,7 +159,7 @@ impl ServerCertVerifier for SpkiPinningVerifier {
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let (_, cert) = X509Certificate::from_der(end_entity.as_ref())
             .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
@@ -175,6 +175,15 @@ impl ServerCertVerifier for SpkiPinningVerifier {
                     actual: hex::encode(actual_digest),
                 })),
             )));
+        }
+        let now_secs = i64::try_from(now.as_secs())
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::Expired))?;
+        let validity = cert.validity();
+        if now_secs < validity.not_before.timestamp() {
+            return Err(TlsError::InvalidCertificate(CertificateError::NotValidYet));
+        }
+        if now_secs > validity.not_after.timestamp() {
+            return Err(TlsError::InvalidCertificate(CertificateError::Expired));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -582,5 +591,56 @@ mod tests {
         assert!(bad_connector.connect(sni, tcp2).await.is_err());
 
         server_task.abort();
+    }
+
+    #[test]
+    fn spki_pinning_verifies_leaf_validity_period() {
+        let make_cert = |start_year: i32, end_year: i32| -> (CertificateDer<'static>, String) {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(start_year, 1, 1);
+            params.not_after = rcgen::date_time_ymd(end_year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let der = cert.der().to_vec();
+            let spki = compute_cert_spki_sha256(&der).unwrap();
+            (CertificateDer::from(der), spki)
+        };
+
+        let sni = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::now();
+
+        // 1. Expired cert MUST be rejected even when SPKI matches
+        let (expired_der, expired_spki) = make_cert(2020, 2021);
+        let expired_verifier = SpkiPinningVerifier::new(&expired_spki).unwrap();
+        let expired_res =
+            expired_verifier.verify_server_cert(&expired_der, &[], &sni, &[], now);
+        assert!(
+            matches!(
+                expired_res,
+                Err(TlsError::InvalidCertificate(CertificateError::Expired))
+            ),
+            "expected Expired error, got {expired_res:?}"
+        );
+
+        // 2. Not-yet-valid cert MUST be rejected even when SPKI matches
+        let (future_der, future_spki) = make_cert(2090, 2095);
+        let future_verifier = SpkiPinningVerifier::new(&future_spki).unwrap();
+        let future_res = future_verifier.verify_server_cert(&future_der, &[], &sni, &[], now);
+        assert!(
+            matches!(
+                future_res,
+                Err(TlsError::InvalidCertificate(CertificateError::NotValidYet))
+            ),
+            "expected NotValidYet error, got {future_res:?}"
+        );
+
+        // 3. Currently valid cert with matching SPKI MUST succeed
+        let (valid_der, valid_spki) = make_cert(2020, 2095);
+        let valid_verifier = SpkiPinningVerifier::new(&valid_spki).unwrap();
+        assert!(
+            valid_verifier
+                .verify_server_cert(&valid_der, &[], &sni, &[], now)
+                .is_ok()
+        );
     }
 }

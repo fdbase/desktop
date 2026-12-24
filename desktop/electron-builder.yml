@@ -32,7 +32,7 @@ afterPack: scripts/after-pack.mjs
 
 publish:
   - provider: github
-    owner: realchendahuang
+    owner: fdbase
     repo: fdbase
     releaseType: release
 
@@ -84,6 +84,10 @@ dmg:
       path: /Applications
 
 win:
+  verifyUpdateCodeSignature: true
+  signtoolOptions:
+    publisherName:
+      - FDBase Contributors
   signExts:
     - ".exe"
     - ".dll"

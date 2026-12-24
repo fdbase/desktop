@@ -584,6 +584,7 @@ async fn append_private_bytes(path: &Path, bytes: &[u8]) -> EdgeResult<()> {
         .open(path)
         .await?;
     file.write_all(bytes).await?;
+    file.flush().await?;
     Ok(())
 }
 

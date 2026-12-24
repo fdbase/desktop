@@ -207,10 +207,23 @@ export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const SAFE_OPEN_EXTS = new Set([".pdf", ".txt", ".md", ".csv", ".tsv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".webm", ".docx", ".xlsx", ".pptx", ".rtf"]);
 export const isSafeOpenableFilename = (name: string): boolean => SAFE_OPEN_EXTS.has(path.extname(name).toLowerCase());
 
-export function normalizeUpdateFeedUrl(raw?: string): string | undefined {
+export function normalizeUpdateFeedUrl(raw?: string, opts?: { readonly allowLoopbackHttp?: boolean }): string | undefined {
   const u = parseStrictUrl(raw?.trim() ?? "");
   if (!isSafeWebUrlObj(u)) return undefined;
-  return u.protocol === "https:" || LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase()) ? u.toString() : undefined;
+  const allowLoopback = opts?.allowLoopbackHttp ?? true;
+  return u.protocol === "https:" || (allowLoopback && LOOPBACK_HOSTNAMES.has(u.hostname.toLowerCase())) ? u.toString() : undefined;
+}
+
+export function isTrustedReleaseFeedUrl(rawUrl: string): boolean {
+  const u = parseStrictUrl(rawUrl.trim());
+  if (!u || u.protocol !== "https:" || u.username || u.password) return false;
+  return u.origin === "https://fdbase.com"
+    || (u.origin === "https://github.com" && (u.pathname === "/fdbase/fdbase" || u.pathname.startsWith("/fdbase/fdbase/")));
+}
+
+export function isAllowedServerFeedUrl(rawFeedUrl: string, serverOrigin: string, opts?: { readonly allowLoopbackHttp?: boolean }): boolean {
+  const norm = normalizeUpdateFeedUrl(rawFeedUrl, opts);
+  return Boolean(norm && (isTrustedReleaseFeedUrl(norm) || isAllowedNavigation(norm, serverOrigin)));
 }
 
 export function isPathWithinRoot(targetPath: string, rootDir: string): boolean {

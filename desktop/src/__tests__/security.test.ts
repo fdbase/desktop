@@ -157,6 +157,9 @@ test("Static redline audit: <3k LOC thin shell, zero embedded DB/Docker/node-gyp
   assert.equal(builderYml.includes("NSScreenCaptureUsageDescription"), false);
   assert.ok(builderYml.includes("Helpers/fdbase-edge"));
   assert.ok(builderYml.includes("signExts"));
+  assert.ok(builderYml.includes("publisherName"));
+  assert.ok(builderYml.includes("owner: fdbase"));
+  assert.equal(builderYml.includes("realchendahuang"), false, "electron-builder.yml must not reference personal owner realchendahuang");
 
   // after-pack.mjs Inside-Out signing redlines (zero LC_UUID patching, zero --deep)
   const afterPack = fs.readFileSync(path.join(desktopRoot, "scripts/after-pack.mjs"), "utf8");
@@ -171,13 +174,18 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   fetchResp?: (url: string) => Promise<Response>;
   confirmResponse?: number;
   hasShowMessageBox?: boolean;
+  isPackaged?: boolean;
 }) {
   const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
+  const permRequestHandlers = new Map<string, (wc: unknown, perm: string, cb: (ok: boolean) => void, d?: { requestingUrl?: string }) => void>();
+  const permCheckHandlers = new Map<string, (wc: unknown, perm: string, origin: string, d?: { requestingUrl?: string }) => boolean>();
   const openPathCalls: string[] = [];
   const revealCalls: string[] = [];
   const openExternalCalls: string[] = [];
   const createdViews: Array<{ wc: any; listeners: Map<string, Array<(...a: any[]) => void>>; windowOpenHandler: any }> = [];
   const createdWindows: Array<{ wc: any; listeners: Map<string, Array<(...a: any[]) => void>>; windowOpenHandler: any }> = [];
+  let confirmResponse = opts?.confirmResponse ?? 1;
+  let confirmCount = 0;
   let readyResolve!: () => void;
   let nextWcId = 200;
 
@@ -238,6 +246,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
 
   const runtime: ElectronRuntimeLike = {
     app: {
+      isPackaged: opts?.isPackaged ?? false,
       requestSingleInstanceLock: () => true,
       setAsDefaultProtocolClient: () => true,
       whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
@@ -253,9 +262,11 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
     WebContentsView: MockWebContentsView as never,
     protocol: { handle: () => {} },
     session: {
-      fromPartition: () => ({
+      fromPartition: (part: string) => ({
         protocol: { handle: () => {} },
         fetch: opts?.fetchResp ? ((u: string) => opts.fetchResp!(u)) : undefined,
+        setPermissionRequestHandler: (h: any) => { if (h) permRequestHandlers.set(part, h); },
+        setPermissionCheckHandler: (h: any) => { if (h) permCheckHandlers.set(part, h); },
       }),
     },
     Menu: { buildFromTemplate: (items) => ({ items }) },
@@ -270,7 +281,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
     dialog: {
       showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
       ...(opts?.hasShowMessageBox !== false
-        ? { showMessageBox: async () => ({ response: opts?.confirmResponse ?? 1 }) }
+        ? { showMessageBox: async () => { confirmCount += 1; return { response: confirmResponse }; } }
         : {}),
     } as never,
     ipcMain: { handle: (ch, fn) => { handlers.set(ch, fn); } },
@@ -279,11 +290,15 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   return {
     runtime,
     handlers,
+    permRequestHandlers,
+    permCheckHandlers,
     openPathCalls,
     revealCalls,
     openExternalCalls,
     createdViews,
     createdWindows,
+    setConfirmResponse: (r: number) => { confirmResponse = r; },
+    getConfirmCount: () => confirmCount,
     resolveReady: () => readyResolve(),
   };
 }
@@ -504,8 +519,16 @@ test("Issue #16: privileged IPC rejects untrusted origins, gates capability elev
       "addServer must await edgeStartupPromise and deliver apiToken to sidecar",
     );
 
-    // 6. START_LOCAL_RUN validates engine & cwd against allowedRoots
+    // 6. START_LOCAL_RUN enforces localCliAgents capability, engine, cwd against allowedRoots, and confirmation/trust
     const startRun = mock.handlers.get(REMOTE_IPC_CHANNELS.START_LOCAL_RUN)!;
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: `${SHELL_APP_ORIGIN}/` } };
+    // Disabled localCliAgents -> fail closed with PERMISSION_DENIED
+    await assert.rejects(
+      async () => await startRun(remoteEv, { runId: "r-0", engine: "pi", prompt: "hi", cwd: allowedDir }),
+      /PERMISSION_DENIED/i,
+    );
+    // Enable localCliAgents via shell IPC
+    await mock.handlers.get(SHELL_IPC_CHANNELS.SET_SERVER_LOCAL_CAPABILITIES)!(shellEv, "local", { localCliAgents: true });
     // Empty allowedRoots -> fail closed
     await assert.rejects(
       async () => await startRun(remoteEv, { runId: "r-1", engine: "pi", prompt: "hi", cwd: allowedDir }),
@@ -514,7 +537,7 @@ test("Issue #16: privileged IPC rejects untrusted origins, gates capability elev
     // Add allowed root via shell IPC
     (mock.runtime.dialog as any).showOpenDialog = async () => ({ canceled: false, filePaths: [allowedDir] });
     const selectRoot = mock.handlers.get(SHELL_IPC_CHANNELS.SELECT_SERVER_ALLOWED_ROOT)!;
-    await selectRoot({ senderFrame: { url: `${SHELL_APP_ORIGIN}/` } }, "local");
+    await selectRoot(shellEv, "local");
     // Outside allowedRoots -> rejected
     await assert.rejects(
       async () => await startRun(remoteEv, { runId: "r-2", engine: "pi", prompt: "hi", cwd: "/etc" }),
@@ -525,7 +548,13 @@ test("Issue #16: privileged IPC rejects untrusted origins, gates capability elev
       async () => await startRun(remoteEv, { runId: "r-3", engine: "pi; rm -rf /", prompt: "hi", cwd: allowedDir }),
       /INVALID_INPUT|engine/i,
     );
-    // Valid engine & cwd inside allowedRoots -> accepted
+    // Standard server without user confirmation (Cancel) -> rejected with PERMISSION_DENIED
+    await assert.rejects(
+      async () => await startRun(remoteEv, { runId: "r-3b", engine: "pi", prompt: "hi", cwd: allowedDir }),
+      /PERMISSION_DENIED|confirmation/i,
+    );
+    // Explicit user confirmation -> accepted
+    mock.setConfirmResponse(0);
     const okRun = (await startRun(remoteEv, { runId: "r-4", engine: "pi", prompt: "hi", cwd: allowedDir })) as { started: boolean };
     assert.equal(okRun.started, true);
     assert.equal(startedRuns.length, 1);
@@ -535,6 +564,278 @@ test("Issue #16: privileged IPC rejects untrusted origins, gates capability elev
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(oidcHtml), false, "oidc-loopback HTML must not contain hardcoded #hex");
     assert.equal(oidcHtml.includes("-apple-system"), false, "oidc-loopback HTML must not hardcode -apple-system");
     assert.ok(oidcHtml.includes("--tone-"), "oidc-loopback HTML should use Tone CSS custom properties");
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #85: high-risk remote IPC confirmation gates, main-frame checks, media permission hardening, and update feed restrictions", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-wave0b-sec-"));
+  const allowedDir = path.join(userDataDir, "ws");
+  fs.mkdirSync(allowedDir, { recursive: true });
+  try {
+    let recStarts = 0;
+    let companionSyncs = 0;
+    let nodeBinds = 0;
+    let computeEnables = 0;
+    let computeDisables = 0;
+    let localRuns = 0;
+    const feedUrls: unknown[] = [];
+
+    const fakeEdge = {
+      isRunning: true,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async () => ({}),
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: true, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [allowedDir] }),
+      startLocalRun: async () => { localRuns++; return { runId: "r-trusted", started: true }; },
+      startNativeRecording: async () => { recStarts++; return { active: true, sessionId: "rec-1", tccPermissionSuspected: false }; },
+      syncCompanion: async () => { companionSyncs++; return { ok: true, targets: [] }; },
+      bindNode: async () => { nodeBinds++; return { bound: true, serverId: "local", nodeSlug: "n1", wsState: "connected" }; },
+      setNodeEnabled: async (enabled: boolean) => {
+        if (enabled) computeEnables++; else computeDisables++;
+        return { state: enabled ? "connecting" : "stopped", enabled, maxSlots: 4, activeSlots: 0 };
+      },
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+
+    const fakeUpdater = {
+      setFeedURL: (u: unknown) => { feedUrls.push(u); },
+      checkForUpdates: async () => ({}),
+      downloadUpdate: async () => ({}),
+      quitAndInstall: () => {},
+    };
+
+    const mock = createHardeningMockRuntime(userDataDir, { confirmResponse: 1 });
+    let probeFeed = "https://evil-third-party.example/releases/";
+    const app = new FDBaseDesktopApp(mock.runtime, {
+      userDataDir,
+      edgeSupervisor: fakeEdge,
+      seedDefaultLocalServer: true,
+      autoUpdater: fakeUpdater,
+      fetchFn: async () => new Response(JSON.stringify({ server_version: "0.4.0", desktop_update_feed_url: probeFeed }), { status: 200 }),
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const remoteMainFrame = { url: "http://127.0.0.1:8080/workspace" };
+    const remoteEv: IpcMainInvokeEventLike = {
+      senderFrame: remoteMainFrame,
+      sender: { mainFrame: remoteMainFrame, getURL: () => remoteMainFrame.url },
+    };
+    const shellMainFrame = { url: `${SHELL_APP_ORIGIN}/` };
+    const shellEv: IpcMainInvokeEventLike = {
+      senderFrame: shellMainFrame,
+      sender: { mainFrame: shellMainFrame, getURL: () => shellMainFrame.url },
+    };
+
+    // 1. Subframe (senderFrame !== sender.mainFrame) and null senderFrame MUST be rejected on remote, shared, and shell IPC
+    const subframeEv: IpcMainInvokeEventLike = {
+      senderFrame: { url: "http://127.0.0.1:8080/embed" },
+      sender: { mainFrame: remoteMainFrame, getURL: () => remoteMainFrame.url },
+    };
+    const nullFrameEv: IpcMainInvokeEventLike = {
+      senderFrame: null,
+      sender: { mainFrame: remoteMainFrame, getURL: () => remoteMainFrame.url },
+    };
+    const shellSubframeEv: IpcMainInvokeEventLike = {
+      senderFrame: { url: `${SHELL_APP_ORIGIN}/sub` },
+      sender: { mainFrame: shellMainFrame, getURL: () => shellMainFrame.url },
+    };
+    assert.throws(() => mock.handlers.get(REMOTE_IPC_CHANNELS.GET_SERVER_META)!(subframeEv), /main frame/i);
+    assert.throws(() => mock.handlers.get(REMOTE_IPC_CHANNELS.GET_APP_INFO)!(subframeEv), /main frame/i);
+    assert.throws(() => mock.handlers.get(REMOTE_IPC_CHANNELS.GET_SERVER_META)!(nullFrameEv), /main frame/i);
+    assert.throws(() => mock.handlers.get(SHELL_IPC_CHANNELS.LIST_SERVERS)!(shellSubframeEv), /main frame/i);
+    // Main frame passes cleanly
+    assert.equal((mock.handlers.get(REMOTE_IPC_CHANNELS.GET_SERVER_META)!(remoteEv) as { serverId: string }).serverId, "local");
+
+    // 2. High-risk remote IPC handlers MUST require user confirmation (Cancel -> PERMISSION_DENIED)
+    await assert.rejects(async () => await mock.handlers.get(REMOTE_IPC_CHANNELS.START_NATIVE_RECORDING)!(remoteEv, { title: "Call" }), /PERMISSION_DENIED/);
+    await assert.rejects(async () => await mock.handlers.get(REMOTE_IPC_CHANNELS.SYNC_COMPANION)!(remoteEv, {}), /PERMISSION_DENIED/);
+    await assert.rejects(async () => await mock.handlers.get(REMOTE_IPC_CHANNELS.BIND_NODE_CREDENTIALS)!(remoteEv, { slug: "n1", nodeToken: "tok" }), /PERMISSION_DENIED/);
+    await assert.rejects(async () => await mock.handlers.get(REMOTE_IPC_CHANNELS.SET_COMPUTE_ENABLED)!(remoteEv, true), /PERMISSION_DENIED/);
+    assert.equal(recStarts + companionSyncs + nodeBinds + computeEnables, 0);
+
+    // Disabling compute does not escalate privilege -> allowed without confirmation
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.SET_COMPUTE_ENABLED)!(remoteEv, false);
+    assert.equal(computeDisables, 1);
+
+    // User approves -> all 4 high-risk remote IPC calls succeed
+    mock.setConfirmResponse(0);
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.START_NATIVE_RECORDING)!(remoteEv, { title: "Call" });
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.SYNC_COMPANION)!(remoteEv, {});
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.BIND_NODE_CREDENTIALS)!(remoteEv, { slug: "n1", nodeToken: "tok" });
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.SET_COMPUTE_ENABLED)!(remoteEv, true);
+    assert.equal(recStarts, 1);
+    assert.equal(companionSyncs, 1);
+    assert.equal(nodeBinds, 1);
+    assert.equal(computeEnables, 1);
+
+    // Trusted server can invoke START_LOCAL_RUN without interactive dialog when localCliAgents is enabled
+    mock.setConfirmResponse(1);
+    await mock.handlers.get(SHELL_IPC_CHANNELS.SET_SERVER_LOCAL_CAPABILITIES)!(shellEv, "local", { localCliAgents: true });
+    (mock.runtime.dialog as any).showOpenDialog = async () => ({ canceled: false, filePaths: [allowedDir] });
+    await mock.handlers.get(SHELL_IPC_CHANNELS.SELECT_SERVER_ALLOWED_ROOT)!(shellEv, "local");
+    await app.updateServer("local", { trustLevel: "trusted" });
+    await mock.handlers.get(REMOTE_IPC_CHANNELS.START_LOCAL_RUN)!(remoteEv, { runId: "r-trusted", engine: "pi", prompt: "hi", cwd: allowedDir });
+    assert.equal(localRuns, 1);
+
+    // 3. Permission request & check handlers MUST NOT silently auto-grant media
+    const partName = "persist:fdbase-srv-local";
+    const reqPerm = mock.permRequestHandlers.get(partName);
+    const chkPerm = mock.permCheckHandlers.get(partName);
+    assert.ok(reqPerm && chkPerm, "both permission request and check handlers must be registered");
+    const ask = (perm: string, url?: string) => new Promise<boolean>((r) => reqPerm({}, perm, r, url ? { requestingUrl: url } : undefined));
+
+    // Safe permissions allowed for same-origin only
+    assert.equal(await ask("notifications", "http://127.0.0.1:8080/hub"), true);
+    assert.equal(chkPerm({}, "notifications", "http://127.0.0.1:8080"), true);
+    assert.equal(await ask("clipboard-sanitized-write", "http://127.0.0.1:8080/hub"), true);
+    assert.equal(await ask("notifications", "https://evil.example/"), false);
+    assert.equal(await ask("notifications", undefined), false);
+
+    // Media MUST NOT be silently auto-granted (check handler always false; request handler requires confirmation)
+    assert.equal(chkPerm({}, "media", "http://127.0.0.1:8080"), false);
+    mock.setConfirmResponse(1); // Cancel
+    assert.equal(await ask("media", "http://127.0.0.1:8080/meetings"), false);
+    assert.equal(await ask("media", "https://evil.example/"), false);
+    mock.setConfirmResponse(0); // Explicit user Allow
+    assert.equal(await ask("media", "http://127.0.0.1:8080/meetings"), true);
+
+    // 4. Update feed restrictions: third-party domains blocked in probeServer & UPDATE_CHECK
+    const probedEvil = await app.probeServer("https://box.example.com");
+    assert.equal(probedEvil.desktopUpdateFeedUrl, undefined);
+    assert.equal(feedUrls.length, 0);
+
+    probeFeed = "https://github.com/fdbase/fdbase/releases/latest/download/";
+    const probedOfficial = await app.probeServer("https://box.example.com");
+    assert.equal(probedOfficial.desktopUpdateFeedUrl, probeFeed);
+
+    const updateCheck = mock.handlers.get(REMOTE_IPC_CHANNELS.UPDATE_CHECK)!;
+    await assert.rejects(async () => await updateCheck(remoteEv, { feedUrl: "http://evil.example/updates/" }), /INVALID_URL/);
+    await assert.rejects(async () => await updateCheck(remoteEv, { feedUrl: "https://evil.attacker.example/updates/" }), /PERMISSION_DENIED/);
+    // Same-origin non-official feed from remote page requires confirmation
+    mock.setConfirmResponse(1);
+    await assert.rejects(async () => await updateCheck(remoteEv, { feedUrl: "http://127.0.0.1:8080/releases/" }), /PERMISSION_DENIED/);
+    mock.setConfirmResponse(0);
+    await updateCheck(remoteEv, { feedUrl: "http://127.0.0.1:8080/releases/" });
+    // Trusted official release origin allowed directly without confirmation
+    mock.setConfirmResponse(1);
+    await updateCheck(remoteEv, { feedUrl: "https://fdbase.com/releases/" });
+    assert.ok(feedUrls.some((u: any) => u?.url === "https://fdbase.com/releases/"));
+
+    // Packaged mode rejects non-HTTPS loopback feed URLs
+    const pkgMock = createHardeningMockRuntime(userDataDir, { isPackaged: true, confirmResponse: 0 });
+    const pkgFeeds: unknown[] = [];
+    const pkgApp = new FDBaseDesktopApp(pkgMock.runtime, {
+      userDataDir,
+      disableEdgeSidecar: true,
+      seedDefaultLocalServer: true,
+      autoUpdater: { setFeedURL: (u) => { pkgFeeds.push(u); }, checkForUpdates: async () => ({}), quitAndInstall: () => {} },
+    });
+    pkgApp.applyUpdateFeedUrl("http://127.0.0.1:8080/releases/");
+    assert.equal(pkgFeeds.length, 0, "Packaged app must reject non-HTTPS loopback update feed");
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #85: cacheAndOpenFile enforces streaming/Content-Length byte cap & cache budget, updateServer syncs edge, and chrome reports real wsState", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-wave0b-bugs-"));
+  try {
+    const syncedServers: Array<{ id?: string; url: string; pinnedCertSpkiSha256?: string }> = [];
+    const hooks: { edgeEventCb: ((ev: any) => void) | null } = { edgeEventCb: null };
+    const fakeEdge = {
+      isRunning: true,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async (req: any) => { syncedServers.push(req); return {}; },
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      onEvent: (cb: (ev: any) => void) => { hooks.edgeEventCb = cb; return () => {}; },
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+
+    let nextResp: () => Response = () => new Response("ok", { status: 200 });
+    const mock = createHardeningMockRuntime(userDataDir, { fetchResp: async () => nextResp() });
+    const app = new FDBaseDesktopApp(mock.runtime, {
+      userDataDir,
+      edgeSupervisor: fakeEdge,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+      maxCacheFileBytes: 64,
+      maxFileCacheBytes: 96,
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const remoteEv: IpcMainInvokeEventLike = { senderFrame: { url: "http://127.0.0.1:8080/files" } };
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: `${SHELL_APP_ORIGIN}/` } };
+    const cacheOpen = mock.handlers.get(REMOTE_IPC_CHANNELS.CACHE_AND_OPEN_FILE)!;
+
+    // 1. Oversized Content-Length rejected immediately
+    nextResp = () => new Response(Buffer.alloc(10), { status: 200, headers: { "content-length": "999" } });
+    const clFail = (await cacheOpen(remoteEv, { url: "http://127.0.0.1:8080/files/huge.pdf", filename: "huge.pdf" })) as { ok: boolean; errorCode?: string; rawDetail?: string };
+    assert.equal(clFail.ok, false);
+    assert.equal(clFail.errorCode, "DOWNLOAD_FAILED");
+    assert.equal(clFail.rawDetail, "file_too_large");
+
+    // 2. Oversized chunked stream (no Content-Length) aborted mid-stream with zero temp file leak
+    nextResp = () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40));
+        controller.enqueue(new Uint8Array(40));
+        controller.close();
+      },
+    }), { status: 200 });
+    const streamFail = (await cacheOpen(remoteEv, { url: "http://127.0.0.1:8080/files/stream.pdf", filename: "stream.pdf" })) as { ok: boolean; rawDetail?: string };
+    assert.equal(streamFail.ok, false);
+    assert.equal(streamFail.rawDetail, "file_too_large");
+    const cacheDir = path.join(userDataDir, "file-cache");
+    assert.deepEqual(fs.readdirSync(cacheDir).filter((f) => f.includes(".tmp-")), []);
+
+    // 3. Cache budget eviction keeps total cached bytes <= maxFileCacheBytes (96)
+    nextResp = () => new Response(Buffer.alloc(50, 0x41), { status: 200 });
+    const f1 = (await cacheOpen(remoteEv, { url: "http://127.0.0.1:8080/files/a.pdf", filename: "a.pdf" })) as { ok: boolean; localPath: string };
+    assert.equal(f1.ok, true);
+    await new Promise((r) => setTimeout(r, 15));
+    nextResp = () => new Response(Buffer.alloc(50, 0x42), { status: 200 });
+    const f2 = (await cacheOpen(remoteEv, { url: "http://127.0.0.1:8080/files/b.pdf", filename: "b.pdf" })) as { ok: boolean; localPath: string };
+    assert.equal(f2.ok, true);
+    assert.equal(fs.existsSync(f1.localPath), false, "Oldest cached file must be evicted when exceeding cache budget");
+    assert.equal(fs.existsSync(f2.localPath), true);
+
+    // 4. updateServer syncs updated URL and pinnedCertSpkiSha256 to running edgeSupervisor
+    syncedServers.length = 0;
+    const newPin = "cd".repeat(32);
+    await app.updateServer("local", { url: "https://updated.example.com", pinnedCertSpkiSha256: newPin });
+    assert.ok(
+      syncedServers.some((s) => s.id === "local" && s.url === "https://updated.example.com" && s.pinnedCertSpkiSha256 === newPin),
+      `updateServer must sync updated url & SPKI pin to edgeSupervisor, got ${JSON.stringify(syncedServers)}`,
+    );
+
+    // 5. Top bar chrome state reflects real computeSnapshot state instead of hardcoding "connected"
+    const getChromeState = mock.handlers.get(SHELL_IPC_CHANNELS.GET_CHROME_STATE)!;
+    hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: true, state: "connecting" } });
+    assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "connecting");
+
+    hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: true, state: "backoff" } });
+    assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "backoff");
+
+    hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: true, state: "running", wsState: "disconnected" } });
+    assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "disconnected");
+
+    hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: true, state: "connected" } });
+    assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "connected");
+
+    hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: false, state: "stopped" } });
+    assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "disconnected");
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }

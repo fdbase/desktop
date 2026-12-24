@@ -422,7 +422,32 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> EdgeResult<()> {
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(EdgeError::Credentials(format!(
+                        "private directory '{}' must be a real directory (not a symlink)",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+                let meta = fs::symlink_metadata(dir)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(EdgeError::Credentials(format!(
+                        "private directory '{}' failed non-symlink directory verification",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(EdgeError::Io(e)),
+        }
+        apply_windows_owner_only_dacl(dir, true)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir_all(dir)?;
     }
@@ -439,20 +464,187 @@ pub(crate) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> EdgeResu
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            fs::rename(&tmp, target)
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(EdgeError::Io(err));
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let write_res: EdgeResult<()> = (|| {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            apply_windows_owner_only_dacl(&tmp, false)?;
+            windows_atomic_replace(&tmp, target)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, target)?;
     }
-    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn encode_wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> EdgeResult<()> {
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token_handle: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
+            return Err(EdgeError::Credentials("OpenProcessToken failed".into()));
+        }
+
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token_handle, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token_handle);
+            return Err(EdgeError::Credentials(
+                "GetTokenInformation(TokenUser) returned zero length".into(),
+            ));
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token_handle,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token_handle);
+        if ok == 0 {
+            return Err(EdgeError::Credentials(
+                "GetTokenInformation(TokenUser) failed".into(),
+            ));
+        }
+
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_wide: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) == 0 || sid_wide.is_null() {
+            return Err(EdgeError::Credentials(
+                "ConvertSidToStringSidW failed".into(),
+            ));
+        }
+
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+        LocalFree(sid_wide.cast());
+
+        // Protected DACL granting GENERIC_ALL exclusively to the current user's SID.
+        let sddl = if is_dir {
+            format!("D:P(A;OICI;GA;;;{sid_str})\0")
+        } else {
+            format!("D:P(A;;GA;;;{sid_str})\0")
+        };
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(EdgeError::Credentials(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed".into(),
+            ));
+        }
+
+        let mut dacl_present: BOOL = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted: BOOL = 0;
+        let got_dacl =
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted);
+        if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+            LocalFree(sd);
+            return Err(EdgeError::Credentials(
+                "GetSecurityDescriptorDacl failed".into(),
+            ));
+        }
+
+        let path_wide = encode_wide_null(path);
+        let status = SetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl.cast_const(),
+            std::ptr::null(),
+        );
+        LocalFree(sd);
+        if status != ERROR_SUCCESS {
+            return Err(EdgeError::Credentials(format!(
+                "SetNamedSecurityInfoW failed for '{}' (win32 error {status})",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_atomic_replace(src: &Path, dst: &Path) -> EdgeResult<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let src_wide = encode_wide_null(src);
+    let dst_wide = encode_wide_null(dst);
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(EdgeError::Io(std::io::Error::last_os_error()));
+    }
     Ok(())
 }
 

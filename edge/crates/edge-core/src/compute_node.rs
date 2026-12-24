@@ -28,6 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::discovery::{
     DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult,
@@ -772,7 +773,7 @@ pub type OffboardHandler = Arc<dyn Fn(u16, String) + Send + Sync>;
 /// Reverse WebSocket JSON-RPC 2.0 tunnel with a 3-second Offboarding Kill Switch.
 pub struct ComputeNodeClient {
     config: ComputeNodeConfig,
-    node_token: RwLock<String>,
+    node_token: RwLock<Zeroizing<String>>,
     http_client: reqwest::Client,
     loopback_client: reqwest::Client,
     local_capabilities: RwLock<LocalCapabilities>,
@@ -801,7 +802,7 @@ impl ComputeNodeClient {
         let loopback_client = build_http_client(None, Duration::from_secs(30), true)?;
         Ok(Arc::new(Self {
             config,
-            node_token: RwLock::new(node_token),
+            node_token: RwLock::new(Zeroizing::new(node_token)),
             http_client,
             loopback_client,
             local_capabilities: RwLock::new(LocalCapabilities::default()),
@@ -1273,7 +1274,7 @@ impl ComputeNodeClient {
         let token = self.node_token.read().await.clone();
         let mut req = self.http_client.post(&url).json(&payload);
         if !token.is_empty() {
-            req = req.bearer_auth(&token);
+            req = req.bearer_auth(token.as_str());
         }
         let resp = req
             .send()
@@ -1417,8 +1418,8 @@ impl ComputeNodeClient {
             }
             drop(runs);
 
-            // Wipe in-memory bearer token
-            *self.node_token.write().await = String::new();
+            // Wipe in-memory bearer token (dropping old Zeroizing<String> overwrites memory)
+            *self.node_token.write().await = Zeroizing::new(String::new());
             // Drop active outbound channel
             *self.ws_outbound_tx.write().await = None;
             *self.ws_state.write().await = "disconnected".to_string();
@@ -1693,9 +1694,10 @@ impl ComputeNodeClient {
                 .clone()
                 .into_client_request()
                 .map_err(|e| EdgeError::InvalidConfig(format!("invalid WS request: {e}")))?;
+            let auth_header = Zeroizing::new(format!("Bearer {}", token.as_str()));
             req.headers_mut().insert(
                 "Authorization",
-                format!("Bearer {token}")
+                auth_header
                     .parse()
                     .map_err(|_| EdgeError::Auth("invalid node token header value".into()))?,
             );

@@ -43,6 +43,7 @@ use crate::error::{EdgeError, EdgeResult};
 use crate::harness::start_harness_session;
 use crate::harness::types::{
     LocalHarnessBillingMode, LocalHarnessRunRequest, LocalHarnessSession, PermissionDecision,
+    sanitize_extra_args,
 };
 use crate::lifecycle::{ShutdownController, ShutdownReason};
 use crate::task_executor::{LocalTaskExecutor, LocalTaskRequest};
@@ -1230,6 +1231,36 @@ async fn handle_start_local_run(
     State(state): State<Arc<IpcAppState>>,
     Json(req): Json<StartLocalRunRequest>,
 ) -> Response {
+    if !state.local_capabilities.read().await.local_cli_agents {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "local run rejected: localCapabilities.localCliAgents is disabled",
+                "code": "TOOL_GROUP_DISABLED",
+            })),
+        )
+            .into_response();
+    }
+    if req.args.len() > 64 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "local run args exceed maximum argument count (64)",
+                "code": "INJECTION_BLOCKED",
+            })),
+        )
+            .into_response();
+    }
+    if let Err(err) = sanitize_extra_args(&req.args) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": err.to_string(),
+                "code": "INJECTION_BLOCKED",
+            })),
+        )
+            .into_response();
+    }
     let roots = state.task_executor.get_allowed_roots().await;
     let cwd = req
         .cwd
@@ -1895,5 +1926,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(uploader.cached_client_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn start_local_run_enforces_local_cli_agents_and_arg_limit() {
+        let dir = tempdir().unwrap();
+        let allowed_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
+        let exec = LocalTaskExecutor::new(&[allowed_dir.to_string_lossy().to_string()], 2, None)
+            .unwrap();
+        let watch = WatchFolderManager::open(dir.path(), Arc::new(NoopUploader)).unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let shutdown = ShutdownController::default();
+        let token = "e".repeat(64);
+
+        let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.path().to_path_buf()),
+            ipc_token: Zeroizing::new(token.clone()),
+            app_version: "0.3.0".to_string(),
+            shutdown,
+            credentials: creds,
+            task_executor: exec,
+            watch_manager: watch,
+            compute_node: RwLock::new(None),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
+            events_tx,
+        });
+        let app = build_ipc_router(state.clone(), None);
+
+        let post_start = |body: serde_json::Value| {
+            let router = app.clone();
+            let auth = format!("Bearer {token}");
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/v1/runs/start")
+                            .header("Authorization", auth)
+                            .header("Content-Type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let raw = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        // 1. Fail-closed when local_cli_agents is false -> 403 TOOL_GROUP_DISABLED
+        let (st_disabled, body_disabled) = post_start(serde_json::json!({
+            "runId": "run-disabled",
+            "engine": "unsupported-test-engine",
+            "prompt": "hello",
+            "cwd": allowed_dir.to_string_lossy(),
+            "args": [],
+        }))
+        .await;
+        assert_eq!(st_disabled, StatusCode::FORBIDDEN);
+        assert_eq!(body_disabled["code"], "TOOL_GROUP_DISABLED");
+
+        // Enable local_cli_agents via IPC capabilities route
+        let cap_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/node/capabilities")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({ "localCliAgents": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_resp.status(), StatusCode::OK);
+
+        // 2. Args > 64 -> 400 BAD_REQUEST before harness start
+        let too_many_args: Vec<String> = (0..65).map(|i| format!("arg-{i}")).collect();
+        let (st_args, body_args) = post_start(serde_json::json!({
+            "runId": "run-too-many-args",
+            "engine": "unsupported-test-engine",
+            "prompt": "hello",
+            "cwd": allowed_dir.to_string_lossy(),
+            "args": too_many_args,
+        }))
+        .await;
+        assert_eq!(st_args, StatusCode::BAD_REQUEST);
+        assert_eq!(body_args["code"], "INJECTION_BLOCKED");
+
+        // 2b. Forbidden permission-bypass CLI flag -> 400 INJECTION_BLOCKED
+        let (st_flag, body_flag) = post_start(serde_json::json!({
+            "runId": "run-bad-flag",
+            "engine": "unsupported-test-engine",
+            "prompt": "hello",
+            "cwd": allowed_dir.to_string_lossy(),
+            "args": ["--dangerously-skip-permissions"],
+        }))
+        .await;
+        assert_eq!(st_flag, StatusCode::BAD_REQUEST);
+        assert_eq!(body_flag["code"], "INJECTION_BLOCKED");
+
+        // 3. Valid args (== 64) with local_cli_agents=true passes both guards and reaches harness resolution
+        let exact_max_args: Vec<String> = (0..64).map(|i| format!("arg-{i}")).collect();
+        let (st_allowed, body_allowed) = post_start(serde_json::json!({
+            "runId": "run-allowed-boundary",
+            "engine": "unsupported-test-engine",
+            "prompt": "hello",
+            "cwd": allowed_dir.to_string_lossy(),
+            "args": exact_max_args,
+        }))
+        .await;
+        assert_eq!(st_allowed, StatusCode::BAD_REQUEST);
+        assert_ne!(body_allowed["code"], "TOOL_GROUP_DISABLED");
+        assert_ne!(body_allowed["code"], "INJECTION_BLOCKED");
+        assert!(
+            body_allowed["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unsupported local harness engine"),
+            "expected harness resolution error after passing guards, got: {body_allowed}"
+        );
     }
 }
