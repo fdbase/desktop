@@ -335,32 +335,37 @@ pub async fn fingerprint_file_streaming_bounded(
 }
 
 pub fn detect_mime_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("md" | "markdown") => "text/markdown; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("csv") => "text/csv; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("yaml" | "yml") => "application/yaml; charset=utf-8",
-        Some("xml") => "application/xml; charset=utf-8",
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("rs") => "text/x-rust; charset=utf-8",
-        Some("go") => "text/x-go; charset=utf-8",
-        Some("ts" | "tsx") => "text/typescript; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("py") => "text/x-python; charset=utf-8",
-        Some("pdf") => "application/pdf",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("wav") => "audio/wav",
-        Some("flac") => "audio/flac",
-        Some("mp3") => "audio/mpeg",
-        Some("zip") => "application/zip",
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    if ext.len() > 12 || !ext.is_ascii() {
+        return "application/octet-stream";
+    }
+    let mut lower = [0u8; 12];
+    for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match &lower[..ext.len()] {
+        b"md" | b"markdown" => "text/markdown; charset=utf-8",
+        b"txt" => "text/plain; charset=utf-8",
+        b"csv" => "text/csv; charset=utf-8",
+        b"json" => "application/json; charset=utf-8",
+        b"yaml" | b"yml" => "application/yaml; charset=utf-8",
+        b"xml" => "application/xml; charset=utf-8",
+        b"html" | b"htm" => "text/html; charset=utf-8",
+        b"rs" => "text/x-rust; charset=utf-8",
+        b"go" => "text/x-go; charset=utf-8",
+        b"ts" | b"tsx" => "text/typescript; charset=utf-8",
+        b"js" | b"mjs" => "text/javascript; charset=utf-8",
+        b"py" => "text/x-python; charset=utf-8",
+        b"pdf" => "application/pdf",
+        b"png" => "image/png",
+        b"jpg" | b"jpeg" => "image/jpeg",
+        b"webp" => "image/webp",
+        b"wav" => "audio/wav",
+        b"flac" => "audio/flac",
+        b"mp3" => "audio/mpeg",
+        b"zip" => "application/zip",
         _ => "application/octet-stream",
     }
 }
@@ -1107,18 +1112,28 @@ impl WatchFolderManager {
                 continue;
             }
 
-            let rel_posix = rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => Some(s.to_string_lossy().to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
+            // Zero-allocation POSIX relative path on standard UTF-8 Unix paths for warm fast-path lookups.
+            let rel_posix: std::borrow::Cow<'_, str> = match rel.to_str() {
+                Some(s) if !s.contains('\\') && !s.starts_with("./") => {
+                    std::borrow::Cow::Borrowed(s)
+                }
+                _ => {
+                    let mut buf = String::new();
+                    for c in rel.components() {
+                        if let Component::Normal(s) = c {
+                            if !buf.is_empty() {
+                                buf.push('/');
+                            }
+                            buf.push_str(&s.to_string_lossy());
+                        }
+                    }
+                    std::borrow::Cow::Owned(buf)
+                }
+            };
 
             // Zero-byte-read fast path: skip unchanged files by (size, mtime, inode/file_id).
             let stat_key = extract_file_stat_key(&lmeta);
-            if let Some(prev) = manifest.files.get(&rel_posix)
+            if let Some(prev) = manifest.files.get(rel_posix.as_ref())
                 && prev.matches_stat(&stat_key)
             {
                 skipped += 1;
@@ -1141,7 +1156,7 @@ impl WatchFolderManager {
             };
 
             // Content dedup against persisted BLAKE3 manifest (handles touch / legacy manifest without stat key).
-            if let Some(prev) = manifest.files.get_mut(&rel_posix)
+            if let Some(prev) = manifest.files.get_mut(rel_posix.as_ref())
                 && prev.blake3_hex == fp.blake3_hex
                 && prev.size_bytes == fp.size_bytes
             {
@@ -1154,7 +1169,7 @@ impl WatchFolderManager {
             }
 
             let remote_rel = if cfg.remote_prefix.is_empty() {
-                rel_posix.clone()
+                rel_posix.as_ref().to_owned()
             } else {
                 format!("{}/{rel_posix}", cfg.remote_prefix)
             };
@@ -1173,7 +1188,7 @@ impl WatchFolderManager {
                     uploaded += 1;
                     manifest_dirty = true;
                     manifest.files.insert(
-                        rel_posix,
+                        rel_posix.into_owned(),
                         ManifestEntry {
                             blake3_hex: fp.blake3_hex,
                             size_bytes: fp.size_bytes,
@@ -1305,8 +1320,10 @@ fn validate_watch_local_dir(raw_dir: &str) -> EdgeResult<PathBuf> {
     for comp in resolved.components() {
         if let Component::Normal(s) = comp {
             let seg = s.to_string_lossy();
-            let lower = seg.to_ascii_lowercase();
-            if is_sensitive_path_segment(&seg) || lower == ".git" || lower == "node_modules" {
+            if is_sensitive_path_segment(&seg)
+                || seg.eq_ignore_ascii_case(".git")
+                || seg.eq_ignore_ascii_case("node_modules")
+            {
                 return Err(EdgeError::WatchFolder(format!(
                     "refusing to watch sensitive/noisy directory segment '{seg}'"
                 )));
@@ -1562,5 +1579,15 @@ mod tests {
         assert_eq!(reassembled, original);
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn detect_mime_type_case_insensitive_zero_alloc_paths() {
+        assert_eq!(detect_mime_type(Path::new("README.MD")), "text/markdown; charset=utf-8");
+        assert_eq!(detect_mime_type(Path::new("App.TSX")), "text/typescript; charset=utf-8");
+        assert_eq!(detect_mime_type(Path::new("photo.JPEG")), "image/jpeg");
+        assert_eq!(detect_mime_type(Path::new("archive.ZIP")), "application/zip");
+        assert_eq!(detect_mime_type(Path::new("no_extension")), "application/octet-stream");
+        assert_eq!(detect_mime_type(Path::new("weird.superlongext123")), "application/octet-stream");
     }
 }
