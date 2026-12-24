@@ -68,7 +68,7 @@
         border: 1px solid transparent;
         border-radius: var(--tone-radius-sm);
         background: transparent;
-        color: var(--tone-ink-muted);
+        color: var(--tone-ink-secondary);
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -87,7 +87,7 @@
       }
 
       .chrome-icon-btn:disabled {
-        opacity: 0.35;
+        color: var(--tone-border-control);
         cursor: not-allowed;
       }
 
@@ -95,7 +95,7 @@
       .chrome-pill:focus-visible,
       .chrome-status-pill:focus-visible {
         outline: none;
-        box-shadow: 0 0 0 2px var(--tone-bg), 0 0 0 4px var(--tone-primary);
+        box-shadow: var(--tone-shadow-focus);
       }
 
       .chrome-icon-btn svg,
@@ -181,7 +181,7 @@
         border-radius: 50%;
         flex-shrink: 0;
         background: var(--tone-ink-muted);
-        transition: background-color 160ms var(--tone-ease-out), opacity 160ms var(--tone-ease-out);
+        transition: background-color 160ms var(--tone-ease-out);
       }
 
       .dot.ok,
@@ -202,20 +202,6 @@
         background: var(--tone-ink-muted);
       }
 
-      @keyframes chrome-pulse-calm {
-        0%,
-        100% {
-          opacity: 1;
-        }
-        50% {
-          opacity: 0.4;
-        }
-      }
-
-      .dot.is-pulsing {
-        animation: chrome-pulse-calm 2.2s ease-in-out infinite;
-      }
-
       @keyframes chrome-reload-spin {
         from {
           transform: rotate(0deg);
@@ -226,7 +212,20 @@
       }
 
       .chrome-icon-btn.is-reloading svg {
-        animation: chrome-reload-spin 360ms var(--spring-snappy);
+        animation: chrome-reload-spin 240ms var(--spring-snappy);
+      }
+
+      @supports (corner-shape: squircle) {
+        .chrome-icon-btn,
+        .chrome-pill {
+          corner-shape: superellipse(1.75);
+        }
+        .chrome-status-pill {
+          corner-shape: superellipse(1.06);
+        }
+        .dot {
+          corner-shape: round;
+        }
       }
 
       .hidden {
@@ -256,6 +255,12 @@
         .chrome-icon-btn.is-reloading svg {
           animation: none !important;
         }
+      }
+
+      :where([data-tone-motion="instant"]),
+      :where([data-tone-motion="instant"]) * {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
       }
     </style>
   </head>
@@ -293,7 +298,7 @@
       </div>
 
       <div class="chrome-group">
-        <button id="chrome-compute-btn" class="chrome-status-pill hidden" type="button">
+        <button id="chrome-compute-btn" class="chrome-status-pill hidden" type="button" aria-label="Manage local collaboration">
           <span id="chrome-compute-dot" class="dot" aria-hidden="true"></span>
           <span id="chrome-compute-label"></span>
         </button>

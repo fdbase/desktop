@@ -75,6 +75,61 @@ test("HCI guardrail: launcher.css obeys Tone UI v1.3 surface, typography, and mo
   assert.equal(css.includes(".card-icon-badge"), false, "launcher.css must not define .card-icon-badge");
   assert.equal(css.includes("-apple-system"), false, "launcher.css must use --tone-font-sans/--tone-font-display");
   assert.equal(/font-family:\s*ui-monospace/.test(css), false, "launcher.css must use --tone-font-mono");
+
+  // Tone UI v1.3 P0-04 / P0-05 / P1-09 / P1-11 across all 3 desktop UI surfaces
+  const styleSurfaces = ["launcher.css", "chrome.html", "quick-capture.html", "tone-tokens.css", "tone-theme-override.css"];
+  for (const file of styleSurfaces) {
+    const src = readLauncher(file);
+    assert.equal(
+      /#[0-9a-fA-F]{3,8}\b|%23[0-9a-fA-F]{3,6}\b/.test(src),
+      false,
+      `${file} must use --tone-* OKLCH tokens with zero hardcoded #hex colors`,
+    );
+    assert.equal(
+      /transition(?:-property)?\s*:\s*all\b/.test(src),
+      false,
+      `${file} must never use transition: all (P1-09)`,
+    );
+    assert.equal(
+      /backdrop-filter\s*:/.test(src),
+      false,
+      `${file} must keep opaque paper surfaces with zero backdrop-filter on UI panels/bars/pills (P0-04)`,
+    );
+  }
+
+  for (const file of ["launcher.css", "chrome.html", "quick-capture.html"]) {
+    const src = readLauncher(file);
+    assert.ok(
+      src.includes("@supports (corner-shape: squircle)"),
+      `${file} must provide G2 @supports (corner-shape: squircle) rules (P0-04)`,
+    );
+    assert.ok(
+      src.includes("superellipse(1.75)"),
+      `${file} must use superellipse(1.75) G2 squircles on controls/cards (P0-04)`,
+    );
+  }
+
+  // Standalone self-contained Tone UI v1.3 assets must be bundled into dist/launcher/
+  for (const asset of [
+    "tone-tokens.css",
+    "tone-theme-override.css",
+    "fabric-motion.css",
+    "brand-hero-light.jpg",
+    "brand-hero-dark.jpg",
+  ]) {
+    assert.equal(
+      fs.existsSync(path.join(distLauncherDir, asset)),
+      true,
+      `dist/launcher/${asset} must be bundled in standalone desktop builds`,
+    );
+  }
+
+  // CJK IME Enter guard across all 3 desktop JS surfaces (P1-11)
+  for (const jsFile of ["launcher.js", "chrome.js", "quick-capture.js"]) {
+    const js = readLauncher(jsFile);
+    assert.ok(js.includes("isComposing"), `${jsFile} must guard Enter with e.isComposing (P1-11)`);
+    assert.ok(js.includes("keyCode === 229"), `${jsFile} must guard legacy CJK IME keyCode === 229 (P1-11)`);
+  }
 });
 
 test("HCI guardrail: chrome.js & quick-capture.js have zero runtime style injection, zero idle pill noise, and humanized errors", () => {

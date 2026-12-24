@@ -509,6 +509,41 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     await waitUntil(() => calls.some((c) => c.fn === "switchServer" && c.args[0] === "srv-1"));
     assert.equal(calls.filter((c) => c.fn === "addServer").length, 0, "Connecting to saved server must switch, never duplicate");
 
+    // 6b. CJK IME Enter guard (P1-11): Enter with isComposing or keyCode 229 must NEVER submit or switch servers
+    calls.length = 0;
+    let prevented = false;
+    urlInput.dispatchEvent({
+      type: "keydown",
+      key: "Enter",
+      isComposing: true,
+      preventDefault: () => { prevented = true; },
+    });
+    assert.equal(prevented, true, "urlInput Enter during isComposing must preventDefault");
+    let prevented229 = false;
+    urlInput.dispatchEvent({
+      type: "keydown",
+      key: "Enter",
+      keyCode: 229,
+      preventDefault: () => { prevented229 = true; },
+    });
+    assert.equal(prevented229, true, "urlInput Enter with keyCode 229 must preventDefault");
+    doc.dispatchEvent({ type: "compositionstart" });
+    urlInput.value = "https://ime-test.example.com";
+    connectForm.dispatchEvent({ type: "submit" });
+    assert.equal(calls.filter((c) => c.fn === "probeServer").length, 0, "Form submit during active IME composition must be blocked");
+    doc.dispatchEvent({ type: "compositionend" });
+    // Saved-server ArrowDown + Enter during IME composition must not switch server
+    doc.activeElement = doc.body;
+    doc.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+    doc.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
+    doc.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 229 });
+    assert.equal(calls.filter((c) => c.fn === "switchServer").length, 0, "Saved server Enter during CJK IME must not switch");
+
+    // 6c. Cmd+K focuses workspace address input (P1-08)
+    doc.activeElement = doc.body;
+    doc.dispatchEvent({ type: "keydown", key: "k", metaKey: true });
+    assert.equal(doc.activeElement, urlInput, "Cmd+K must focus server address input");
+
     // 7. Keyboard shortcut Cmd+2 switches directly to second saved server
     calls.length = 0;
     doc.dispatchEvent({ type: "keydown", key: "2", metaKey: true });
@@ -631,6 +666,27 @@ test("Launcher chrome.js & quick-capture.js DOM behavior: actions, silent idle p
     });
     assert.equal(chromeDoc.getElementById("chrome-compute-btn")!.classList.contains("hidden"), false);
     assert.equal(chromeDoc.getElementById("chrome-server-title")!.textContent, "本机工作台");
+    assert.equal(chromeDoc.getElementById("chrome-back-btn")!.getAttribute("aria-label"), "后退");
+    assert.equal(chromeDoc.getElementById("chrome-prefs-btn")!.getAttribute("aria-label"), "偏好设置");
+    assert.equal(chromeDoc.getElementById("chrome-compute-btn")!.getAttribute("aria-label"), "管理本机协作设置");
+
+    // CJK IME Enter guard on chrome.js (P1-11)
+    let chromeImePrevented = false;
+    chromeDoc.dispatchEvent({
+      type: "keydown",
+      key: "Enter",
+      isComposing: true,
+      preventDefault: () => { chromeImePrevented = true; },
+    });
+    assert.equal(chromeImePrevented, true, "chrome.js Enter during isComposing must preventDefault");
+    let chromeIme229Prevented = false;
+    chromeDoc.dispatchEvent({
+      type: "keydown",
+      key: "Enter",
+      keyCode: 229,
+      preventDefault: () => { chromeIme229Prevented = true; },
+    });
+    assert.equal(chromeIme229Prevented, true, "chrome.js Enter with keyCode 229 must preventDefault");
 
     chromeDoc.getElementById("chrome-fwd-btn")!.click();
     chromeDoc.getElementById("chrome-reload-btn")!.dispatchEvent({ type: "click", shiftKey: true });
@@ -685,11 +741,24 @@ test("Launcher chrome.js & quick-capture.js DOM behavior: actions, silent idle p
     await waitUntil(() => qcDoc.getElementById("qc-server-label")!.textContent === "<b>Box</b>");
     assert.equal(qcDoc.getElementById("qc-server-label")!.querySelector("b"), null, "Quick capture server label must not parse HTML");
 
-    // Paste clipboard text + screenshot image, switch to agent mode via Cmd+2, submit via Cmd+Enter
+    // Paste clipboard text + screenshot image, switch to agent mode via Cmd+2
     qcDoc.getElementById("qc-paste-btn")!.click();
     await waitUntil(() => qcDoc.getElementById("qc-input")!.value === "Clipped text");
     assert.equal(qcDoc.getElementById("qc-attachment")!.classList.contains("hidden"), false);
     qcDoc.dispatchEvent({ type: "keydown", key: "2", metaKey: true });
+
+    // CJK IME Enter guard on quick-capture.js (P1-11): must NOT submit during isComposing or keyCode 229
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true, isComposing: true });
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true, keyCode: 229 });
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "compositionstart" });
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true });
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "compositionend" });
+    assert.equal(submitted.length, 0, "Quick capture must NOT submit during CJK IME composition");
+
+    // Concrete <Verb> <Obj> submit label (P0-07)
+    assert.equal(qcDoc.getElementById("qc-submit-btn")!.textContent, "Send Prompt");
+
+    // Normal Cmd+Enter submits cleanly
     qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true });
     await waitUntil(() => submitted.length === 1);
     assert.deepEqual(submitted[0], { mode: "agent", text: "Clipped text", includeImage: true });

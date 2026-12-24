@@ -1,0 +1,32 @@
+/* FDBase Desktop — Tone UI v1.3 OKLCH Accent Theme Override (Cobalt 1% functional accent) */
+
+@layer tone.tokens {
+  :root {
+    --tone-accent: oklch(0.54 0.165 247);
+    --tone-accent-solid: oklch(0.54 0.165 247);
+    --tone-accent-solid-hover: oklch(0.49 0.158 247);
+    --tone-accent-hover: oklch(0.49 0.158 247);
+    --tone-accent-ink: oklch(0.44 0.13 247);
+    --tone-ink-on-accent: oklch(1 0 0);
+    --tone-control-accent: oklch(0.54 0.165 247);
+    --tone-ring: oklch(0.54 0.165 247 / 0.28);
+    --tone-bg-selected: oklch(0.54 0.165 247 / 0.09);
+    --tone-selection-bg: oklch(0.54 0.165 247 / 0.16);
+  }
+
+  .dark,
+  [data-theme="dark"],
+  [data-tn-mode="dark"],
+  [data-tone-mode="dark"] {
+    --tone-accent: oklch(0.52 0.16 247);
+    --tone-accent-solid: oklch(0.52 0.16 247);
+    --tone-accent-solid-hover: oklch(0.57 0.168 247);
+    --tone-accent-hover: oklch(0.57 0.168 247);
+    --tone-accent-ink: oklch(0.765 0.135 247);
+    --tone-ink-on-accent: oklch(1 0 0);
+    --tone-control-accent: oklch(0.52 0.16 247);
+    --tone-ring: oklch(0.765 0.135 247 / 0.38);
+    --tone-bg-selected: oklch(0.62 0.175 247 / 0.16);
+    --tone-selection-bg: oklch(0.62 0.175 247 / 0.24);
+  }
+}

@@ -536,7 +536,12 @@ function applyStaticLocale() {
   if (modeSegEl) modeSegEl.setAttribute("aria-label", t.launcherModeAria);
   setSegButtonLabel(modeUrlBtn, t.launcherModeServer);
   setSegButtonLabel(modePairBtn, t.launcherModePair);
-  if (urlClearBtn) urlClearBtn.setAttribute("aria-label", t.clearAction);
+  if (urlClearBtn) urlClearBtn.setAttribute("aria-label", t.clearAddressAria);
+  if (brandVersionBtn) {
+    brandVersionBtn.setAttribute("aria-label", t.aboutFdbase);
+    brandVersionBtn.title = t.aboutFdbase;
+  }
+  if (viewPreferences) viewPreferences.setAttribute("aria-label", t.prefsAria);
   setLauncherMode(launcherMode);
   document.getElementById("pair-title").textContent = t.pairTitle;
   document.getElementById("pair-subtitle").textContent = t.pairSubtitle;
@@ -587,8 +592,7 @@ function setProbeState(kind, text, metaText) {
   probeStatus.classList.remove("hidden", "is-verified", "is-warn");
   if (kind === "ok") probeStatus.classList.add("is-verified");
   else if (kind === "warn") probeStatus.classList.add("is-warn");
-  const pulsing = !kind ? " is-pulsing" : "";
-  probeDot.className = `dot${kind ? ` ${kind}` : ""}${pulsing}`;
+  probeDot.className = `dot${kind ? ` ${kind}` : ""}`;
   probeText.textContent = text;
   if (probeMeta) {
     if (metaText) {
@@ -609,6 +613,13 @@ function clearDiagnosticCard() {
   probeDiagnostic.textContent = "";
   probeDiagnostic.classList.add("hidden");
   urlInput.removeAttribute("aria-invalid");
+  if (connectBtn) connectBtn.classList.remove("is-demoted");
+}
+
+function syncConnectBtnDemotion() {
+  if (!connectBtn) return;
+  const hasDiagPrimary = !probeDiagnostic.classList.contains("hidden") && Boolean(probeDiagnostic.querySelector(".primary"));
+  connectBtn.classList.toggle("is-demoted", hasDiagPrimary);
 }
 
 function renderHardBlockedCard(probe) {
@@ -708,12 +719,13 @@ function renderHardBlockedCard(probe) {
   const clearBtn = document.createElement("button");
   clearBtn.type = "button";
   clearBtn.className = "compact";
-  clearBtn.textContent = t.clearAction;
+  clearBtn.textContent = t.dismissNotice;
   clearBtn.addEventListener("click", () => clearDiagnosticCard());
   bar.appendChild(clearBtn);
 
   card.appendChild(bar);
   probeDiagnostic.appendChild(card);
+  syncConnectBtnDemotion();
 }
 
 function renderErrorDiagnosticCard(message, actions) {
@@ -779,6 +791,7 @@ function renderErrorDiagnosticCard(message, actions) {
   }
 
   probeDiagnostic.appendChild(card);
+  syncConnectBtnDemotion();
 }
 
 function renderCertTrustCard(origin, certInfo) {
@@ -935,6 +948,7 @@ function renderCertTrustCard(origin, certInfo) {
   actions.appendChild(trustBtn);
   card.appendChild(actions);
   probeDiagnostic.appendChild(card);
+  syncConnectBtnDemotion();
 }
 
 function renderEmptyGuide() {
@@ -1939,6 +1953,16 @@ document.addEventListener("keydown", (e) => {
   const meta = e.metaKey || e.ctrlKey;
 
   if (e.key === "Escape") {
+    const openDisclosures = Array.from(document.querySelectorAll("details")).filter(
+      (d) => d.getAttribute("open") !== null || /** @type {any} */ (d).open === true,
+    );
+    if (openDisclosures.length > 0) {
+      for (const d of openDisclosures) {
+        d.removeAttribute("open");
+        /** @type {any} */ (d).open = false;
+      }
+      return;
+    }
     if (connectRitualEl && !connectRitualEl.classList.contains("hidden")) {
       closeConnectRitual();
       setConnectBtnStatus("idle", { shake: false });
@@ -1953,8 +1977,18 @@ document.addEventListener("keydown", (e) => {
       }
       return;
     }
+    if (currentView === "launcher" && !probeDiagnostic.classList.contains("hidden")) {
+      clearDiagnosticCard();
+      setProbeState("", "");
+      urlInput.focus();
+      return;
+    }
     if (currentView === "pair" && shellApi) {
       void shellApi.cancelPair().then(() => initLauncherView());
+      return;
+    }
+    if (currentView === "offline") {
+      void initLauncherView();
       return;
     }
     if (shellApi && (currentView === "preferences" || currentView === "launcher")) {
@@ -1978,7 +2012,10 @@ document.addEventListener("keydown", (e) => {
       }
       return;
     }
-    if ((meta && e.key.toLowerCase() === "l") || (e.key === "/" && document.activeElement !== urlInput)) {
+    if (
+      (meta && (e.key.toLowerCase() === "l" || e.key.toLowerCase() === "k")) ||
+      (e.key === "/" && document.activeElement !== urlInput)
+    ) {
       e.preventDefault();
       urlInput.focus();
       urlInput.select();
@@ -2047,7 +2084,7 @@ urlInput.addEventListener("input", () => {
 
 connectForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  if (imeComposing) return;
+  if (isImeActive(e)) return;
   void connectTarget(urlInput.value, lastProbe);
 });
 
