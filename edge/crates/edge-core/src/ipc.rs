@@ -1720,16 +1720,22 @@ where
             }
 
             // Bind under serialized umask(0o077) so the socket inode is created atomically with
-            // zero group/other access bits, then tighten to strict 0600 immediately before accept().
+            // zero group/other access bits, then tighten to strict 0600 before releasing the lock.
             let std_listener = {
                 let _lock = UDS_UMASK_LOCK
                     .lock()
                     .map_err(|_| EdgeError::Ipc("UDS umask mutex poisoned".to_string()))?;
                 let _umask = UmaskGuard::set_owner_only();
-                std::os::unix::net::UnixListener::bind(&bind_path)?
+                let listener = std::os::unix::net::UnixListener::bind(&bind_path)?;
+                if let Err(err) =
+                    std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600))
+                        .and_then(|()| listener.set_nonblocking(true))
+                {
+                    let _ = std::fs::remove_file(&bind_path);
+                    return Err(EdgeError::Io(err));
+                }
+                listener
             };
-            std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600))?;
-            std_listener.set_nonblocking(true)?;
             Ok(std_listener)
         })
         .await
@@ -2201,17 +2207,19 @@ mod tests {
             let sock_path = dir.path().join("ipc").join("fdbase.sock");
             let server_sock = sock_path.clone();
             let server_shutdown = shutdown.clone();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
             let server_handle = tokio::spawn(async move {
-                let _ = serve_unix_ipc(server_sock, app, server_shutdown).await;
+                let _ = serve_unix_ipc_with_ready(server_sock, app, server_shutdown, move || {
+                    let _ = ready_tx.send(());
+                })
+                .await;
             });
 
-            // Wait for socket to appear
-            for _ in 0..50 {
-                if sock_path.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            // Await explicit post-bind + post-0600 readiness signal (zero race vs `sock_path.exists()`).
+            tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                .await
+                .expect("UDS IPC server should become ready within 5s")
+                .expect("UDS IPC ready channel should signal before closing");
             let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
 
