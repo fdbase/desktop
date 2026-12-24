@@ -1370,7 +1370,11 @@ async function connectTarget(rawUrl, knownProbe) {
   }
 
   const normalized = normalizeInputUrl(trimmed);
-  if (!normalized) return;
+  if (!normalized) {
+    renderErrorDiagnosticCard(t.errInvalidUrl, []);
+    setConnectBtnStatus("error");
+    return;
+  }
 
   const existingMatch = savedServers.find((s) => s.url === normalized);
   const displayHost = resolveFriendlyHostLabel(
@@ -1384,7 +1388,7 @@ async function connectTarget(rawUrl, knownProbe) {
     const probe =
       knownProbe && knownProbe.url === normalized && knownProbe.healthy
         ? knownProbe
-        : await runProbe(normalized);
+        : await runProbe(trimmed);
     if (seq !== ritualSeq) return;
     if (!probe || !probe.reachable || !probe.healthy) {
       closeConnectRitual();

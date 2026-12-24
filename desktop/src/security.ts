@@ -48,7 +48,7 @@ export function isShellAppOrigin(rawUrl: string): boolean {
 
 export function normalizeServerOrigin(rawServerUrl: string): string {
   const trimmed = rawServerUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) throw new Error("[INVALID_URL] empty or control chars");
+  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE.test(trimmed)) throw new Error("[INVALID_URL] empty or control chars");
   let p: URL;
   try { p = new URL(trimmed); } catch { throw new Error(`[INVALID_URL] ${rawServerUrl}`); }
   if (!ALLOWED_WEB_PROTOCOLS.has(p.protocol)) throw new Error(`[INVALID_URL] unsupported protocol ${p.protocol}`);
@@ -64,8 +64,8 @@ export function isAllowedNavigation(targetUrl: string, serverOrigin: string): bo
 }
 
 export function isSafeExternalUrl(rawUrl: string): boolean {
-  if (!isCleanUrlInput(rawUrl)) return false;
-  if (rawUrl.length <= 2048 && rawUrl.toLowerCase().startsWith("mailto:")) return RE_SAFE_MAILTO.test(rawUrl) && !/%(?:0a|0d|00)/i.test(rawUrl);
+  if (!isCleanUrlInput(rawUrl) || /%(?:0a|0d|00)/i.test(rawUrl)) return false;
+  if (rawUrl.length <= 2048 && rawUrl.toLowerCase().startsWith("mailto:")) return RE_SAFE_MAILTO.test(rawUrl);
   return isSafeWebUrlObj(parseStrictUrl(rawUrl));
 }
 
@@ -73,7 +73,10 @@ export function normalizeSpkiFingerprint(raw: string): string {
   const t = raw.trim();
   const s = t.toLowerCase().startsWith("sha256:") ? t.slice(7) : t;
   if (/^[a-fA-F0-9:]+$/.test(s)) return s.replace(/:/g, "").toLowerCase();
-  try { const buf = Buffer.from(s, "base64"); if (buf.length === 32) return buf.toString("hex"); } catch { /* ignore */ }
+  if (/^[A-Za-z0-9+/_-]{43,44}={0,2}$/.test(s)) {
+    const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
+    try { const buf = Buffer.from(b64, "base64"); if (buf.length === 32 && buf.toString("base64").replace(/=+$/, "") === b64.replace(/=+$/, "")) return buf.toString("hex"); } catch { /* ignore */ }
+  }
   return s.toLowerCase();
 }
 

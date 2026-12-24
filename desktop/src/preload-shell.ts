@@ -27,12 +27,45 @@ const reqStr = (v: unknown, n: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
 };
+const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "switch-server"]);
+const pickUpdateServer = (raw: unknown): T.UpdateServerInput => {
+  if (!isObj(raw)) return {};
+  return {
+    ...(typeof raw["name"] === "string" ? { name: raw["name"] } : {}),
+    ...(typeof raw["alias"] === "string" ? { alias: raw["alias"] } : {}),
+    ...(typeof raw["url"] === "string" ? { url: raw["url"] } : {}),
+    ...(raw["envColor"] === null || typeof raw["envColor"] === "string" ? { envColor: raw["envColor"] as T.ServerEnvColor | null } : {}),
+    ...(typeof raw["trustLevel"] === "string" ? { trustLevel: raw["trustLevel"] as T.ServerTrustLevel } : {}),
+    ...(raw["pinnedCertSpkiSha256"] === null || typeof raw["pinnedCertSpkiSha256"] === "string" ? { pinnedCertSpkiSha256: raw["pinnedCertSpkiSha256"] as string | null } : {}),
+  };
+};
+const pickProbeOpts = (raw: unknown): T.ProbeServerOptions | undefined => !isObj(raw) ? undefined : {
+  ...(typeof raw["pinnedCertSpkiSha256"] === "string" && raw["pinnedCertSpkiSha256"].trim() ? { pinnedCertSpkiSha256: raw["pinnedCertSpkiSha256"].trim() } : {}),
+  ...(raw["force"] !== undefined ? { force: Boolean(raw["force"]) } : {}),
+  ...(typeof raw["timeoutMs"] === "number" && Number.isFinite(raw["timeoutMs"]) ? { timeoutMs: raw["timeoutMs"] } : {}),
+};
+const pickCaps = (raw: unknown): T.LocalCapabilitiesPatch => !isObj(raw) ? {} : {
+  ...(typeof raw["localFiles"] === "boolean" ? { localFiles: raw["localFiles"] } : {}),
+  ...(typeof raw["browserAutomation"] === "boolean" ? { browserAutomation: raw["browserAutomation"] } : {}),
+  ...(typeof raw["localCliAgents"] === "boolean" ? { localCliAgents: raw["localCliAgents"] } : {}),
+  ...(typeof raw["localModelBridge"] === "boolean" ? { localModelBridge: raw["localModelBridge"] } : {}),
+};
+const pickPrefs = (raw: unknown): T.DesktopAppPreferencesPatch => {
+  if (!isObj(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  if (typeof raw["themeSource"] === "string") out["themeSource"] = raw["themeSource"];
+  if (raw["customUpdateFeedUrl"] === null || typeof raw["customUpdateFeedUrl"] === "string") out["customUpdateFeedUrl"] = raw["customUpdateFeedUrl"];
+  return out as T.DesktopAppPreferencesPatch;
+};
 
 export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
   const safe = <R>(fn: () => Promise<R>): Promise<R> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
   const sub = <P>(ch: string, key: string, fn: (p: P) => void): (() => void) => {
     if (typeof fn !== "function") return () => {};
-    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as P); };
+    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && Object.hasOwn(p, key)) fn(p as P); };
     ipc.on(ch, w);
     return () => ipc.removeListener(ch, w);
   };
@@ -44,22 +77,22 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
     addServer: (i: T.AddServerInput) => safe(() => {
       const url = reqStr(i?.url, "url");
       return ipc.invoke(C.ADD_SERVER, {
-        ...(typeof i?.id === "string" && i.id.trim() ? { id: i.id.trim() } : {}),
-        url, name: typeof i?.name === "string" && i.name.trim() ? i.name.trim() : url,
-        ...(typeof i?.alias === "string" && i.alias.trim() ? { alias: i.alias.trim() } : {}),
+        ...(optStr(i?.id) ? { id: optStr(i?.id) } : {}),
+        url, name: optStr(i?.name) ?? url,
+        ...(optStr(i?.alias) ? { alias: optStr(i?.alias) } : {}),
         ...(typeof i?.apiToken === "string" && i.apiToken ? { apiToken: i.apiToken } : {}),
-        ...(i?.envColor ? { envColor: i.envColor } : {}),
-        ...(i?.trustLevel ? { trustLevel: i.trustLevel } : {}),
-        ...(typeof i?.pinnedCertSpkiSha256 === "string" && i.pinnedCertSpkiSha256.trim() ? { pinnedCertSpkiSha256: i.pinnedCertSpkiSha256.trim() } : {}),
-        ...(typeof i?.brandName === "string" && i.brandName.trim() ? { brandName: i.brandName.trim() } : {}),
-        ...(typeof i?.serverVersion === "string" && i.serverVersion.trim() ? { serverVersion: i.serverVersion.trim() } : {}),
+        ...(typeof i?.envColor === "string" ? { envColor: i.envColor } : {}),
+        ...(typeof i?.trustLevel === "string" ? { trustLevel: i.trustLevel } : {}),
+        ...(optStr(i?.pinnedCertSpkiSha256) ? { pinnedCertSpkiSha256: optStr(i?.pinnedCertSpkiSha256) } : {}),
+        ...(optStr(i?.brandName) ? { brandName: optStr(i?.brandName) } : {}),
+        ...(optStr(i?.serverVersion) ? { serverVersion: optStr(i?.serverVersion) } : {}),
         ...(i?.setActive !== undefined ? { setActive: Boolean(i.setActive) } : {}),
       }) as Promise<T.ServerSummary>;
     }),
-    updateServer: (id: string, p: T.UpdateServerInput) => safe(() => ipc.invoke(C.UPDATE_SERVER, reqStr(id, "serverId"), p ?? {}) as Promise<T.ServerSummary>),
+    updateServer: (id: string, p: T.UpdateServerInput) => safe(() => ipc.invoke(C.UPDATE_SERVER, reqStr(id, "serverId"), pickUpdateServer(p)) as Promise<T.ServerSummary>),
     removeServer: (id: string) => safe(() => ipc.invoke(C.REMOVE_SERVER, reqStr(id, "serverId")) as Promise<boolean>),
     switchServer: (id: string) => safe(() => ipc.invoke(C.SWITCH_SERVER, reqStr(id, "serverId")) as Promise<T.ServerSummary>),
-    probeServer: (t: string, o?: T.ProbeServerOptions) => safe(() => ipc.invoke(C.PROBE_SERVER, reqStr(t, "serverIdOrUrl"), o) as Promise<T.ServerProbeResult>),
+    probeServer: (t: string, o?: T.ProbeServerOptions) => safe(() => ipc.invoke(C.PROBE_SERVER, reqStr(t, "serverIdOrUrl"), pickProbeOpts(o)) as Promise<T.ServerProbeResult>),
     inspectServerCert: (o: string) => safe(() => ipc.invoke(C.INSPECT_SERVER_CERT, reqStr(o, "origin")) as Promise<T.ServerCertInspectionResult>),
     getPendingPair: () => ipc.invoke(C.GET_PENDING_PAIR) as Promise<T.PendingPairState | null>,
     openPairLink: (u: string) => safe(() => ipc.invoke(C.OPEN_PAIR_LINK, reqStr(u, "rawFdbUrl")) as Promise<boolean>),
@@ -68,7 +101,7 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
     getOfflineState: () => ipc.invoke(C.GET_OFFLINE_STATE) as Promise<T.OfflineShellState | null>,
     retryActiveServer: () => ipc.invoke(C.RETRY_ACTIVE_SERVER) as Promise<boolean>,
     returnToServer: () => ipc.invoke(C.RETURN_TO_SERVER) as Promise<boolean>,
-    setServerLocalCapabilities: (id: string, p: T.LocalCapabilitiesPatch) => safe(() => ipc.invoke(C.SET_SERVER_LOCAL_CAPABILITIES, reqStr(id, "serverId"), p ?? {}) as Promise<T.LocalCapabilities>),
+    setServerLocalCapabilities: (id: string, p: T.LocalCapabilitiesPatch) => safe(() => ipc.invoke(C.SET_SERVER_LOCAL_CAPABILITIES, reqStr(id, "serverId"), pickCaps(p)) as Promise<T.LocalCapabilities>),
     selectServerAllowedRoot: (id: string) => safe(() => ipc.invoke(C.SELECT_SERVER_ALLOWED_ROOT, reqStr(id, "serverId")) as Promise<T.SelectAllowedRootResult>),
     removeServerAllowedRoot: (id: string, d: string) => safe(() => ipc.invoke(C.REMOVE_SERVER_ALLOWED_ROOT, reqStr(id, "serverId"), reqStr(d, "dirPath")) as Promise<T.AllowedRootsSnapshot>),
     getServerCapabilities: (id: string) => safe(() => ipc.invoke(C.GET_SERVER_CAPABILITIES, reqStr(id, "serverId")) as Promise<T.ServerCapabilitiesIPC>),
@@ -77,22 +110,22 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
     detectLocalDevServers: () => ipc.invoke(C.DETECT_LOCAL_DEV_SERVERS) as Promise<T.ServerProbeResult[]>,
     discoverLocalIntelligence: (o?: { readonly force?: boolean }) => ipc.invoke(C.DISCOVER_LOCAL_INTELLIGENCE, o ? { force: Boolean(o.force) } : undefined) as Promise<T.LocalIntelligenceDiscoveryResult>,
     getAppPreferences: () => ipc.invoke(C.GET_APP_PREFERENCES) as Promise<T.DesktopAppPreferences>,
-    setAppPreferences: (p: T.DesktopAppPreferencesPatch) => ipc.invoke(C.SET_APP_PREFERENCES, p ?? {}) as Promise<T.DesktopAppPreferences>,
+    setAppPreferences: (p: T.DesktopAppPreferencesPatch) => ipc.invoke(C.SET_APP_PREFERENCES, pickPrefs(p)) as Promise<T.DesktopAppPreferences>,
     openDataDir: () => ipc.invoke(C.OPEN_DATA_DIR) as Promise<boolean>,
     revealPath: (p: string) => safe(() => ipc.invoke(C.REVEAL_PATH, reqStr(p, "targetPath")) as Promise<boolean>),
-    listWatchFolders: (id?: string) => ipc.invoke(C.LIST_WATCH_FOLDERS, id) as Promise<T.WatchFolderConfig[]>,
+    listWatchFolders: (id?: string) => ipc.invoke(C.LIST_WATCH_FOLDERS, optStr(id)) as Promise<T.WatchFolderConfig[]>,
     addWatchFolder: (i: T.AddWatchFolderShellInput) => safe(() => ipc.invoke(C.ADD_WATCH_FOLDER, {
       serverId: reqStr(i?.serverId, "serverId"), spaceSlug: reqStr(i?.spaceSlug, "spaceSlug"),
-      ...(typeof i?.remotePrefix === "string" && i.remotePrefix.trim() ? { remotePrefix: i.remotePrefix.trim() } : {}),
-      ...(typeof i?.localDir === "string" && i.localDir.trim() ? { localDir: i.localDir.trim() } : {}),
+      ...(optStr(i?.remotePrefix) ? { remotePrefix: optStr(i?.remotePrefix) } : {}),
+      ...(optStr(i?.localDir) ? { localDir: optStr(i?.localDir) } : {}),
       ...(i?.enabled !== undefined ? { enabled: Boolean(i.enabled) } : {}),
     }) as Promise<T.AddWatchFolderShellResult>),
     removeWatchFolder: (id: string) => safe(() => ipc.invoke(C.REMOVE_WATCH_FOLDER, reqStr(id, "id")) as Promise<boolean>),
     syncWatchFolderNow: (id: string) => safe(() => ipc.invoke(C.SYNC_WATCH_FOLDER_NOW, reqStr(id, "id")) as Promise<T.WatchFolderSyncResult>),
     toggleWatchFolder: (id: string, e: boolean) => safe(() => ipc.invoke(C.TOGGLE_WATCH_FOLDER, reqStr(id, "id"), Boolean(e)) as Promise<T.WatchFolderConfig>),
     getCompanionConfig: () => ipc.invoke(C.GET_COMPANION_CONFIG) as Promise<T.CompanionConfigIPC>,
-    setCompanionPolicy: (m: T.CompanionPolicyMode, l?: string | null) => ipc.invoke(C.SET_COMPANION_POLICY, m, l ?? null) as Promise<T.CompanionConfigIPC>,
-    syncCompanion: (id?: string) => ipc.invoke(C.SYNC_COMPANION, id) as Promise<T.CompanionSyncResult>,
+    setCompanionPolicy: (m: T.CompanionPolicyMode, l?: string | null) => ipc.invoke(C.SET_COMPANION_POLICY, m === "locked" ? "locked" : "follow_active", optStr(l) ?? null) as Promise<T.CompanionConfigIPC>,
+    syncCompanion: (id?: string) => ipc.invoke(C.SYNC_COMPANION, optStr(id)) as Promise<T.CompanionSyncResult>,
     unsyncCompanion: () => ipc.invoke(C.UNSYNC_COMPANION) as Promise<T.CompanionSyncResult>,
     getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<T.FileCacheStats>,
     clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
@@ -100,12 +133,12 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
     getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<T.DiagnosticsSnapshotIPC>,
     exportDiagnostics: () => ipc.invoke(C.EXPORT_DIAGNOSTICS) as Promise<{ readonly canceled: boolean; readonly path?: string }>,
     getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<T.ChromeStateIPC>,
-    sendChromeAction: (i: T.ChromeActionInput) => safe(() => { if (!i?.action) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, { action: i.action, ...(typeof i.serverId === "string" ? { serverId: i.serverId } : {}) }) as Promise<boolean>; }),
+    sendChromeAction: (i: T.ChromeActionInput) => safe(() => { if (!i || typeof i.action !== "string" || !CHROME_ACTIONS.has(i.action)) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, { action: i.action, ...(optStr(i.serverId) ? { serverId: optStr(i.serverId) } : {}) }) as Promise<boolean>; }),
     onChromeState: (fn: (state: T.ChromeStateIPC) => void) => sub<T.ChromeStateIPC>(C.EVENT_CHROME_STATE, "serverTitle", fn),
     onShellRoute: (fn: (route: T.ShellRouteEventIPC) => void) => sub<T.ShellRouteEventIPC>(C.EVENT_SHELL_ROUTE, "path", fn),
     openExternal: (u: string) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
     getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<T.DesktopUpdateState>,
-    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, o?.feedUrl !== undefined ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
+    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, typeof o?.feedUrl === "string" ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
     downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<T.DesktopUpdateState>,
     installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<T.UpdateInstallResult>,
     onUpdateState: (fn: (state: T.DesktopUpdateState) => void) => sub<T.DesktopUpdateState>(C.EVENT_UPDATE_STATE, "status", fn),

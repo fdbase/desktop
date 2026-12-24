@@ -674,7 +674,7 @@ export class FDBaseDesktopApp {
     sh(S.RETURN_TO_SERVER, () => this.activateActiveServer());
     sh(S.GET_PENDING_PAIR, () => this.pendingPair);
     sh(S.OPEN_PAIR_LINK, async (u) => { await this.handleDeepLink(reqCleanStr(u, 2048, "rawFdbUrl")); return true; });
-    sh(S.CONFIRM_PAIR, async () => { const p = this.pendingPair; if (!p) return null; this.pendingPair = null; const srv = await this.addServer({ name: new URL(p.origin).host, url: p.origin, ...(p.fingerprint ? { pinnedCertSpkiSha256: p.fingerprint } : {}), setActive: true }); await this.activateServerView(srv); return srv; });
+    sh(S.CONFIRM_PAIR, async () => { const p = this.pendingPair; if (!p) return null; this.pendingPair = null; const existing = this.state.servers.find((s) => s.url === p.origin); const srv = await this.addServer({ ...(existing ? { id: existing.id } : {}), name: existing?.name || new URL(p.origin).host, url: p.origin, ...(p.fingerprint ? { pinnedCertSpkiSha256: p.fingerprint } : {}), setActive: true }); await this.activateServerView(srv); return srv; });
     sh(S.CANCEL_PAIR, () => { this.pendingPair = null; return true; });
     sh(S.GET_OFFLINE_STATE, () => this.offlineState);
     sh(S.RETRY_ACTIVE_SERVER, () => this.activateActiveServer());
@@ -1055,8 +1055,12 @@ export class FDBaseDesktopApp {
   private loadState(): PersistedShellState {
     const defPrefs: T.DesktopAppPreferences = { launchAtLogin: false, minimizeToTray: true, showTopChrome: true, quickCaptureEnabled: true, autoUpdateEnabled: true, offlineMode: false };
     try {
-      const r = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as Partial<PersistedShellState>;
-      return { deviceId: r.deviceId || crypto.randomBytes(8).toString("hex"), activeServerId: r.activeServerId ?? null, servers: Array.isArray(r.servers) ? r.servers : [], preferences: { ...defPrefs, ...r.preferences }, capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS, ...r.capabilities }, allowedRoots: Array.isArray(r.allowedRoots) ? r.allowedRoots : [], companionMode: r.companionMode, companionLockedServerId: r.companionLockedServerId ?? null };
+      const r = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as unknown;
+      if (!isPlainObj(r)) throw new Error("corrupt_state");
+      const servers = Array.isArray(r["servers"]) ? r["servers"].filter((s): s is T.ServerSummary => isPlainObj(s) && typeof s["id"] === "string" && Boolean(s["id"].trim()) && typeof s["url"] === "string" && Boolean(s["url"].trim())) : [];
+      const activeServerId = typeof r["activeServerId"] === "string" && servers.some((s) => s.id === r["activeServerId"]) ? r["activeServerId"] : null;
+      const allowedRoots = Array.isArray(r["allowedRoots"]) ? r["allowedRoots"].filter((x): x is string => typeof x === "string" && Boolean(x.trim())) : [];
+      return { deviceId: typeof r["deviceId"] === "string" && r["deviceId"].trim() ? r["deviceId"] : crypto.randomBytes(8).toString("hex"), activeServerId, servers, preferences: { ...defPrefs, ...sanitizePreferencesPatch(r["preferences"], this.allowLoopbackFeed()) }, capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS, ...sanitizeCapabilities(r["capabilities"]) }, allowedRoots, companionMode: r["companionMode"] === "locked" ? "locked" : r["companionMode"] === "follow_active" ? "follow_active" : undefined, companionLockedServerId: typeof r["companionLockedServerId"] === "string" ? r["companionLockedServerId"] : null };
     } catch { return { deviceId: crypto.randomBytes(8).toString("hex"), activeServerId: null, servers: [], preferences: defPrefs, capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS }, allowedRoots: [] }; }
   }
   private saveState(): void {

@@ -45,7 +45,7 @@ export function createQuickCapturePreloadBridge(ipc: T.IpcRendererLike) {
     onOpen: (listener: (ctx: T.QuickCaptureContextIPC) => void) => {
       if (typeof listener !== "function") return () => {};
       const wrapped = (_e: unknown, payload: unknown) => {
-        if (payload && typeof payload === "object" && "serverName" in payload) listener(payload as T.QuickCaptureContextIPC);
+        if (payload && typeof payload === "object" && Object.hasOwn(payload, "serverName")) listener(payload as T.QuickCaptureContextIPC);
       };
       ipc.on(C.EVENT_OPEN, wrapped);
       return () => ipc.removeListener(C.EVENT_OPEN, wrapped);

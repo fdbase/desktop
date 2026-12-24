@@ -6,6 +6,7 @@ import type * as T from "./ipc-types.js";
 import type { ParsedFDBDeepLink } from "./security.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const VALID_DECISIONS = new Set<string>(["allow", "allow_once", "allow_always", "deny"]);
 const reqStr = (v: unknown, n: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
@@ -50,7 +51,7 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
   const safe = <R>(fn: () => Promise<R>): Promise<R> => { try { return fn(); } catch (e) { return Promise.reject(e); } };
   const sub = <P>(ch: string, key: string, fn: (p: P) => void): (() => void) => {
     if (typeof fn !== "function") return () => {};
-    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && key in p) fn(p as P); };
+    const w = (_e: unknown, p: unknown) => { if (p && typeof p === "object" && Object.hasOwn(p, key)) fn(p as P); };
     ipc.on(ch, w);
     return () => ipc.removeListener(ch, w);
   };
@@ -78,20 +79,23 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
       runId: reqStr(i?.runId, "runId"), engine: reqStr(i?.engine, "engine"), prompt: reqStr(i?.prompt, "prompt"),
       ...(typeof i?.conversationId === "string" ? { conversationId: i.conversationId } : {}),
       ...(typeof i?.cwd === "string" ? { cwd: i.cwd } : {}),
-      ...(i?.billingMode ? { billingMode: i.billingMode } : {}),
+      ...(typeof i?.billingMode === "string" ? { billingMode: i.billingMode } : {}),
       ...(i?.allowPersonalCliOptIn !== undefined ? { allowPersonalCliOptIn: Boolean(i.allowPersonalCliOptIn) } : {}),
-      ...(typeof i?.leaseEpoch === "number" ? { leaseEpoch: i.leaseEpoch } : {}),
+      ...(typeof i?.leaseEpoch === "number" && Number.isFinite(i.leaseEpoch) ? { leaseEpoch: i.leaseEpoch } : {}),
       ...(typeof i?.externalMessageId === "string" ? { externalMessageId: i.externalMessageId } : {}),
-      ...(typeof i?.timeoutMs === "number" ? { timeoutMs: i.timeoutMs } : {}),
+      ...(typeof i?.timeoutMs === "number" && Number.isFinite(i.timeoutMs) ? { timeoutMs: i.timeoutMs } : {}),
       ...(Array.isArray(i?.args) ? { args: i.args.filter((a): a is string => typeof a === "string") } : {}),
     }) as Promise<T.LocalRunStartResult>),
     steerLocalRun: (r: string, p: string) => safe(() => ipc.invoke(C.STEER_LOCAL_RUN, reqStr(r, "runId"), reqStr(p, "prompt")) as Promise<boolean>),
     cancelLocalRun: (r: string, reason?: string) => safe(() => ipc.invoke(C.CANCEL_LOCAL_RUN, reqStr(r, "runId"), typeof reason === "string" ? reason : undefined) as Promise<boolean>),
-    respondLocalPermission: (i: T.LocalPermissionResponseInput) => safe(() => ipc.invoke(C.RESPOND_LOCAL_PERMISSION, {
-      runId: reqStr(i?.runId, "runId"), requestId: reqStr(i?.requestId, "requestId"), decision: i?.decision,
-      ...(typeof i?.nonce === "string" ? { nonce: i.nonce } : {}),
-      ...(typeof i?.reason === "string" ? { reason: i.reason } : {}),
-    }) as Promise<boolean>),
+    respondLocalPermission: (i: T.LocalPermissionResponseInput) => safe(() => {
+      if (!i || typeof i.decision !== "string" || !VALID_DECISIONS.has(i.decision)) throw new Error("[INVALID_INPUT] decision");
+      return ipc.invoke(C.RESPOND_LOCAL_PERMISSION, {
+        runId: reqStr(i.runId, "runId"), requestId: reqStr(i.requestId, "requestId"), decision: i.decision,
+        ...(typeof i.nonce === "string" ? { nonce: i.nonce } : {}),
+        ...(typeof i.reason === "string" ? { reason: i.reason } : {}),
+      }) as Promise<boolean>;
+    }),
     onLocalRunEvent: (fn: (ev: T.LocalRunEvent) => void) => sub<T.LocalRunEvent>(C.EVENT_LOCAL_RUN_EVENT, "runId", fn),
     onLocalRunSyncStatus: (fn: (st: T.LocalRunSyncStatus) => void) => sub<T.LocalRunSyncStatus>(C.EVENT_LOCAL_RUN_SYNC_STATUS, "runId", fn),
     getCompanionStatus: () => ipc.invoke(C.GET_COMPANION_STATUS) as Promise<T.CompanionStatus>,
@@ -102,7 +106,7 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
     }) as Promise<T.CompanionSyncResult>,
     unsyncCompanion: (t?: readonly string[]) => ipc.invoke(C.UNSYNC_COMPANION, Array.isArray(t) ? t.filter((x): x is string => typeof x === "string") : undefined) as Promise<T.CompanionSyncResult>,
     cacheAndOpenFile: (i: T.CacheOpenFileInput) => safe(() => {
-      if (i?.sha256 !== undefined && !/^[0-9a-f]{64}$/i.test(String(i.sha256))) throw new Error("[INVALID_INPUT] sha256");
+      if (i?.sha256 !== undefined && (typeof i.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(i.sha256))) throw new Error("[INVALID_INPUT] sha256");
       return ipc.invoke(C.CACHE_AND_OPEN_FILE, { url: reqStr(i?.url, "url"), filename: reqStr(i?.filename, "filename"), ...(i?.sha256 ? { sha256: i.sha256 } : {}), ...(i?.revealOnly ? { revealOnly: true } : {}) }) as Promise<T.CacheOpenFileResult>;
     }),
     getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<T.FileCacheStats>,
@@ -131,7 +135,7 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
     onComputeNodeState: (fn: (snapshot: T.ComputeNodeSnapshot) => void) => sub<T.ComputeNodeSnapshot>(C.EVENT_COMPUTE_STATE, "state", fn),
     onTopChromeChange: (fn: (state: { readonly hasTopChrome: boolean; readonly isFullScreen: boolean }) => void) => sub<{ readonly hasTopChrome: boolean; readonly isFullScreen: boolean }>(C.EVENT_TOP_CHROME_STATE, "hasTopChrome", fn),
     getUpdateState: () => ipc.invoke(C.GET_UPDATE_STATE) as Promise<T.DesktopUpdateState>,
-    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, o?.feedUrl !== undefined ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
+    checkForUpdates: (o?: T.UpdateCheckOptions) => ipc.invoke(C.UPDATE_CHECK, typeof o?.feedUrl === "string" ? { feedUrl: o.feedUrl } : undefined) as Promise<T.DesktopUpdateState>,
     downloadUpdate: () => ipc.invoke(C.UPDATE_DOWNLOAD) as Promise<T.DesktopUpdateState>,
     installUpdate: () => ipc.invoke(C.UPDATE_INSTALL) as Promise<T.UpdateInstallResult>,
     onUpdateState: (fn: (state: T.DesktopUpdateState) => void) => sub<T.DesktopUpdateState>(C.EVENT_UPDATE_STATE, "status", fn),
