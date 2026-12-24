@@ -1,12 +1,12 @@
 (() => {
   const api = window.fdbaseQuickCapture;
 
-  const dialogEl = document.querySelector(".qc-card");
+  const dialogEl = /** @type {HTMLElement | null} */ (document.querySelector(".qc-card"));
   const modesContainer = document.querySelector(".qc-modes");
   const modeButtons = Array.from(document.querySelectorAll(".qc-mode-pill"));
   const serverLabelEl = document.getElementById("qc-server-label");
   const escHintEl = document.getElementById("qc-esc-hint");
-  const inputEl = document.getElementById("qc-input");
+  const inputEl = /** @type {HTMLTextAreaElement | null} */ (document.getElementById("qc-input"));
   const attachmentEl = document.getElementById("qc-attachment");
   const attachmentThumbEl = document.getElementById("qc-attachment-thumb");
   const attachmentLabelEl = document.getElementById("qc-attachment-label");
@@ -16,7 +16,7 @@
   const clipboardDotEl = document.getElementById("qc-clipboard-dot");
   const toastEl = document.getElementById("qc-toast");
   const shortcutHintEl = document.getElementById("qc-shortcut-hint");
-  const submitBtn = document.getElementById("qc-submit-btn");
+  const submitBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("qc-submit-btn"));
 
   const COPY = {
     zh: {
@@ -93,6 +93,7 @@
     },
   };
 
+  /** @type {"note" | "agent" | "task"} */
   let activeMode = "note";
   let isZh = (navigator.language || "").toLowerCase().startsWith("zh");
   let imeComposing = false;

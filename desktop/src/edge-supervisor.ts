@@ -102,6 +102,7 @@ export class EdgeSupervisor {
   get pid(): number | undefined { return this.child?.pid; }
   get isRunning(): boolean { return Boolean(this.child && this.child.exitCode === null && !this.shuttingDown); }
   get endpoint(): string | null { return this.socketPath; }
+  get dataDir(): string { return this.opts.dataDir; }
   get sidecarVersion(): string | undefined { return this.healthInfo?.sidecar_version; }
   private subscribe<T>(set: Set<(v: T) => void>, listener: (v: T) => void): () => void { set.add(listener); return () => set.delete(listener); }
   onEvent(listener: (ev: EdgeEventMessage) => void): () => void { return this.subscribe(this.eventListeners, listener); }

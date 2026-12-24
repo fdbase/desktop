@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { IpcMainInvokeEventLike } from "../ipc-types.js";
 import { FDBaseDesktopApp, type ElectronRuntimeLike } from "../main.js";
 import { renderLoopbackHtml } from "../oidc-loopback.js";
+import { QUICK_CAPTURE_IPC_CHANNELS } from "../preload-quick-capture.js";
 import { REMOTE_IPC_CHANNELS } from "../preload-remote.js";
 import { SHELL_IPC_CHANNELS } from "../preload-shell.js";
 import {
@@ -25,6 +26,7 @@ import {
   resolveDeepLinkUrl,
   SECURE_WEB_PREFERENCES,
   SHELL_APP_ORIGIN,
+  SHELL_APP_SCHEME,
 } from "../security.js";
 
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -171,7 +173,7 @@ test("Static redline audit: <3k LOC thin shell, zero embedded DB/Docker/node-gyp
 });
 
 function createHardeningMockRuntime(userDataDir: string, opts?: {
-  fetchResp?: (url: string) => Promise<Response>;
+  fetchResp?: (url: string, init?: RequestInit) => Promise<Response>;
   confirmResponse?: number;
   hasShowMessageBox?: boolean;
   isPackaged?: boolean;
@@ -179,6 +181,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
   const permRequestHandlers = new Map<string, (wc: unknown, perm: string, cb: (ok: boolean) => void, d?: { requestingUrl?: string }) => void>();
   const permCheckHandlers = new Map<string, (wc: unknown, perm: string, origin: string, d?: { requestingUrl?: string }) => boolean>();
+  const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
   const openPathCalls: string[] = [];
   const revealCalls: string[] = [];
   const openExternalCalls: string[] = [];
@@ -260,11 +263,11 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
     BrowserWindow: MockBrowserWindow as never,
     BaseWindow: MockBaseWindow as never,
     WebContentsView: MockWebContentsView as never,
-    protocol: { handle: () => {} },
+    protocol: { handle: (scheme, fn) => { protocolHandlers.set(scheme, fn); } },
     session: {
       fromPartition: (part: string) => ({
         protocol: { handle: () => {} },
-        fetch: opts?.fetchResp ? ((u: string) => opts.fetchResp!(u)) : undefined,
+        fetch: opts?.fetchResp ? ((u: string, init?: RequestInit) => opts.fetchResp!(u, init)) : undefined,
         setPermissionRequestHandler: (h: any) => { if (h) permRequestHandlers.set(part, h); },
         setPermissionCheckHandler: (h: any) => { if (h) permCheckHandlers.set(part, h); },
       }),
@@ -290,6 +293,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   return {
     runtime,
     handlers,
+    protocolHandlers,
     permRequestHandlers,
     permCheckHandlers,
     openPathCalls,
@@ -836,6 +840,269 @@ test("Issue #85: cacheAndOpenFile enforces streaming/Content-Length byte cap & c
 
     hooks.edgeEventCb?.({ kind: "compute_node_state", timestamp: "", payload: { enabled: false, state: "stopped" } });
     assert.equal((getChromeState(shellEv) as { wsState: string }).wsState, "disconnected");
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #135: desktop/src/launcher/**/*.{js,html,css} security ratchet & transparent JS LOC budget", () => {
+  const launcherRoot = path.join(desktopRoot, "src/launcher");
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (entry.isFile()) out.push(full);
+    }
+    return out.sort();
+  };
+
+  const allFiles = walk(launcherRoot);
+  const jsFiles = allFiles.filter((f) => f.endsWith(".js"));
+  const htmlFiles = allFiles.filter((f) => f.endsWith(".html"));
+  const cssFiles = allFiles.filter((f) => f.endsWith(".css"));
+
+  assert.ok(jsFiles.length >= 8, `Expected >= 8 launcher JS files, got ${jsFiles.length}`);
+  assert.ok(htmlFiles.length >= 3, `Expected >= 3 launcher HTML files, got ${htmlFiles.length}`);
+  assert.ok(cssFiles.length >= 1, `Expected >= 1 launcher CSS files, got ${cssFiles.length}`);
+
+  let totalLauncherJsLines = 0;
+  const LAUNCHER_JS_MAX_LOC = 6100;
+
+  for (const file of jsFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const rel = path.relative(desktopRoot, file);
+    totalLauncherJsLines += content.split("\n").length;
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(content), false, `${rel} must never use unsafe HTML sinks`);
+    assert.equal(/\beval\s*\(/.test(content), false, `${rel} must never call eval()`);
+    assert.equal(/\bnew\s+Function\b/.test(content), false, `${rel} must never invoke new Function()`);
+  }
+
+  assert.ok(
+    totalLauncherJsLines <= LAUNCHER_JS_MAX_LOC,
+    `desktop/src/launcher/**/*.js exceeded transparent LOC ceiling: ${totalLauncherJsLines} > ${LAUNCHER_JS_MAX_LOC}`,
+  );
+
+  for (const file of htmlFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const rel = path.relative(desktopRoot, file);
+    assert.equal(/\beval\s*\(/.test(content), false, `${rel} must never call eval()`);
+    assert.equal(/\bnew\s+Function\b/.test(content), false, `${rel} must never invoke new Function()`);
+    assert.equal(/\binnerHTML\b/.test(content), false, `${rel} must never use innerHTML`);
+    assert.match(content, /http-equiv="Content-Security-Policy"/i, `${rel} must declare an explicit CSP meta tag`);
+    assert.match(content, /script-src 'self'/, `${rel} CSP must lock script-src to 'self'`);
+    assert.match(content, /connect-src 'none'/, `${rel} CSP must lock connect-src to 'none'`);
+  }
+
+  for (const file of cssFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    const rel = path.relative(desktopRoot, file);
+    assert.equal(/\beval\s*\(|expression\s*\(/i.test(content), false, `${rel} must not contain dynamic CSS expressions`);
+  }
+});
+
+test("Issue #135: registerShellProtocol rejects symlink escapes via realpathSync and attaches strict CSP + nosniff headers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-proto-hardening-"));
+  const launcherDir = path.join(tmpDir, "launcher");
+  const outsideFile = path.join(tmpDir, "outside-secret.txt");
+  fs.mkdirSync(launcherDir, { recursive: true });
+  fs.writeFileSync(path.join(launcherDir, "index.html"), "<!doctype html><title>FDBase</title>");
+  fs.writeFileSync(outsideFile, "TOP_SECRET_OUTSIDE_FILE");
+  fs.symlinkSync(outsideFile, path.join(launcherDir, "escape.txt"));
+
+  try {
+    const mock = createHardeningMockRuntime(tmpDir);
+    const app = new FDBaseDesktopApp(mock.runtime, {
+      userDataDir: tmpDir,
+      launcherDir,
+      disableEdgeSidecar: true,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const handler = mock.protocolHandlers.get(SHELL_APP_SCHEME);
+    assert.ok(handler, "fdb-app:// shell protocol handler must be registered");
+
+    // 1. Valid file receives strict CSP + X-Content-Type-Options: nosniff
+    const okRes = await handler(new Request(`${SHELL_APP_ORIGIN}/index.html`));
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("x-content-type-options"), "nosniff");
+    const csp = okRes.headers.get("content-security-policy") ?? "";
+    assert.ok(csp.includes("default-src 'self'"), `Missing default-src in CSP: ${csp}`);
+    assert.ok(csp.includes("script-src 'self'"), `Missing script-src in CSP: ${csp}`);
+    assert.ok(csp.includes("style-src 'self' 'unsafe-inline'"), `Missing style-src in CSP: ${csp}`);
+    assert.ok(csp.includes("img-src 'self' data:"), `Missing img-src in CSP: ${csp}`);
+    assert.ok(csp.includes("connect-src 'none'"), `Missing connect-src in CSP: ${csp}`);
+    assert.ok(csp.includes("frame-ancestors 'none'"), `Missing frame-ancestors in CSP: ${csp}`);
+
+    // 2. Symlink inside launcherDir pointing outside launcherRoot MUST be rejected with 403
+    const symRes = await handler(new Request(`${SHELL_APP_ORIGIN}/escape.txt`));
+    assert.equal(symRes.status, 403, "Symlink escaping launcherRoot must be rejected with 403");
+    assert.equal((await symRes.text()).includes("TOP_SECRET"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #135: Quick Capture notes calls real PUT /api/v1/spaces/{slug}/file endpoint and preserves note content", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-qc-note-"));
+  const requests: Array<{ url: string; method: string; headers: Record<string, string>; body: string }> = [];
+  try {
+    const mock = createHardeningMockRuntime(userDataDir, {
+      fetchResp: async (url: string, init?: RequestInit) => {
+        const hdrs: Record<string, string> = {};
+        if (init?.headers && typeof init.headers === "object") {
+          for (const [k, v] of Object.entries(init.headers as Record<string, string>)) hdrs[k.toLowerCase()] = v;
+        }
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          headers: hdrs,
+          body: typeof init?.body === "string" ? init.body : "",
+        });
+        return new Response(JSON.stringify({ name: "note.md", rel_path: "notes/note.md" }), { status: 200 });
+      },
+    });
+    const app = new FDBaseDesktopApp(mock.runtime, {
+      userDataDir,
+      disableEdgeSidecar: true,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const submit = mock.handlers.get(QUICK_CAPTURE_IPC_CHANNELS.SUBMIT)!;
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: `${SHELL_APP_ORIGIN}/quick-capture.html` } };
+    const noteBody = "Line 1: Capture decision\nLine 2: Keep every detail verbatim.";
+    const res = await submit(shellEv, {
+      mode: "note",
+      spaceSlug: "eng-notes",
+      title: "Architecture / Q4: Review..",
+      text: noteBody,
+    });
+    assert.deepEqual(res, { ok: true, code: "SAVED" });
+    assert.equal(requests.length, 1);
+    const req = requests[0]!;
+    assert.equal(req.method, "PUT");
+    assert.equal(req.url, "http://127.0.0.1:8080/api/v1/spaces/eng-notes/file");
+    assert.equal(req.headers["origin"], "http://127.0.0.1:8080");
+    assert.equal(req.headers["content-type"], "application/json");
+    const parsed = JSON.parse(req.body) as { path: string; content: string };
+    assert.match(parsed.path, /^notes\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[A-Za-z0-9_-]+\.md$/);
+    assert.equal(parsed.path.includes(".."), false);
+    assert.ok(parsed.content.includes("# Architecture / Q4: Review.."));
+    assert.ok(parsed.content.includes(noteBody));
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spaces/{slug}/meetings/transcribe and deletes spool entry on success", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-spool-retry-"));
+  const edgeDataDir = path.join(userDataDir, "edge");
+  const spoolDir = path.join(edgeDataDir, "recordings", "spool", "local");
+  fs.mkdirSync(spoolDir, { recursive: true });
+  const audioBytes = Buffer.from("RIFF0000WAVEfmt-real-spooled-audio");
+  fs.writeFileSync(path.join(spoolDir, "rec-123.wav"), audioBytes);
+
+  const deletedIds: Array<{ serverId: string; id: string }> = [];
+  const uploads: Array<{ url: string; method: string; origin: string | undefined; form: FormData }> = [];
+  let uploadStatus = 201;
+
+  try {
+    const fakeEdge = {
+      isRunning: true,
+      dataDir: edgeDataDir,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async () => ({}),
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      listSpooledAudio: async () => ({
+        entries: [
+          {
+            id: "rec-123",
+            serverId: "local",
+            title: "Weekly Sync",
+            spaceSlug: "product",
+            mimeType: "audio/wav",
+            filename: "rec-123.wav",
+            sizeBytes: audioBytes.byteLength,
+            durationMs: 4200,
+            captureMode: "mic",
+            createdAt: "2026-12-24T10:00:00Z",
+          },
+        ],
+      }),
+      deleteSpooledAudio: async (serverId: string, id: string) => {
+        deletedIds.push({ serverId, id });
+        return { deleted: true };
+      },
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+
+    const mock = createHardeningMockRuntime(userDataDir, {
+      fetchResp: async (url: string, init?: RequestInit) => {
+        const hdrs = init?.headers as Record<string, string> | undefined;
+        uploads.push({
+          url,
+          method: init?.method ?? "GET",
+          origin: hdrs?.["Origin"],
+          form: init?.body as FormData,
+        });
+        if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
+        return new Response(JSON.stringify({ id: "mtg-99", title: "Weekly Sync", status: "transcribing" }), { status: uploadStatus });
+      },
+    });
+    const app = new FDBaseDesktopApp(mock.runtime, {
+      userDataDir,
+      edgeSupervisor: fakeEdge,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const retry = mock.handlers.get(REMOTE_IPC_CHANNELS.RETRY_SPOOLED_AUDIO)!;
+    const remoteEv: IpcMainInvokeEventLike = { senderFrame: { url: "http://127.0.0.1:8080/meetings" } };
+
+    // 1. Unknown recording ID returns SERVER_NOT_FOUND
+    const missing = (await retry(remoteEv, "rec-missing")) as { ok: boolean; errorCode?: string };
+    assert.equal(missing.ok, false);
+    assert.equal(missing.errorCode, "SERVER_NOT_FOUND");
+
+    // 2. Server error keeps spooled entry intact and returns HTTP_503
+    uploadStatus = 503;
+    const failed = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string };
+    assert.equal(failed.ok, false);
+    assert.equal(failed.errorCode, "HTTP_503");
+    assert.equal(deletedIds.length, 0);
+
+    // 3. Successful upload posts multipart FormData to real transcribe endpoint & removes spool entry
+    uploadStatus = 201;
+    const ok = (await retry(remoteEv, "rec-123")) as { ok: boolean; id: string; meeting?: { id: string; title: string } };
+    assert.equal(ok.ok, true);
+    assert.equal(ok.id, "rec-123");
+    assert.equal(ok.meeting?.id, "mtg-99");
+    assert.deepEqual(deletedIds, [{ serverId: "local", id: "rec-123" }]);
+
+    const lastUpload = uploads[uploads.length - 1]!;
+    assert.equal(lastUpload.method, "POST");
+    assert.equal(lastUpload.url, "http://127.0.0.1:8080/api/v1/spaces/product/meetings/transcribe");
+    assert.equal(lastUpload.origin, "http://127.0.0.1:8080");
+    assert.equal(lastUpload.form.get("title"), "Weekly Sync");
+    assert.equal(lastUpload.form.get("consent_ack"), "true");
+    assert.equal(lastUpload.form.get("filename"), "rec-123.wav");
+    const uploadedFile = lastUpload.form.get("file") as Blob;
+    assert.equal(Buffer.from(await uploadedFile.arrayBuffer()).toString("utf8"), audioBytes.toString("utf8"));
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }

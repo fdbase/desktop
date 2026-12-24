@@ -841,8 +841,8 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
           protocol: { handle: () => {} },
           clearStorageData: async () => {},
           setPermissionRequestHandler: (h) => { if (h) permHandlers.set(part, h); },
-          fetch: async (url: string) => {
-            if (url.includes("/notes")) return new Response("{}", { status: notePostOk ? 200 : 500 });
+          fetch: async (url: string, init?: RequestInit) => {
+            if (url.includes("/spaces/") && url.endsWith("/file") && init?.method === "PUT") return new Response("{}", { status: notePostOk ? 200 : 500 });
             if (url.includes("/files/fail")) return new Response("err", { status: 500 });
             return new Response(Buffer.from("cached-doc"), { status: 200 });
           },

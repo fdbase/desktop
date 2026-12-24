@@ -57,7 +57,7 @@ const connectFormStage = document.getElementById("connect-form-stage");
 const connectRitualEl = document.getElementById("connect-ritual");
 const ritualTitleEl = document.getElementById("ritual-title");
 const ritualHostEl = document.getElementById("ritual-host");
-const ritualCancelBtn = document.getElementById("ritual-cancel-btn");
+const ritualCancelBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("ritual-cancel-btn"));
 const ritualStepsEl = document.getElementById("ritual-steps");
 
 const modeSegEl = document.getElementById("launcher-mode-seg");
@@ -67,10 +67,10 @@ const modePairBtn = document.getElementById("mode-pair-btn");
 const connectFieldLabel = document.getElementById("connect-field-label");
 const connectInputShell = document.getElementById("connect-input-shell");
 const connectInputIcon = document.getElementById("connect-input-icon");
-const urlInput = document.getElementById("server-url");
+const urlInput = /** @type {HTMLInputElement | null} */ (document.getElementById("server-url"));
 const urlClearBtn = document.getElementById("server-url-clear");
 const connectForm = document.getElementById("connect-form");
-const connectBtn = document.getElementById("connect-btn");
+const connectBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("connect-btn"));
 const connectBtnIcon = document.getElementById("connect-btn-icon");
 const connectBtnLabel = document.getElementById("connect-btn-label");
 const probeStatus = document.getElementById("probe-status");
@@ -1528,7 +1528,7 @@ async function initPairView() {
   const statusEl = document.getElementById("pair-status");
   const dotEl = document.getElementById("pair-dot");
   const textEl = document.getElementById("pair-text");
-  const confirmBtn = document.getElementById("pair-confirm-btn");
+  const confirmBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("pair-confirm-btn"));
 
   kv.textContent = "";
   fpWrap.textContent = "";
@@ -1661,7 +1661,7 @@ async function initOfflineView() {
   const offlineDot = document.getElementById("offline-dot");
   const offlineText = document.getElementById("offline-text");
   const pauseBtn = document.getElementById("offline-pause-btn");
-  const retryBtn = document.getElementById("offline-retry-btn");
+  const retryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("offline-retry-btn"));
 
   kv.textContent = "";
   reasonWrap.textContent = "";

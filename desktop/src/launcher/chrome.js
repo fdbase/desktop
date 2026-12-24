@@ -1,8 +1,8 @@
 (() => {
   const shellApi = window.fdbaseShell;
 
-  const backBtn = document.getElementById("chrome-back-btn");
-  const fwdBtn = document.getElementById("chrome-fwd-btn");
+  const backBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("chrome-back-btn"));
+  const fwdBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("chrome-fwd-btn"));
   const reloadBtn = document.getElementById("chrome-reload-btn");
   const serverBtn = document.getElementById("chrome-server-btn");
   const envDot = document.getElementById("chrome-env-dot");

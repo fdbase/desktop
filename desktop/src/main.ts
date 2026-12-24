@@ -56,6 +56,7 @@ const DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
 const SHELL_SPA_ROUTES = new Set(["/", "/confirm-pair", "/offline", "/preferences"]);
 const ALLOWED_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write"]);
 const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".json": "application/json; charset=utf-8" };
+const SHELL_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-ancestors 'none'";
 const CLEAR_UPDATE_ERR = { errorCode: undefined, rawDetail: undefined, error: undefined } as const;
 const senderUrl = (ev: IpcMainInvokeEventLike): string => ev.senderFrame?.url ?? "";
 const unboundStatus = (serverId: string): NodeBindingStatus => ({ bound: false, serverId, wsState: "disconnected" });
@@ -144,11 +145,7 @@ interface PersistedShellState {
   capabilities: LocalCapabilities; allowedRoots: string[]; companionMode?: CompanionPolicyMode; companionLockedServerId?: string | null;
 }
 
-export interface DesktopLoggerLike {
-  info(m: string, ...a: unknown[]): void;
-  warn(m: string, ...a: unknown[]): void;
-  error(m: string, ...a: unknown[]): void;
-}
+export interface DesktopLoggerLike { info(m: string, ...a: unknown[]): void; warn(m: string, ...a: unknown[]): void; error(m: string, ...a: unknown[]): void; }
 
 export interface FDBaseDesktopAppOptions {
   readonly userDataDir?: string; readonly shellPreloadPath?: string; readonly remotePreloadPath?: string;
@@ -753,31 +750,39 @@ export class FDBaseDesktopApp {
     if (!active) return { ok: false, errorCode: "NO_ACTIVE_SERVER" };
     if (input.mode === "note") {
       try {
-        const res = await this.partitionFetch(active.id)(`${active.url}/api/v1/spaces/${encodeURIComponent(input.spaceSlug || "personal")}/notes`, {
-          method: "POST", headers: { "Content-Type": "application/json", Origin: active.url },
-          body: JSON.stringify({ title: input.title || input.text.slice(0, 60), content: input.text }),
+        const slug = input.spaceSlug?.trim() || "personal";
+        const title = input.title?.trim();
+        const rawStem = (title || input.text.trim().split(/\r?\n/, 1)[0] || "").slice(0, 48);
+        const safeStem = rawStem.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, "-").replace(/\.+/g, "-").replace(/\s+/g, "-").replace(/^-+|-+$/g, "") || "quick-note";
+        const notePath = `notes/${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${safeStem}.md`;
+        const res = await this.partitionFetch(active.id)(`${active.url}/api/v1/spaces/${encodeURIComponent(slug)}/file`, {
+          method: "PUT", headers: { "Content-Type": "application/json", Origin: active.url, Referer: `${active.url}/` },
+          body: JSON.stringify({ path: notePath, content: title ? `# ${title}\n\n${input.text}` : input.text }),
         });
         if (res.ok) { this.quickCaptureWindow?.hide(); return { ok: true, code: "SAVED" }; }
       } catch { /* fall through */ }
     }
     const route = input.mode === "agent" ? `/hub?prompt=${encodeURIComponent(input.text)}` : input.mode === "task" ? `/projects?quickTask=${encodeURIComponent(input.text)}` : "/spaces";
-    this.quickCaptureWindow?.hide();
-    this.showMainWindow();
-    await this.navigateActiveServer(route);
+    this.quickCaptureWindow?.hide(); this.showMainWindow(); await this.navigateActiveServer(route);
     return { ok: true, code: "OPENED" };
   }
 
   private registerShellProtocol(): void {
-    const launcherDir = path.resolve(this.opts.launcherDir ?? path.join(moduleDir(), "launcher"));
+    const rawDir = path.resolve(this.opts.launcherDir ?? path.join(moduleDir(), "launcher"));
+    const launcherRoot = fs.existsSync(rawDir) ? fs.realpathSync(rawDir) : rawDir;
+    const rootPrefix = launcherRoot.endsWith(path.sep) ? launcherRoot : `${launcherRoot}${path.sep}`;
     const handler = (request: Request): Response => {
       if (!isShellAppOrigin(request.url)) return new Response("Forbidden", { status: 403 });
       const p = new URL(request.url).pathname;
       const rel = SHELL_SPA_ROUTES.has(p) ? "index.html" : p.replace(/^\/+/, "");
       if (rel.includes("..") || rel.includes("\\")) return new Response("Forbidden", { status: 403 });
-      const filePath = path.resolve(launcherDir, rel);
-      if (!filePath.startsWith(`${launcherDir}${path.sep}`)) return new Response("Forbidden", { status: 403 });
-      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return new Response("Not Found", { status: 404 });
-      return new Response(fs.readFileSync(filePath), { status: 200, headers: { "Content-Type": MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "application/octet-stream" } });
+      const candidate = path.resolve(launcherRoot, rel);
+      if (!candidate.startsWith(rootPrefix)) return new Response("Forbidden", { status: 403 });
+      let realFile: string;
+      try { realFile = fs.realpathSync(candidate); } catch { return new Response("Not Found", { status: 404 }); }
+      if (!realFile.startsWith(rootPrefix)) return new Response("Forbidden", { status: 403 });
+      if (!fs.statSync(realFile).isFile()) return new Response("Not Found", { status: 404 });
+      return new Response(fs.readFileSync(realFile), { status: 200, headers: { "Content-Type": MIME_TYPES[path.extname(realFile).toLowerCase()] ?? "application/octet-stream", "Content-Security-Policy": SHELL_CSP_HEADER, "X-Content-Type-Options": "nosniff" } });
     };
     this.electron.protocol?.handle?.(SHELL_APP_SCHEME, handler);
     this.electron.session?.fromPartition("fdbase-shell")?.protocol?.handle?.(SHELL_APP_SCHEME, handler);
@@ -1037,7 +1042,7 @@ export class FDBaseDesktopApp {
       try { return await edge.stopNativeRecording(); } finally { this.handleRecordingStopped(); }
     });
     rm(R.LIST_SPOOLED_AUDIO, (srv) => this.withEdgeOr(async (e) => (await e.listSpooledAudio(srv.id)).entries, []));
-    rm(R.RETRY_SPOOLED_AUDIO, async (_srv, id) => ({ ok: false, id: String(id), errorCode: "UPLOAD_FAILED" as const }));
+    rm(R.RETRY_SPOOLED_AUDIO, (srv, id) => this.retrySpooledAudio(srv, String(id)));
     rm(R.DELETE_SPOOLED_AUDIO, (srv, id) => this.withEdgeOr(async (e) => (await e.deleteSpooledAudio(srv.id, String(id))).deleted, false));
     rm(R.NOTIFY_NATIVE, (_srv, raw) => {
       if (!this.electron.Notification || this.state.preferences.notificationsEnabled === false) return false;
@@ -1268,14 +1273,10 @@ export class FDBaseDesktopApp {
       if (!res.ok) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: `HTTP_${res.status}` };
       if (res.url && !isAllowedNavigation(res.url, srv.url)) { void res.body?.cancel?.(); return { ok: false, errorCode: "ORIGIN_MISMATCH" }; }
       const cl = Number(res.headers?.get?.("content-length") ?? "");
-      if (Number.isFinite(cl) && cl > this.maxCacheFileBytes) {
-        void res.body?.cancel?.();
-        return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" };
-      }
+      if (Number.isFinite(cl) && cl > this.maxCacheFileBytes) { void res.body?.cancel?.(); return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" }; }
       const tmpPath = `${localPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
       const hasher = expectedSha ? crypto.createHash("sha256") : null;
-      let fd: number | null = null;
-      let written = 0;
+      let fd: number | null = null; let written = 0;
       try {
         fd = fs.openSync(tmpPath, "wx", 0o600);
         if (res.body && typeof res.body.getReader === "function") {
@@ -1285,24 +1286,17 @@ export class FDBaseDesktopApp {
             if (done) break;
             const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
             written += chunk.byteLength;
-            if (written > this.maxCacheFileBytes) {
-              await reader.cancel().catch(() => {});
-              return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" };
-            }
-            hasher?.update(chunk);
-            fs.writeSync(fd, chunk);
+            if (written > this.maxCacheFileBytes) { await reader.cancel().catch(() => {}); return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" }; }
+            hasher?.update(chunk); fs.writeSync(fd, chunk);
           }
         } else {
           const buf = Buffer.from(await res.arrayBuffer());
           if (buf.byteLength > this.maxCacheFileBytes) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" };
-          written = buf.byteLength;
-          hasher?.update(buf);
-          fs.writeSync(fd, buf);
+          written = buf.byteLength; hasher?.update(buf); fs.writeSync(fd, buf);
         }
         fs.closeSync(fd); fd = null;
         if (expectedSha && hasher!.digest("hex") !== expectedSha) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "sha256_mismatch" };
-        fs.renameSync(tmpPath, localPath);
-        this.evictFileCacheBudget(cacheDir, localPath);
+        fs.renameSync(tmpPath, localPath); this.evictFileCacheBudget(cacheDir, localPath);
       } finally {
         if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
         if (fs.existsSync(tmpPath)) { try { fs.unlinkSync(tmpPath); } catch { /* ignore */ } }
@@ -1311,6 +1305,37 @@ export class FDBaseDesktopApp {
     if (input.revealOnly || !isSafeOpenableFilename(safeName)) this.electron.shell.showItemInFolder?.(localPath);
     else await this.electron.shell.openPath?.(localPath);
     return { ok: true, localPath, fromCache, sizeBytes: fs.statSync(localPath).size };
+  }
+
+  private async retrySpooledAudio(srv: ServerSummary, rawId: string): Promise<{ ok: boolean; id: string; meeting?: unknown; errorCode?: DesktopErrorCode; rawDetail?: string }> {
+    const id = rawId.trim();
+    if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return { ok: false, id, errorCode: "INVALID_INPUT" };
+    const edge = this.runningEdge;
+    if (!edge) return { ok: false, id, errorCode: "EDGE_UNAVAILABLE" };
+    try {
+      const entry = (await edge.listSpooledAudio(srv.id)).entries.find((e) => e.id === id);
+      if (!entry) return { ok: false, id, errorCode: "SERVER_NOT_FOUND", rawDetail: "spooled_audio_not_found" };
+      const spoolRoot = path.resolve(edge.dataDir || path.join(this.userDataDir, "edge"), "recordings", "spool");
+      const safeSrvDir = path.basename(entry.serverId || srv.id);
+      const safeFile = path.basename(entry.filename);
+      const audioPath = path.resolve(spoolRoot, safeSrvDir, safeFile);
+      if (safeSrvDir !== (entry.serverId || srv.id) || safeSrvDir === "." || safeSrvDir === ".." || safeFile !== entry.filename || !isPathWithinRoot(audioPath, spoolRoot) || !fs.existsSync(audioPath) || !fs.statSync(audioPath).isFile()) {
+        return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "spooled_audio_missing" };
+      }
+      const mime = entry.mimeType || "audio/wav";
+      const form = new FormData();
+      form.append("file", new Blob([fs.readFileSync(audioPath)], { type: mime }), safeFile);
+      for (const [k, v] of [["title", entry.title?.trim() || safeFile], ["filename", safeFile], ["mime_type", mime], ["source", "audio_ingest"], ["consent_ack", "true"], ["retention_policy", "keep"], ["auto_enhance", "true"], ["async", "true"]] as const) form.append(k, v);
+      const slug = entry.spaceSlug?.trim() || "personal";
+      const res = await this.partitionFetch(srv.id)(`${srv.url}/api/v1/spaces/${encodeURIComponent(slug)}/meetings/transcribe`, { method: "POST", headers: { Origin: srv.url, Referer: `${srv.url}/` }, body: form });
+      if (res.url && !isAllowedNavigation(res.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+      if (!res.ok) return { ok: false, id, errorCode: `HTTP_${res.status}` as DesktopErrorCode, rawDetail: `HTTP ${res.status}` };
+      const meeting = await res.json().catch(() => undefined);
+      await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
+      return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
+    } catch (err) {
+      return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   private async updateLocalCapabilities(patch: LocalCapabilitiesPatch): Promise<LocalCapabilities> {

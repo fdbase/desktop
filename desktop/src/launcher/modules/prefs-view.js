@@ -142,7 +142,7 @@ export function createPrefsController(deps) {
             const targetItem = PREF_NAV_ITEMS[nextIdx];
             switchPrefTab(targetItem.id);
             const nextBtn = nav.querySelector(`[data-tab="${targetItem.id}"]`);
-            if (nextBtn) nextBtn.focus();
+            if (nextBtn instanceof HTMLElement) nextBtn.focus();
           }
         });
 

@@ -22,7 +22,7 @@ function copyDirRecursive(srcDir, destDir) {
     const destPath = path.join(destDir, entry.name);
     if (entry.isDirectory()) {
       copyDirRecursive(srcPath, destPath);
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() && !entry.name.endsWith(".d.ts")) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
