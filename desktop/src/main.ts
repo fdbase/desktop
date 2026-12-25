@@ -67,7 +67,7 @@ const sanitizeCapabilities = (raw: unknown): T.LocalCapabilitiesPatch => !isPlai
 const sanitizePreferencesPatch = (raw: unknown, allowLoopbackHttp: boolean): T.DesktopAppPreferencesPatch => {
   if (!isPlainObj(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
   if (typeof raw["themeSource"] === "string" && VALID_THEME_SOURCES.has(raw["themeSource"] as T.ThemeSourcePreference)) out["themeSource"] = raw["themeSource"];
   if (raw["customUpdateFeedUrl"] === "" || raw["customUpdateFeedUrl"] === null) out["customUpdateFeedUrl"] = undefined;
   else if (typeof raw["customUpdateFeedUrl"] === "string") { const norm = normalizeUpdateFeedUrl(raw["customUpdateFeedUrl"], { allowLoopbackHttp }); if (norm) out["customUpdateFeedUrl"] = norm; }
@@ -511,7 +511,7 @@ export class FDBaseDesktopApp {
     this.trayController.update(this.buildTrayState());
   }
   private async activateActiveServer(): Promise<boolean> { const a = this.getActiveServer(); if (!a) return false; await this.activateServerView(a); return true; }
-  private openShellRoute(route: T.ShellRoutePath, tab?: string): void { const v = this.ensureShellView(); this.attachView(v, "shell"); this.sendTo(v, SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}) }); }
+  private openShellRoute(route: T.ShellRoutePath, tab?: string, toggle?: boolean): void { const v = this.ensureShellView(); const canToggle = Boolean(toggle && this.activeViewMode === "shell"); this.attachView(v, "shell"); this.sendTo(v, SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}), ...(canToggle ? { toggle: true } : {}) }); }
   private async navigateActiveServer(routePath: string): Promise<void> {
     const active = this.getActiveServer();
     if (!active) return;
@@ -1041,7 +1041,7 @@ export class FDBaseDesktopApp {
     const isZh = this.isZhLocale();
     const tpl: MenuItemConstructorOptions[] = [
       { label: "FDBase", submenu: [
-        { label: isZh ? "偏好设置…" : "Preferences…", accelerator: "CmdOrCtrl+,", click: () => this.openShellRoute("/preferences") },
+        { label: isZh ? "偏好设置…" : "Preferences…", accelerator: "CmdOrCtrl+,", click: () => this.openShellRoute("/preferences", undefined, true) },
         { label: isZh ? "检查更新…" : "Check for Updates…", click: () => { this.showMainWindow(); this.openShellRoute("/preferences", "general"); void this.checkForUpdates(); } },
         { label: isZh ? "切换工作台…" : "Switch Workspace…", accelerator: "CmdOrCtrl+Shift+S", click: () => this.openShellRoute("/") },
         { type: "separator" },

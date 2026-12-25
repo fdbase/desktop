@@ -282,8 +282,16 @@ function updateTopbar() {
     topbarPrefsBtn.appendChild(k2);
     topbarPrefsBtn.classList.remove("hidden");
   } else if (currentView === "preferences") {
-    topbarTitle.textContent = t.topbarPrefs;
-    topbarDoneBtn.textContent = t.done;
+    topbarTitle.textContent = "";
+    topbarDoneBtn.textContent = "";
+    if (hasActive) {
+      topbarDoneBtn.appendChild(document.createTextNode(t.returnToWorkspace));
+      const k = document.createElement("kbd");
+      k.textContent = "Esc";
+      topbarDoneBtn.appendChild(k);
+    } else {
+      topbarDoneBtn.textContent = t.done;
+    }
     topbarDoneBtn.classList.remove("hidden");
   } else if (currentView === "pair") {
     topbarTitle.textContent = t.topbarPair;
@@ -320,7 +328,7 @@ function showOnly(target, name) {
   const isPrefs = target === viewPreferences;
   shellMain.classList.toggle("prefs-mode", isPrefs);
   document.body.classList.toggle("prefs-mode", isPrefs);
-  document.body.classList.remove("has-scroll");
+  document.body.classList.remove("has-scroll", "prefs-scrolled");
   shellMain.scrollTop = 0;
   if (stagePane) stagePane.scrollTop = 0;
   updateTopbar();
@@ -1884,13 +1892,24 @@ if (urlInput && brandPanelEl) {
   urlInput.addEventListener("focus", () => brandPanelEl.setAttribute("data-focus", "true"));
   urlInput.addEventListener("blur", () => brandPanelEl.removeAttribute("data-focus"));
 }
-topbarLauncherBtn.addEventListener("click", () => void initLauncherView());
-topbarDoneBtn.addEventListener("click", async () => {
+async function exitPreferencesView() {
   if (!shellApi) return;
   const returned = await shellApi.returnToServer().catch(() => false);
   if (!returned) await initLauncherView();
-});
+}
+
+topbarLauncherBtn.addEventListener("click", () => void initLauncherView());
+topbarDoneBtn.addEventListener("click", () => void exitPreferencesView());
 document.getElementById("prefs-add-server-btn")?.addEventListener("click", () => void initLauncherView());
+
+const prefsContentEl = document.getElementById("prefs-content");
+if (prefsContentEl) {
+  prefsContentEl.addEventListener("scroll", () => {
+    if (currentView === "preferences") {
+      document.body.classList.toggle("prefs-scrolled", prefsContentEl.scrollTop > 8);
+    }
+  });
+}
 
 if (stagePane) {
   stagePane.addEventListener("scroll", () => {
@@ -1953,6 +1972,11 @@ document.addEventListener("keydown", (e) => {
   const meta = e.metaKey || e.ctrlKey;
 
   if (e.key === "Escape") {
+    if (currentView === "preferences") {
+      if (prefsCtrl.handleEscape()) return;
+      void exitPreferencesView();
+      return;
+    }
     const openDisclosures = Array.from(document.querySelectorAll("details")).filter(
       (d) => d.getAttribute("open") !== null || /** @type {any} */ (d).open === true,
     );
@@ -1972,9 +1996,6 @@ document.addEventListener("keydown", (e) => {
     if (pendingDeleteServerId) {
       pendingDeleteServerId = null;
       if (currentView === "launcher") renderServers(savedServers);
-      else if (currentView === "preferences" && prefsCtrl.getActivePrefTab() === "servers") {
-        void prefsCtrl.renderPrefsServersPanel();
-      }
       return;
     }
     if (currentView === "launcher" && !probeDiagnostic.classList.contains("hidden")) {
@@ -1991,7 +2012,7 @@ document.addEventListener("keydown", (e) => {
       void initLauncherView();
       return;
     }
-    if (shellApi && (currentView === "preferences" || currentView === "launcher")) {
+    if (shellApi && currentView === "launcher") {
       void shellApi.returnToServer();
     }
     return;
@@ -1999,8 +2020,19 @@ document.addEventListener("keydown", (e) => {
 
   if (meta && e.key === ",") {
     e.preventDefault();
-    void prefsCtrl.initPreferencesView();
+    if (currentView === "preferences") void exitPreferencesView();
+    else void prefsCtrl.initPreferencesView();
     return;
+  }
+
+  if (currentView === "preferences") {
+    const activeTag = document.activeElement ? document.activeElement.tagName : "";
+    const inField = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+    if ((meta && e.key.toLowerCase() === "k") || (e.key === "/" && !inField)) {
+      e.preventDefault();
+      prefsCtrl.focusSearch();
+      return;
+    }
   }
 
   if (currentView === "launcher") {
@@ -2103,7 +2135,10 @@ if (shellApi && typeof shellApi.onShellRoute === "function") {
     if (!route || typeof route.path !== "string") return;
     if (route.path.includes("confirm-pair")) void initPairView();
     else if (route.path.includes("offline")) void initOfflineView();
-    else if (route.path.includes("preferences")) void prefsCtrl.initPreferencesView(route.tab);
+    else if (route.path.includes("preferences")) {
+      if (route.toggle && currentView === "preferences" && !route.tab) void exitPreferencesView();
+      else void prefsCtrl.initPreferencesView(route.tab);
+    }
     else void initLauncherView();
   });
 }

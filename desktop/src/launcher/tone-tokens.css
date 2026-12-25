@@ -3,7 +3,8 @@
  * <=250ms calm motion springs, and WCAG AA Light/Dark OKLCH ink ramps. */
 
 @layer tone.tokens {
-  :root {
+  :root,
+  [data-theme="light"] {
     color-scheme: light;
 
     /* Neutral Paper Surfaces (90% budget) */

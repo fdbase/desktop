@@ -592,9 +592,62 @@
       <!-- View 4: Native macOS Two-Column Preferences -->
       <section id="view-preferences" class="prefs-shell hidden" aria-label="Desktop Preferences">
         <aside class="prefs-sidebar">
-          <nav id="prefs-nav" class="prefs-nav" role="tablist" aria-orientation="vertical"></nav>
+          <div class="prefs-sidebar-top">
+            <div class="prefs-search-wrap">
+              <span class="prefs-search-icon" aria-hidden="true">
+                <svg
+                  class="svg-icon sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <circle cx="11" cy="11" r="7.5" />
+                  <line x1="20" y1="20" x2="16.2" y2="16.2" />
+                </svg>
+              </span>
+              <input
+                id="prefs-search-input"
+                class="prefs-search-input"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="搜索设置…"
+                aria-label="搜索设置"
+              />
+              <kbd id="prefs-search-kbd" class="prefs-search-kbd" aria-hidden="true">⌘K</kbd>
+              <button
+                id="prefs-search-clear"
+                class="prefs-search-clear hidden"
+                type="button"
+                aria-label="清空搜索"
+              >
+                <svg
+                  class="svg-icon sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
+            <div
+              id="prefs-search-results"
+              class="prefs-search-results hidden"
+              role="listbox"
+              aria-label="搜索结果"
+            ></div>
+            <nav id="prefs-nav" class="prefs-nav" role="tablist" aria-orientation="vertical"></nav>
+          </div>
           <div class="prefs-sidebar-foot">
-            <div id="prefs-sidebar-ver" class="prefs-sidebar-ver"></div>
+            <div id="prefs-sidebar-ver" class="prefs-sidebar-ver tabular"></div>
           </div>
         </aside>
         <div class="prefs-content" id="prefs-content">
