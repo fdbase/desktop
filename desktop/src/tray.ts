@@ -4,7 +4,7 @@ import type { ComputeNodeSnapshot, DesktopUpdateState, ServerSummary } from "./i
 export interface TrayMenuState { readonly brandName: string; readonly servers: readonly ServerSummary[]; readonly activeServerId: string | null; readonly computeNode: ComputeNodeSnapshot; readonly updateState?: DesktopUpdateState; readonly locale?: string; }
 export interface TrayMenuActions {
   readonly onOpenWorkbench: () => void; readonly onOpenQuickCapture?: () => void; readonly onStartMeetingRecording?: () => void;
-  readonly onOpenServerLauncher?: () => void; readonly onOpenPreferences?: () => void; readonly onCheckForUpdates?: () => void;
+  readonly onOpenServerLauncher?: () => void; readonly onOpenPreferences?: () => void; readonly onOpenFeedback?: () => void; readonly onCheckForUpdates?: () => void;
   readonly onInstallUpdate?: () => void; readonly onSwitchServer: (serverId: string) => void; readonly onToggleComputeNode: (enable: boolean) => void; readonly onQuit: () => void;
 }
 export interface NativeImageLike { isEmpty(): boolean; setTemplateImage?(option: boolean): void; }
@@ -50,7 +50,7 @@ export function buildTrayMenuTemplate(state: TrayMenuState, actions: TrayMenuAct
     { type: "separator" },
     { id: "compute-status", label: computeText, enabled: false },
     { id: "compute-toggle", label: running ? t("暂停本机协作", "Pause Local Assistant") : t("开启本机协作", "Enable Local Assistant"), click: () => actions.onToggleComputeNode(!running) },
-    ...(actions.onOpenPreferences || updateItem ? [{ type: "separator" as const }, ...(actions.onOpenPreferences ? [{ id: "open-preferences", label: t("偏好设置…", "Preferences…"), click: () => actions.onOpenPreferences?.() }] : []), ...(updateItem ? [updateItem] : [])] : []),
+    ...(actions.onOpenPreferences || actions.onOpenFeedback || updateItem ? [{ type: "separator" as const }, ...(actions.onOpenPreferences ? [{ id: "open-preferences", label: t("偏好设置…", "Preferences…"), click: () => actions.onOpenPreferences?.() }] : []), ...(actions.onOpenFeedback ? [{ id: "open-feedback", label: t("帮助与问题反馈…", "Help & Feedback…"), click: () => actions.onOpenFeedback?.() }] : []), ...(updateItem ? [updateItem] : [])] : []),
     { type: "separator" },
     { id: "quit", label: t(`退出 ${brand}`, `Quit ${brand}`), click: () => actions.onQuit() },
   ];

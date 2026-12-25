@@ -16,6 +16,7 @@ import {
   formatModelEngineName,
   formatUpdateStatusText,
   formatWatchFolderSyncToast,
+  getCurrentLocale,
   getLocalePref,
   localizeWsState,
   resolveFriendlyHostLabel,
@@ -1333,9 +1334,24 @@ export function createPrefsController(deps) {
       for (const [title, desc, checked, key] of [
         [t.autoUpdateToggle, t.autoUpdateDesc, prefs.autoUpdateEnabled !== false, "autoUpdateEnabled"],
         [t.offlineModeToggle, t.offlineModeDesc, Boolean(prefs.offlineMode), "offlineMode"],
+        [
+          getCurrentLocale() === "zh" ? "自动发送脱敏崩溃报告" : "Automatic redacted crash reports",
+          getCurrentLocale() === "zh" ? "发生意外退出时生成脱敏报告并引导发送（离线模式自动禁用）" : "Record redacted crash summaries on unexpected exits (disabled in offline mode)",
+          prefs.crashReportingEnabled !== false,
+          "crashReportingEnabled",
+        ],
+        [
+          getCurrentLocale() === "zh" ? "发送匿名产品遥测" : "Anonymous product telemetry",
+          getCurrentLocale() === "zh" ? "仅发送随机 ID、版本与系统架构，不含任何业务内容或密钥，可随时关闭" : "Sends anonymous random ID, version, and OS/arch only; zero user data or secrets",
+          prefs.telemetryEnabled !== false,
+          "telemetryEnabled",
+        ],
       ]) {
         updGrp.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => {
           await shellApi.setAppPreferences({ [key]: nextVal });
+          if ((key === "crashReportingEnabled" || key === "telemetryEnabled" || key === "offlineMode") && typeof shellApi.updateDiagnosticsPreferences === "function") {
+            await shellApi.updateDiagnosticsPreferences({ [key]: nextVal }).catch(() => {});
+          }
           setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
           syncUpdateRowDom();
           showToast(tr().saved, { kind: "ok" });
@@ -1419,6 +1435,16 @@ export function createPrefsController(deps) {
     diagBtns.style.justifyContent = "flex-end";
     if (typeof shellApi.openDataDir === "function") {
       diagBtns.appendChild(el("button", { type: "button", className: "compact", onClick: async () => { try { await shellApi.openDataDir(); } catch (err) { showToast(humanizeError(err), { kind: "err" }); } } }, createSvgIcon("folder", "sm"), t.openDataDir));
+    }
+    if (typeof shellApi.submitFeedback === "function") {
+      diagBtns.appendChild(el("button", {
+        type: "button",
+        className: "compact",
+        text: getCurrentLocale() === "zh" ? "帮助与问题反馈…" : "Help & Feedback…",
+        onClick: () => {
+          window.dispatchEvent(new CustomEvent("fdbase:open-feedback"));
+        },
+      }));
     }
     if (typeof shellApi.exportDiagnostics === "function") {
       const expBtn = el("button", {

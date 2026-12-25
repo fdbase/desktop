@@ -40,6 +40,10 @@ use crate::compute_node::{
     ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug,
 };
 use crate::credentials::{CredentialStore, atomic_write_private_file, ensure_private_dir};
+use crate::diagnostics::{
+    DiagnosticsManager, DiagnosticsPreferencesPatch, FeedbackRequest, RecordCrashInput,
+    SubmitCrashInput, TelemetryFlushRequest,
+};
 use crate::discovery::{
     discover_local_intelligence_with_options, home_dir_fallback, resolve_binary_in_path,
 };
@@ -61,8 +65,10 @@ pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MIN_IPC_TOKEN_LEN: usize = 32; // >= 256-bit (32 raw bytes / 64 hex chars / 43 b64url)
 /// Maximum length of the initial stdin JSON handshake line (prevents unbounded heap growth).
 pub const MAX_IPC_HANDSHAKE_BYTES: u64 = 16 * 1024;
-/// Hard ceiling on every local IPC HTTP request body (2 MiB).
+/// Hard ceiling on every standard local IPC HTTP request body (2 MiB).
 pub const MAX_IPC_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Extended body ceiling exclusively for `/v1/diagnostics/feedback` (up to 3 screenshots <= 8 MiB decoded).
+pub const MAX_IPC_FEEDBACK_BODY_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum time allowed for a local IPC client to transmit HTTP/1.1 request headers.
 pub const IPC_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent local IPC connections accepted simultaneously.
@@ -415,6 +421,7 @@ pub struct IpcAppState {
     pub credentials: Arc<dyn CredentialStore>,
     pub task_executor: Arc<LocalTaskExecutor>,
     pub watch_manager: Arc<WatchFolderManager>,
+    pub diagnostics: Option<Arc<DiagnosticsManager>>,
     pub compute_node: RwLock<Option<Arc<ComputeNodeClient>>>,
     pub compute_node_cancel: Mutex<Option<CancellationToken>>,
     pub local_capabilities: RwLock<LocalCapabilities>,
@@ -427,6 +434,20 @@ pub struct IpcAppState {
 impl IpcAppState {
     pub fn emit_event(&self, kind: impl Into<String>, payload: serde_json::Value) {
         let _ = self.events_tx.send(EdgeEvent::new(kind, payload));
+    }
+
+    pub fn resolve_diagnostics(&self) -> EdgeResult<Arc<DiagnosticsManager>> {
+        if let Some(ref mgr) = self.diagnostics {
+            return Ok(mgr.clone());
+        }
+        let dir = self
+            .data_dir
+            .clone()
+            .ok_or_else(|| EdgeError::Diagnostics {
+                code: "DIAGNOSTICS_UNAVAILABLE",
+                message: "diagnostics manager is not initialized".to_string(),
+            })?;
+        DiagnosticsManager::open(dir, &self.app_version)
     }
 
     pub fn persist_servers_sync(&self, servers: &[ServerProfile]) {
@@ -524,6 +545,32 @@ pub fn build_ipc_router(state: Arc<IpcAppState>, audio_router: Option<Router>) -
             "/runs/{run_id}/permission",
             post(handle_respond_local_permission),
         )
+        .route(
+            "/diagnostics/preferences",
+            get(handle_get_diagnostics_preferences).patch(handle_patch_diagnostics_preferences),
+        )
+        .route(
+            "/diagnostics/reset-id",
+            post(handle_reset_diagnostics_install_id),
+        )
+        .route(
+            "/diagnostics/crashes/pending",
+            get(handle_list_pending_crashes),
+        )
+        .route("/diagnostics/crashes/record", post(handle_record_crash))
+        .route(
+            "/diagnostics/crashes/{id}/submit",
+            post(handle_submit_pending_crash),
+        )
+        .route(
+            "/diagnostics/crashes/{id}",
+            delete(handle_dismiss_pending_crash),
+        )
+        .route(
+            "/diagnostics/feedback",
+            post(handle_submit_feedback).layer(DefaultBodyLimit::max(MAX_IPC_FEEDBACK_BODY_BYTES)),
+        )
+        .route("/diagnostics/telemetry/flush", post(handle_flush_telemetry))
         .route("/events", get(handle_events_sse))
         .with_state(state.clone());
 
@@ -545,23 +592,28 @@ pub fn build_ipc_router(state: Arc<IpcAppState>, audio_router: Option<Router>) -
 }
 
 async fn ipc_body_limit_middleware(req: Request, next: Next) -> Response {
+    let max_bytes = if req.uri().path() == "/v1/diagnostics/feedback" {
+        MAX_IPC_FEEDBACK_BODY_BYTES
+    } else {
+        MAX_IPC_BODY_BYTES
+    };
     if let Some(len) = req
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
-        && len > MAX_IPC_BODY_BYTES
+        && len > max_bytes
     {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({
                 "error": "payload_too_large",
-                "message": format!("IPC request body exceeds {MAX_IPC_BODY_BYTES} byte limit")
+                "message": format!("IPC request body exceeds {max_bytes} byte limit")
             })),
         )
             .into_response();
     }
-    let req = req.map(|body| axum::body::Body::new(Limited::new(body, MAX_IPC_BODY_BYTES)));
+    let req = req.map(|body| axum::body::Body::new(Limited::new(body, max_bytes)));
     next.run(req).await
 }
 
@@ -1654,6 +1706,190 @@ async fn handle_events_sse(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+fn diagnostics_error_response(err: EdgeError) -> Response {
+    let (status, code, msg) = match &err {
+        EdgeError::Diagnostics { code, message } => {
+            let st = match *code {
+                "OFFLINE_MODE" => StatusCode::SERVICE_UNAVAILABLE,
+                "CRASH_NOT_FOUND" => StatusCode::NOT_FOUND,
+                "INVALID_CRASH_ID"
+                | "INVALID_INPUT"
+                | "INVALID_EXPORT_PATH"
+                | "INVALID_INGEST_URL"
+                | "INSECURE_INGEST_URL"
+                | "INVALID_SCREENSHOT_BASE64" => StatusCode::BAD_REQUEST,
+                "TOO_MANY_SCREENSHOTS" | "SCREENSHOT_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
+                "INGEST_UNREACHABLE" | "INGEST_HTTP_ERROR" => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (st, *code, message.clone())
+        }
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            other.to_string(),
+        ),
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": false,
+            "code": code,
+            "error": msg,
+            "message": msg,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_get_diagnostics_preferences(State(state): State<Arc<IpcAppState>>) -> Response {
+    match state.resolve_diagnostics() {
+        Ok(mgr) => Json(mgr.get_preferences().await).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_patch_diagnostics_preferences(
+    State(state): State<Arc<IpcAppState>>,
+    Json(patch): Json<DiagnosticsPreferencesPatch>,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.update_preferences(patch).await {
+        Ok(prefs) => Json(prefs).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_reset_diagnostics_install_id(State(state): State<Arc<IpcAppState>>) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.reset_install_id().await {
+        Ok(prefs) => Json(prefs).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_list_pending_crashes(State(state): State<Arc<IpcAppState>>) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.list_pending_crashes().await {
+        Ok(crashes) => Json(serde_json::json!({ "crashes": crashes })).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_record_crash(
+    State(state): State<Arc<IpcAppState>>,
+    Json(input): Json<RecordCrashInput>,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.record_crash(input).await {
+        Ok(Some(crash)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "ok": true, "recorded": true, "crash": crash })),
+        )
+            .into_response(),
+        Ok(None) => Json(serde_json::json!({ "ok": true, "recorded": false, "crash": null }))
+            .into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_submit_pending_crash(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: bytes::Bytes,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    let input: SubmitCrashInput = if body.is_empty() {
+        SubmitCrashInput::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return diagnostics_error_response(EdgeError::Diagnostics {
+                    code: "INVALID_INPUT",
+                    message: format!("invalid crash submit JSON: {e}"),
+                });
+            }
+        }
+    };
+    match mgr.submit_crash(&id, input.user_note, input.contact).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_dismiss_pending_crash(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.dismiss_crash(&id).await {
+        Ok(dismissed) => {
+            Json(serde_json::json!({ "ok": true, "dismissed": dismissed })).into_response()
+        }
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_submit_feedback(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<FeedbackRequest>,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    match mgr.submit_feedback(req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
+async fn handle_flush_telemetry(
+    State(state): State<Arc<IpcAppState>>,
+    body: bytes::Bytes,
+) -> Response {
+    let mgr = match state.resolve_diagnostics() {
+        Ok(m) => m,
+        Err(err) => return diagnostics_error_response(err),
+    };
+    let req: TelemetryFlushRequest = if body.is_empty() {
+        TelemetryFlushRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return diagnostics_error_response(EdgeError::Diagnostics {
+                    code: "INVALID_INPUT",
+                    message: format!("invalid telemetry flush JSON: {e}"),
+                });
+            }
+        }
+    };
+    match mgr.maybe_send_telemetry(req.counts, req.force).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => diagnostics_error_response(err),
+    }
+}
+
 /// Endpoint descriptor for the platform-native IPC listener.
 #[derive(Debug, Clone)]
 pub enum IpcEndpoint {
@@ -2146,6 +2382,7 @@ mod tests {
             credentials: creds,
             task_executor: exec,
             watch_manager: watch,
+            diagnostics: Some(DiagnosticsManager::open(dir.path(), "0.3.0").unwrap()),
             compute_node: RwLock::new(None),
             compute_node_cancel: Mutex::new(None),
             local_capabilities: RwLock::new(LocalCapabilities::default()),
@@ -2222,6 +2459,7 @@ mod tests {
             credentials: creds,
             task_executor: exec,
             watch_manager: watch,
+            diagnostics: Some(DiagnosticsManager::open(dir.path(), "0.3.0").unwrap()),
             compute_node: RwLock::new(None),
             compute_node_cancel: Mutex::new(None),
             local_capabilities: RwLock::new(LocalCapabilities::default()),
@@ -2369,6 +2607,7 @@ mod tests {
             credentials: creds,
             task_executor: exec,
             watch_manager: watch,
+            diagnostics: Some(DiagnosticsManager::open(dir.path(), "0.3.0").unwrap()),
             compute_node: RwLock::new(None),
             compute_node_cancel: Mutex::new(None),
             local_capabilities: RwLock::new(LocalCapabilities::default()),
@@ -2477,5 +2716,208 @@ mod tests {
                 .contains("unsupported local harness engine"),
             "expected harness resolution error after passing guards, got: {body_allowed}"
         );
+    }
+
+    #[tokio::test]
+    async fn ipc_diagnostics_routes_preferences_crashes_feedback_and_telemetry() {
+        let mock_ingest = Router::new()
+            .route(
+                "/v1/crashes",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({ "ok": true, "ticketCode": "CRASH-IPC-1" })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/feedback",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "feedbackId": "fb-ipc-99",
+                            "ticketCode": "FDB-IPC-99"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/telemetry",
+                post(|| async { Json(serde_json::json!({ "ok": true })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ingest_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_ingest).await;
+        });
+        let ingest_url = format!("{}://{}", "http", addr);
+
+        let dir = tempdir().unwrap();
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
+        let exec = LocalTaskExecutor::new(&[], 2, None).unwrap();
+        let watch = WatchFolderManager::open(dir.path(), Arc::new(NoopUploader)).unwrap();
+        let diag = DiagnosticsManager::open(dir.path(), "0.3.0").unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let token = "d".repeat(64);
+
+        let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.path().to_path_buf()),
+            ipc_token: Zeroizing::new(token.clone()),
+            app_version: "0.3.0".to_string(),
+            shutdown: ShutdownController::default(),
+            credentials: creds,
+            task_executor: exec,
+            watch_manager: watch,
+            diagnostics: Some(diag),
+            compute_node: RwLock::new(None),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
+            events_tx,
+        });
+        let app = build_ipc_router(state, None);
+
+        let call = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+            let router = app.clone();
+            let auth = format!("Bearer {token}");
+            let m = method.to_string();
+            let u = uri.to_string();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method(m.as_str())
+                    .uri(u.as_str())
+                    .header("Authorization", auth);
+                let raw_body = if let Some(b) = body {
+                    req = req.header("Content-Type", "application/json");
+                    axum::body::Body::from(b.to_string())
+                } else {
+                    axum::body::Body::empty()
+                };
+                let resp = router.oneshot(req.body(raw_body).unwrap()).await.unwrap();
+                let st = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (st, json)
+            }
+        };
+
+        // 1. GET & PATCH /v1/diagnostics/preferences + POST /v1/diagnostics/reset-id
+        let (st_p1, p1) = call("GET", "/v1/diagnostics/preferences", None).await;
+        assert_eq!(st_p1, StatusCode::OK);
+        assert_eq!(p1["crashReportingEnabled"], true);
+        assert_eq!(p1["telemetryEnabled"], true);
+        let orig_id = p1["installId"].as_str().unwrap().to_string();
+
+        let (st_patch, p2) = call(
+            "PATCH",
+            "/v1/diagnostics/preferences",
+            Some(serde_json::json!({ "ingestUrl": ingest_url, "offlineMode": true })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK);
+        assert_eq!(p2["offlineMode"], true);
+
+        let (st_reset, p3) = call("POST", "/v1/diagnostics/reset-id", None).await;
+        assert_eq!(st_reset, StatusCode::OK);
+        assert_ne!(p3["installId"].as_str().unwrap(), orig_id);
+
+        // 2. Record crash -> list -> offline submit blocked (503 OFFLINE_MODE)
+        let (st_rec, rec) = call(
+            "POST",
+            "/v1/diagnostics/crashes/record",
+            Some(serde_json::json!({
+                "source": "electron_main",
+                "message": "TypeError with Bearer top_secret_ipc_tok"
+            })),
+        )
+        .await;
+        assert_eq!(st_rec, StatusCode::CREATED);
+        let cid = rec["crash"]["crashId"].as_str().unwrap().to_string();
+        assert_eq!(rec["crash"]["message"], "TypeError with Bearer [REDACTED]");
+
+        let (st_list, list) = call("GET", "/v1/diagnostics/crashes/pending", None).await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(list["crashes"].as_array().unwrap().len(), 1);
+
+        let (st_off_sub, off_sub) = call(
+            "POST",
+            &format!("/v1/diagnostics/crashes/{cid}/submit"),
+            None,
+        )
+        .await;
+        assert_eq!(st_off_sub, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(off_sub["code"], "OFFLINE_MODE");
+
+        // 3. Offline feedback export works; online feedback without exportPath returns 503 OFFLINE_MODE
+        let (st_off_fb, off_fb) = call(
+            "POST",
+            "/v1/diagnostics/feedback",
+            Some(serde_json::json!({ "category": "bug", "message": "offline test" })),
+        )
+        .await;
+        assert_eq!(st_off_fb, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(off_fb["code"], "OFFLINE_MODE");
+
+        let bundle_file = dir.path().join("ipc-offline-bundle.json");
+        let (st_exp, exp) = call(
+            "POST",
+            "/v1/diagnostics/feedback",
+            Some(serde_json::json!({
+                "category": "bug",
+                "message": "offline export test",
+                "exportPath": bundle_file.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::OK);
+        assert_eq!(exp["offlineExported"], true);
+        assert!(bundle_file.is_file());
+
+        // 4. Switch online -> submit crash, record + dismiss crash, submit feedback, flush telemetry
+        let _ = call(
+            "PATCH",
+            "/v1/diagnostics/preferences",
+            Some(serde_json::json!({ "offlineMode": false })),
+        )
+        .await;
+
+        let (st_sub, sub) = call(
+            "POST",
+            &format!("/v1/diagnostics/crashes/{cid}/submit"),
+            Some(serde_json::json!({ "userNote": "reproduced on startup" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
+        assert_eq!(sub["ticketCode"], "CRASH-IPC-1");
+
+        let (_, rec2) = call(
+            "POST",
+            "/v1/diagnostics/crashes/record",
+            Some(serde_json::json!({ "source": "edge_exit", "message": "code 1" })),
+        )
+        .await;
+        let cid2 = rec2["crash"]["crashId"].as_str().unwrap().to_string();
+        let (st_del, del) = call("DELETE", &format!("/v1/diagnostics/crashes/{cid2}"), None).await;
+        assert_eq!(st_del, StatusCode::OK);
+        assert_eq!(del["dismissed"], true);
+
+        let (st_fb, fb) = call(
+            "POST",
+            "/v1/diagnostics/feedback",
+            Some(serde_json::json!({ "category": "feature", "message": "dark theme polish" })),
+        )
+        .await;
+        assert_eq!(st_fb, StatusCode::OK);
+        assert_eq!(fb["ticketCode"], "FDB-IPC-99");
+
+        let (st_tele, tele) = call("POST", "/v1/diagnostics/telemetry/flush", None).await;
+        assert_eq!(st_tele, StatusCode::OK);
+        assert_eq!(tele["sent"], true);
+
+        ingest_srv.abort();
     }
 }

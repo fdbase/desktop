@@ -18,7 +18,7 @@ export type DesktopErrorCode =
   | "NO_ACTIVE_SERVER" | "EDGE_UNAVAILABLE" | "AUDIO_UNAVAILABLE" | "SERVER_UNREACHABLE" | "SERVER_NOT_FOUND"
   | "INVALID_INPUT" | "INVALID_URL" | "PAIR_FAILED" | "UPLOAD_FAILED" | "DOWNLOAD_FAILED" | "ORIGIN_MISMATCH"
   | "OIDC_FAILED" | "OIDC_TIMEOUT" | "OIDC_CANCELLED" | "UPDATE_FAILED" | "CERT_SELF_SIGNED" | "CERT_INVALID"
-  | "ECONNREFUSED" | "ENOTFOUND" | "TIMEOUT" | "NOT_FDBASE" | "INSECURE_ORIGIN" | "NODE_UNBOUND" | "PERMISSION_DENIED" | `HTTP_${number}`;
+  | "ECONNREFUSED" | "ENOTFOUND" | "TIMEOUT" | "NOT_FDBASE" | "INSECURE_ORIGIN" | "NODE_UNBOUND" | "PERMISSION_DENIED" | "OFFLINE_MODE" | "CRASH_NOT_FOUND" | `HTTP_${number}`;
 
 export interface DesktopAppInfo {
   readonly version: string; readonly platform: string; readonly arch: string; readonly shellMode?: string; readonly hostname?: string; readonly deviceId?: string;
@@ -95,6 +95,15 @@ export interface ServerCapabilitiesIPC {
 }
 export interface ServerComputeSummaryIPC { readonly serverId: string; readonly bound: boolean; readonly computeEnabled: boolean; readonly wsState: WsStateKind; readonly activeSlots: number; }
 export interface DiagnosticsSnapshotIPC { readonly generatedAt: string; readonly appVersion: string; readonly sidecarVersion?: string; readonly recentEvents: readonly { readonly timestamp: string; readonly level: string; readonly category: string; readonly message: string }[]; }
+export interface DiagnosticsPreferencesIPC { readonly installId: string; readonly crashReportingEnabled: boolean; readonly telemetryEnabled: boolean; readonly offlineMode: boolean; readonly ingestUrl: string; readonly lastTelemetrySentAt?: string; }
+export interface DiagnosticsPreferencesPatchIPC { readonly crashReportingEnabled?: boolean; readonly telemetryEnabled?: boolean; readonly offlineMode?: boolean; readonly ingestUrl?: string; }
+export interface PendingCrashReportIPC { readonly crashId: string; readonly fingerprint: string; readonly source: string; readonly appVersion: string; readonly os: string; readonly arch: string; readonly message: string; readonly stackTrace?: string; readonly occurredAt: string; readonly metadata?: Readonly<Record<string, string>>; }
+export interface RecordCrashInputIPC { readonly source: string; readonly message: string; readonly stackTrace?: string; readonly appVersion?: string; readonly metadata?: Readonly<Record<string, string>>; }
+export interface SubmitCrashInputIPC { readonly userNote?: string; readonly contact?: string; }
+export interface SubmitCrashResultIPC { readonly ok: boolean; readonly crashId: string; readonly ticketCode?: string; readonly errorCode?: string; }
+export interface FeedbackScreenshotIPC { readonly filename?: string; readonly mimeType?: string; readonly dataBase64: string; }
+export interface FeedbackSubmitInputIPC { readonly category?: string; readonly message: string; readonly contact?: string; readonly includeDiagnostics?: boolean; readonly screenshots?: readonly FeedbackScreenshotIPC[]; readonly logTail?: readonly string[]; readonly exportPath?: string; }
+export interface FeedbackSubmitResultIPC { readonly ok: boolean; readonly feedbackId?: string; readonly ticketCode?: string; readonly offlineExported?: boolean; readonly exportedPath?: string; readonly canceled?: boolean; readonly errorCode?: string; }
 
 export interface AudioDeviceInfo { readonly id: string; readonly name: string; readonly isDefault: boolean; readonly sampleRate: number; readonly channels: number; readonly kind: "input" | "system_loopback"; }
 export type AudioChannelLayout = "mono" | "dual_track_lr";
@@ -112,20 +121,21 @@ export interface WatchFolderSyncResult { readonly folderId: string; readonly ok?
 
 export interface OidcLoginResult { readonly ok: boolean; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly error?: string; }
 export interface DesktopAppPreferences {
-  readonly launchAtLogin: boolean; readonly minimizeToTray: boolean; readonly themeSource?: ThemeSourcePreference; readonly showTopChrome?: boolean;
+  readonly launchAtLogin: boolean; readonly minimizeToTray: boolean; readonly crashReportingEnabled: boolean; readonly telemetryEnabled: boolean;
+  readonly themeSource?: ThemeSourcePreference; readonly showTopChrome?: boolean;
   readonly quickCaptureEnabled?: boolean; readonly notificationsEnabled?: boolean; readonly notifyOnlyWhenUnfocused?: boolean;
   readonly notifyApprovals?: boolean; readonly notifyAgentEvents?: boolean; readonly notifyMeetings?: boolean; readonly notifyWatchFolder?: boolean;
   readonly autoUpdateEnabled?: boolean; readonly offlineMode?: boolean; readonly customUpdateFeedUrl?: string;
 }
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
 
-export interface ChromeActionInput { readonly action: "back" | "forward" | "reload" | "force-reload" | "open-launcher" | "open-prefs" | "open-quick-capture" | "switch-server"; readonly serverId?: string; }
+export interface ChromeActionInput { readonly action: "back" | "forward" | "reload" | "force-reload" | "open-launcher" | "open-prefs" | "open-quick-capture" | "open-feedback" | "switch-server"; readonly serverId?: string; }
 export interface ChromeStateIPC {
   readonly serverId: string | null; readonly serverTitle: string; readonly serverOrigin: string | null; readonly envColor?: ServerEnvColor; readonly hasPinnedCert: boolean;
   readonly canGoBack: boolean; readonly canGoForward: boolean; readonly isLoading: boolean; readonly computeEnabled: boolean; readonly wsState: WsStateKind;
   readonly activeSlots: number; readonly themeSource: ThemeSourcePreference; readonly shouldUseDarkColors: boolean; readonly locale: string; readonly platform: string;
 }
-export interface ShellRouteEventIPC { readonly path: ShellRoutePath; readonly tab?: string; readonly toggle?: boolean; }
+export interface ShellRouteEventIPC { readonly path: ShellRoutePath; readonly tab?: string; readonly toggle?: boolean; readonly modal?: "feedback"; }
 export interface PendingPairPreview { readonly orgName?: string; readonly username?: string; readonly displayName?: string; readonly origin?: string; readonly expiresAt?: string; }
 export interface PendingPairState { readonly origin: string; readonly code?: string; readonly fingerprint?: string; readonly receivedAt: string; readonly preview?: PendingPairPreview; readonly previewError?: DesktopErrorCode; }
 export interface OfflineShellState { readonly serverId: string | null; readonly serverName: string; readonly serverUrl: string; readonly errorCode?: number; readonly errorDescription?: string; readonly failedAt: string; }

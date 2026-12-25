@@ -974,6 +974,7 @@ dependencies = [
  "process-wrap",
  "rand 0.8.8",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",

@@ -29,6 +29,7 @@ import {
   tr,
 } from "./modules/i18n.js";
 import { createPrefsController } from "./modules/prefs-view.js";
+import { mountPendingCrashBanner, openFeedbackDialog } from "./modules/diagnostics-ui.js";
 
 const shellApi = window.fdbaseShell;
 
@@ -2133,6 +2134,10 @@ if (shellApi && typeof shellApi.onUpdateState === "function") {
 if (shellApi && typeof shellApi.onShellRoute === "function") {
   shellApi.onShellRoute((route) => {
     if (!route || typeof route.path !== "string") return;
+    if (route.modal === "feedback") {
+      openFeedbackDialog(shellApi, getCurrentLocale() === "zh", showToast);
+      return;
+    }
     if (route.path.includes("confirm-pair")) void initPairView();
     else if (route.path.includes("offline")) void initOfflineView();
     else if (route.path.includes("preferences")) {
@@ -2142,6 +2147,10 @@ if (shellApi && typeof shellApi.onShellRoute === "function") {
     else void initLauncherView();
   });
 }
+
+window.addEventListener("fdbase:open-feedback", () => {
+  openFeedbackDialog(shellApi, getCurrentLocale() === "zh", showToast);
+});
 
 async function bootstrap() {
   applyStaticLocale();
@@ -2165,6 +2174,8 @@ async function bootstrap() {
   else if (routePath.includes("offline")) await initOfflineView();
   else if (routePath.includes("preferences")) await prefsCtrl.initPreferencesView();
   else await initLauncherView();
+
+  void mountPendingCrashBanner(shellApi, getCurrentLocale() === "zh", showToast);
 }
 
 void bootstrap();

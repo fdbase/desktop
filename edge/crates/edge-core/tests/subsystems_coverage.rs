@@ -435,6 +435,7 @@ async fn ipc_full_routes_auth_headers_persistence_and_shutdown() {
         credentials: creds,
         task_executor: exec,
         watch_manager: watch,
+        diagnostics: None,
         compute_node: RwLock::new(None),
         compute_node_cancel: Mutex::new(None),
         local_capabilities: RwLock::new(LocalCapabilities::default()),
