@@ -7,6 +7,7 @@
 
 pub mod capture;
 pub mod dsp;
+pub mod meeting_detector;
 pub mod recorder;
 pub mod spool;
 
@@ -24,16 +25,55 @@ use uuid::Uuid;
 
 use crate::capture::{
     AudioDeviceInfo, CaptureMode, ChannelLayout, DEFAULT_PCM_RING_CAPACITY, MicCaptureStream,
-    PcmRingBuffer, list_audio_devices,
+    PcmRingBuffer, TapScope, list_audio_devices,
 };
 use crate::dsp::{
     AudioLevelFrame, DEFAULT_LEVEL_EMIT_INTERVAL_MS, DualTrackMixPipeline, LevelAggregator,
     TARGET_ASR_SAMPLE_RATE,
 };
-use crate::recorder::{CrashSafeWavWriter, transcode_wav_to_flac_file};
+use crate::meeting_detector::{DetectedMeetingSession, detect_active_tencent_meeting_sessions};
+use crate::recorder::{
+    AudioSegmentChunk, CrashSafeWavWriter, DEFAULT_STREAMING_CHUNK_MAX_MS,
+    DEFAULT_STREAMING_CHUNK_TARGET_MS, StreamingAudioChunker, chunk_wav_file_streaming,
+    transcode_wav_to_flac_file,
+};
 use crate::spool::MeetingAudioSpool;
 
 pub use crate::capture::ChannelLayout as AudioChannelLayout;
+
+/// Audio recording consent mode aligned with FDBase `mod-meetings` hard validation.
+/// `none` is intentionally unrepresentable: audio capture MUST always carry an explicit
+/// compliance consent mode (`explicit_banner` | `announced_notice` | `local_private`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingConsentMode {
+    #[default]
+    ExplicitBanner,
+    AnnouncedNotice,
+    LocalPrivate,
+}
+
+impl RecordingConsentMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitBanner => "explicit_banner",
+            Self::AnnouncedNotice => "announced_notice",
+            Self::LocalPrivate => "local_private",
+        }
+    }
+}
+
+pub const COMPLIANCE_NOTICE_ZH: &str = "【会议纪要告知】本次会议将开启本地音频记录用于生成会议纪要与待办（不采集跨会议声纹），如有异议请随时告知停止。";
+pub const COMPLIANCE_NOTICE_EN: &str = "[Meeting Notice] Local audio recording is enabled to generate meeting minutes and action items (cross-meeting voiceprint is disabled). Please let us know if you prefer not to be recorded.";
+
+pub fn compliance_notice_text(locale: &str) -> &'static str {
+    if locale.trim().to_ascii_lowercase().starts_with("zh") {
+        COMPLIANCE_NOTICE_ZH
+    } else {
+        COMPLIANCE_NOTICE_EN
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -77,6 +117,23 @@ pub struct StartCaptureRequest {
     pub capture_mode: CaptureMode,
     #[serde(default)]
     pub encode_flac: bool,
+    /// Compliance consent mode (`explicit_banner` | `announced_notice` | `local_private`).
+    /// `"none"` is strictly rejected by serde deserialization.
+    #[serde(default)]
+    pub consent_mode: RecordingConsentMode,
+    /// PIPL biometric redline: MUST remain `false`; any `true` request is hard-rejected.
+    #[serde(default)]
+    pub enable_cross_meeting_voiceprint: bool,
+    /// Optional macOS CoreAudio single-process Tap bundle ID filter (e.g. `"com.tencent.meeting"`).
+    /// Falls back cleanly to full-system capture if the target process is inactive or unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_process_bundle_id: Option<String>,
+    /// Optional StreamingAudioChunker target duration (ms, defaults to 30s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_target_ms: Option<u64>,
+    /// Optional StreamingAudioChunker maximum duration (ms, defaults to 60s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_max_ms: Option<u64>,
 }
 
 fn default_server_id() -> String {
@@ -102,6 +159,11 @@ pub struct CaptureStatusSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_layout: Option<ChannelLayout>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_scope: Option<TapScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_mode: Option<RecordingConsentMode>,
+    pub enable_cross_meeting_voiceprint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wav_path: Option<String>,
     pub tcc_permission_suspected: bool,
 }
@@ -114,6 +176,10 @@ pub struct StopCaptureResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flac_path: Option<String>,
     pub channel_layout: ChannelLayout,
+    pub consent_mode: RecordingConsentMode,
+    pub enable_cross_meeting_voiceprint: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<AudioSegmentChunk>,
     pub duration_ms: u64,
     pub size_bytes: u64,
     pub tcc_permission_suspected: bool,
@@ -147,10 +213,20 @@ pub struct AudioSyncJobStatus {
     pub updated_at: String,
 }
 
+struct CaptureWorkerOutput {
+    wav_path: PathBuf,
+    duration_ms: u64,
+    size_bytes: u64,
+    tcc_permission_suspected: bool,
+    segments: Vec<AudioSegmentChunk>,
+}
+
 struct ActiveCaptureSession {
     session_id: String,
     capture_mode: CaptureMode,
     channel_layout: ChannelLayout,
+    tap_scope: Option<TapScope>,
+    consent_mode: RecordingConsentMode,
     wav_path: PathBuf,
     encode_flac: bool,
     tcc_suspected: Arc<AtomicBool>,
@@ -159,11 +235,12 @@ struct ActiveCaptureSession {
     macos_tap: Option<crate::capture::macos_process_tap::MacosSystemTapStream>,
     #[cfg(target_os = "windows")]
     wasapi_loopback: Option<crate::capture::windows_wasapi_loopback::WasapiLoopbackStream>,
-    worker: tokio::task::JoinHandle<AudioResult<(PathBuf, u64, u64, bool)>>,
+    worker: tokio::task::JoinHandle<AudioResult<CaptureWorkerOutput>>,
 }
 
 /// High-level desktop audio engine managing two independent concurrency domains:
 /// 1. `live_capture`: real-time dual-track desktop meeting recording + RMS/VAD broadcast
+///    + live `StreamingAudioChunker` FLAC segmentation
 /// 2. `sync_jobs` + `spool`: background recording upload & USB voice-recorder import jobs
 ///
 /// The two locks are strictly decoupled so active meeting capture never blocks background
@@ -172,6 +249,7 @@ pub struct AudioEngine {
     recordings_dir: PathBuf,
     spool: MeetingAudioSpool,
     level_tx: broadcast::Sender<AudioLevelFrame>,
+    segment_tx: broadcast::Sender<AudioSegmentChunk>,
     live_capture: Mutex<Option<ActiveCaptureSession>>,
     sync_jobs: Mutex<HashMap<String, AudioSyncJobStatus>>,
 }
@@ -182,10 +260,12 @@ impl AudioEngine {
         crate::spool::ensure_private_dir(&recordings_dir)?;
         let spool = MeetingAudioSpool::open(recordings_dir.join("spool"), None)?;
         let (level_tx, _) = broadcast::channel(128);
+        let (segment_tx, _) = broadcast::channel(64);
         Ok(Arc::new(Self {
             recordings_dir,
             spool,
             level_tx,
+            segment_tx,
             live_capture: Mutex::new(None),
             sync_jobs: Mutex::new(HashMap::new()),
         }))
@@ -195,8 +275,33 @@ impl AudioEngine {
         self.level_tx.subscribe()
     }
 
+    pub fn subscribe_segments(&self) -> broadcast::Receiver<AudioSegmentChunk> {
+        self.segment_tx.subscribe()
+    }
+
     pub fn list_devices(&self) -> AudioResult<Vec<AudioDeviceInfo>> {
         list_audio_devices()
+    }
+
+    /// Read-only detection of active Tencent Meeting audio sessions (NEVER auto-starts capture).
+    pub fn detect_meeting_sessions(&self) -> AudioResult<Vec<DetectedMeetingSession>> {
+        detect_active_tencent_meeting_sessions()
+    }
+
+    /// Streams an existing spooled WAV recording through `StreamingAudioChunker` into `< 5 MiB`
+    /// FLAC segments without buffering the entire file in memory.
+    pub fn chunk_spooled_recording(
+        &self,
+        server_id: &str,
+        id: &str,
+        target_ms: Option<u64>,
+        max_ms: Option<u64>,
+    ) -> AudioResult<Vec<AudioSegmentChunk>> {
+        let (entry, audio_path) = self.spool.resolve_audio_path(server_id, id)?;
+        let out_dir = self.recordings_dir.join("chunks").join(&entry.id);
+        let target = target_ms.unwrap_or(DEFAULT_STREAMING_CHUNK_TARGET_MS);
+        let max = max_ms.unwrap_or(DEFAULT_STREAMING_CHUNK_MAX_MS).max(target);
+        chunk_wav_file_streaming(&audio_path, &out_dir, &entry.id, target, max)
     }
 
     pub fn spool(&self) -> &MeetingAudioSpool {
@@ -263,6 +368,9 @@ impl AudioEngine {
                 session_id: Some(sess.session_id.clone()),
                 capture_mode: Some(sess.capture_mode),
                 channel_layout: Some(sess.channel_layout),
+                tap_scope: sess.tap_scope,
+                consent_mode: Some(sess.consent_mode),
+                enable_cross_meeting_voiceprint: false,
                 wav_path: Some(sess.wav_path.to_string_lossy().to_string()),
                 tcc_permission_suspected: sess.tcc_suspected.load(Ordering::Relaxed),
             },
@@ -271,6 +379,9 @@ impl AudioEngine {
                 session_id: None,
                 capture_mode: None,
                 channel_layout: None,
+                tap_scope: None,
+                consent_mode: None,
+                enable_cross_meeting_voiceprint: false,
                 wav_path: None,
                 tcc_permission_suspected: false,
             },
@@ -281,6 +392,13 @@ impl AudioEngine {
         &self,
         req: StartCaptureRequest,
     ) -> AudioResult<CaptureStatusSnapshot> {
+        if req.enable_cross_meeting_voiceprint {
+            return Err(AudioError::PermissionDenied(
+                "enable_cross_meeting_voiceprint is hard-locked to false (PIPL compliance redline)"
+                    .to_string(),
+            ));
+        }
+
         let mut guard = self.live_capture.lock().await;
         if guard.is_some() {
             return Err(AudioError::Capture(
@@ -297,27 +415,32 @@ impl AudioEngine {
         let src_channels = mic_stream.channels as usize;
 
         #[cfg(target_os = "macos")]
-        let (macos_tap, system_consumer, sys_rate, sys_channels) = if req.capture_mode
+        let (macos_tap, tap_scope, system_consumer, sys_rate, sys_channels) = if req.capture_mode
             == CaptureMode::SystemAndMic
         {
             let (sys_prod, sys_cons) = PcmRingBuffer::split(DEFAULT_PCM_RING_CAPACITY);
-            match crate::capture::macos_process_tap::MacosSystemTapStream::start_ringbuf(sys_prod) {
+            match crate::capture::macos_process_tap::MacosSystemTapStream::start_ringbuf_targeted(
+                sys_prod,
+                req.target_process_bundle_id.as_deref(),
+            ) {
                 Ok(tap) => {
                     let sr = tap.sample_rate;
                     let ch = tap.channels as usize;
-                    (Some(tap), Some(sys_cons), Some(sr), ch)
+                    let scope = tap.tap_scope;
+                    (Some(tap), Some(scope), Some(sys_cons), Some(sr), ch)
                 }
                 Err(err) => {
                     tracing::warn!(%err, "macOS CoreAudio Process Tap unavailable; falling back to mono mic");
-                    (None, None, None, 1)
+                    (None, None, None, None, 1)
                 }
             }
         } else {
-            (None, None, None, 1)
+            (None, None, None, None, 1)
         };
 
         #[cfg(target_os = "windows")]
-        let (wasapi_loopback, system_consumer, sys_rate, sys_channels) = if req.capture_mode
+        let (wasapi_loopback, tap_scope, system_consumer, sys_rate, sys_channels) = if req
+            .capture_mode
             == CaptureMode::SystemAndMic
         {
             let (lb_prod, lb_cons) = PcmRingBuffer::split(DEFAULT_PCM_RING_CAPACITY);
@@ -327,23 +450,30 @@ impl AudioEngine {
                 Ok(s) => {
                     let sr = s.sample_rate;
                     let ch = s.channels as usize;
-                    (Some(s), Some(lb_cons), Some(sr), ch)
+                    (
+                        Some(s),
+                        Some(TapScope::GlobalSystem),
+                        Some(lb_cons),
+                        Some(sr),
+                        ch,
+                    )
                 }
                 Err(err) => {
                     tracing::warn!(%err, "Windows WASAPI Loopback unavailable; falling back to mono mic");
-                    (None, None, None, 1)
+                    (None, None, None, None, 1)
                 }
             }
         } else {
-            (None, None, None, 1)
+            (None, None, None, None, 1)
         };
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let (system_consumer, sys_rate, sys_channels): (
+        let (tap_scope, system_consumer, sys_rate, sys_channels): (
+            Option<TapScope>,
             Option<crate::capture::PcmRingConsumer>,
             Option<u32>,
             usize,
-        ) = (None, None, 1);
+        ) = (None, None, None, 1);
 
         let mut pipeline =
             DualTrackMixPipeline::new(src_rate, src_channels, sys_rate, sys_channels, 2_500)?;
@@ -353,9 +483,25 @@ impl AudioEngine {
             TARGET_ASR_SAMPLE_RATE,
             channel_layout.channels(),
         )?;
+        let chunk_target_ms = req
+            .chunk_target_ms
+            .unwrap_or(DEFAULT_STREAMING_CHUNK_TARGET_MS);
+        let chunk_max_ms = req
+            .chunk_max_ms
+            .unwrap_or(DEFAULT_STREAMING_CHUNK_MAX_MS)
+            .max(chunk_target_ms);
+        let mut chunker = StreamingAudioChunker::new(
+            self.recordings_dir.join("chunks").join(&session_id),
+            &session_id,
+            TARGET_ASR_SAMPLE_RATE,
+            channel_layout,
+            chunk_target_ms,
+            chunk_max_ms,
+        )?;
         let mut level_agg =
             LevelAggregator::new(Duration::from_millis(DEFAULT_LEVEL_EMIT_INTERVAL_MS));
         let level_tx = self.level_tx.clone();
+        let segment_tx = self.segment_tx.clone();
         let sid_worker = session_id.clone();
         let tcc_suspected = Arc::new(AtomicBool::new(false));
         let tcc_worker = tcc_suspected.clone();
@@ -379,6 +525,11 @@ impl AudioEngine {
                 tcc_worker.store(frame.tcc_permission_suspected, Ordering::Relaxed);
                 if !frame.pcm_i16.is_empty() {
                     wav_writer.write_i16_samples(&frame.pcm_i16)?;
+                    if let Some(segment) =
+                        chunker.push_interleaved_i16(&frame.pcm_i16, frame.speech_detected)?
+                    {
+                        let _ = segment_tx.send(segment);
+                    }
                 }
 
                 // Aggregate RMS/peak/VAD frames to ~20 Hz (50ms) before broadcasting over IPC SSE.
@@ -409,7 +560,17 @@ impl AudioEngine {
             let tcc_flag = pipeline.is_tcc_suspected();
             tcc_worker.store(tcc_flag, Ordering::Relaxed);
             let (final_path, dur_ms, size) = wav_writer.finalize()?;
-            Ok((final_path, dur_ms, size, tcc_flag))
+            let segments = chunker.finish()?;
+            if let Some(last_seg) = segments.last() {
+                let _ = segment_tx.send(last_seg.clone());
+            }
+            Ok(CaptureWorkerOutput {
+                wav_path: final_path,
+                duration_ms: dur_ms,
+                size_bytes: size,
+                tcc_permission_suspected: tcc_flag,
+                segments,
+            })
         });
 
         let snap = CaptureStatusSnapshot {
@@ -417,6 +578,9 @@ impl AudioEngine {
             session_id: Some(session_id.clone()),
             capture_mode: Some(req.capture_mode),
             channel_layout: Some(channel_layout),
+            tap_scope,
+            consent_mode: Some(req.consent_mode),
+            enable_cross_meeting_voiceprint: false,
             wav_path: Some(wav_path.to_string_lossy().to_string()),
             tcc_permission_suspected: false,
         };
@@ -425,6 +589,8 @@ impl AudioEngine {
             session_id,
             capture_mode: req.capture_mode,
             channel_layout,
+            tap_scope,
+            consent_mode: req.consent_mode,
             wav_path,
             encode_flac: req.encode_flac,
             tcc_suspected,
@@ -454,11 +620,16 @@ impl AudioEngine {
         #[cfg(target_os = "windows")]
         drop(session.wasapi_loopback);
 
-        let (wav_path, duration_ms, size_bytes, tcc_permission_suspected) =
-            session
-                .worker
-                .await
-                .map_err(|e| AudioError::Capture(format!("audio worker join error: {e}")))??;
+        let CaptureWorkerOutput {
+            wav_path,
+            duration_ms,
+            size_bytes,
+            tcc_permission_suspected,
+            segments,
+        } = session
+            .worker
+            .await
+            .map_err(|e| AudioError::Capture(format!("audio worker join error: {e}")))??;
 
         let flac_path = if session.encode_flac && size_bytes > 44 {
             let fp = wav_path.with_extension("flac");
@@ -477,6 +648,9 @@ impl AudioEngine {
             wav_path: wav_path.to_string_lossy().to_string(),
             flac_path,
             channel_layout: session.channel_layout,
+            consent_mode: session.consent_mode,
+            enable_cross_meeting_voiceprint: false,
+            segments,
             duration_ms,
             size_bytes,
             tcc_permission_suspected,

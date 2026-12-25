@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::capture::{CaptureMode, ChannelLayout};
-use crate::{AudioError, AudioResult};
+use crate::{AudioError, AudioResult, RecordingConsentMode};
 
 pub const DEFAULT_AUDIO_SPOOL_MAX_BYTES: u64 = 150 * 1024 * 1024; // 150 MiB per recording
 pub const DEFAULT_AUDIO_SPOOL_TOTAL_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB global cap
@@ -30,6 +30,11 @@ pub struct SpooledAudioEntry {
     pub capture_mode: CaptureMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_layout: Option<ChannelLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_mode: Option<RecordingConsentMode>,
+    /// PIPL biometric redline: always hard-locked `false`.
+    #[serde(default)]
+    pub enable_cross_meeting_voiceprint: bool,
     pub created_at: String,
 }
 
@@ -194,6 +199,8 @@ impl MeetingAudioSpool {
             duration_ms,
             capture_mode,
             channel_layout,
+            consent_mode: Some(RecordingConsentMode::default()),
+            enable_cross_meeting_voiceprint: false,
             created_at: Utc::now().to_rfc3339(),
         };
 
@@ -267,6 +274,48 @@ impl MeetingAudioSpool {
         }
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(out)
+    }
+
+    /// Safely resolves a spooled recording's metadata and verified on-disk audio file path
+    /// (rejecting path traversal and symlinks).
+    pub fn resolve_audio_path(
+        &self,
+        server_id: &str,
+        id: &str,
+    ) -> AudioResult<(SpooledAudioEntry, PathBuf)> {
+        let safe_server = Self::sanitize_server_id(server_id)?;
+        let safe_id = Self::validate_recording_id(id)?;
+        let srv_dir = self.base_dir.join(&safe_server);
+        let dir_meta = fs::symlink_metadata(&srv_dir)
+            .map_err(|_| AudioError::Spool(format!("spooled recording '{safe_id}' not found")))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(AudioError::Spool(format!(
+                "spool directory '{}' must be a real directory",
+                srv_dir.display()
+            )));
+        }
+        let meta_path = srv_dir.join(format!("{safe_id}.json"));
+        let raw = read_regular_file_to_string_nofollow(&meta_path)
+            .map_err(|_| AudioError::Spool(format!("spooled recording '{safe_id}' not found")))?;
+        let mut entry: SpooledAudioEntry = serde_json::from_str(&raw)?;
+        entry.enable_cross_meeting_voiceprint = false;
+        if !Self::is_safe_filename(&entry.filename) {
+            return Err(AudioError::Spool(format!(
+                "invalid spooled filename '{}'",
+                entry.filename
+            )));
+        }
+        let audio_path = srv_dir.join(&entry.filename);
+        let audio_meta = fs::symlink_metadata(&audio_path).map_err(|_| {
+            AudioError::Spool(format!("spooled audio file '{}' missing", entry.filename))
+        })?;
+        if audio_meta.file_type().is_symlink() || !audio_meta.is_file() {
+            return Err(AudioError::Spool(format!(
+                "spooled audio file '{}' must be a regular file",
+                entry.filename
+            )));
+        }
+        Ok((entry, audio_path))
     }
 
     pub fn delete(&self, server_id: &str, id: &str) -> AudioResult<bool> {

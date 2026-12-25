@@ -947,6 +947,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wasapi",
+ "windows 0.59.0",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -34,6 +34,12 @@ use crate::task_executor::{
 };
 
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 800;
+/// Default file-size stability debounce window (3 seconds) so partially written or
+/// transcoding `.mp4` recordings (e.g. Tencent Meeting local recordings) are never
+/// uploaded mid-write.
+pub const DEFAULT_MEDIA_STABILITY_WINDOW_MS: u64 = 3_000;
+pub const MAX_CONFIGURED_STABILITY_WINDOW_MS: u64 = 60_000;
+pub const TENCENT_MEETING_DEFAULT_REMOTE_PREFIX: &str = "meetings/tencent-recordings";
 pub const DEFAULT_MAX_WATCH_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB (general docs)
 /// Relaxed single-file ceiling for dedicated USB recorder / audio import watch folders,
 /// backed by O(1)-RAM streaming BLAKE3/FastCDC and 5 MiB resumable multipart uploads.
@@ -42,9 +48,10 @@ pub const MAX_CONFIGURED_WATCH_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 Gi
 pub const DEFAULT_UPLOAD_PART_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 
-/// Audio file extensions accepted when a watch folder is configured in `audio_import` mode.
-pub const AUDIO_IMPORT_EXTENSIONS: &[&str] =
-    &["wav", "flac", "ogg", "opus", "mp3", "m4a", "aac", "webm"];
+/// Audio/recording file extensions accepted when a watch folder is configured in `audio_import` mode.
+pub const AUDIO_IMPORT_EXTENSIONS: &[&str] = &[
+    "wav", "flac", "ogg", "opus", "mp3", "m4a", "aac", "webm", "mp4",
+];
 
 // FastCDC chunking parameters (16 KiB min / 64 KiB avg / 256 KiB max)
 const CDC_MIN_SIZE: u32 = 16 * 1024;
@@ -377,6 +384,9 @@ pub fn detect_mime_type(path: &Path) -> &'static str {
         b"js" | b"mjs" => "text/javascript; charset=utf-8",
         b"py" => "text/x-python; charset=utf-8",
         b"pdf" => "application/pdf",
+        b"docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        b"srt" => "application/x-subrip; charset=utf-8",
+        b"vtt" => "text/vtt; charset=utf-8",
         b"png" => "image/png",
         b"jpg" | b"jpeg" => "image/jpeg",
         b"webp" => "image/webp",
@@ -386,6 +396,7 @@ pub fn detect_mime_type(path: &Path) -> &'static str {
         b"opus" => "audio/opus",
         b"mp3" => "audio/mpeg",
         b"m4a" => "audio/mp4",
+        b"mp4" => "video/mp4",
         b"aac" => "audio/aac",
         b"webm" => "audio/webm",
         b"zip" => "application/zip",
@@ -393,7 +404,7 @@ pub fn detect_mime_type(path: &Path) -> &'static str {
     }
 }
 
-/// Returns true iff `path` has a supported recording extension for USB audio import folders.
+/// Returns true iff `path` has a supported recording extension for audio/meeting import folders.
 pub fn is_supported_audio_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -401,6 +412,67 @@ pub fn is_supported_audio_file(path: &Path) -> bool {
     AUDIO_IMPORT_EXTENSIONS
         .iter()
         .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns true iff `path` is a media container commonly written/transcoded incrementally
+/// (such as Tencent Meeting local `.mp4` recordings) that requires a size-stability window.
+pub fn is_transcoding_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+}
+
+/// Resolves the default Tencent Meeting local recordings folder relative to a user home directory
+/// (`~/Documents/TencentMeeting/Recordings` on macOS/Linux, `%USERPROFILE%\Documents\TencentMeeting\Recordings` on Windows).
+pub fn tencent_meeting_recordings_dir_for_home(home: &Path) -> PathBuf {
+    home.join("Documents")
+        .join("TencentMeeting")
+        .join("Recordings")
+}
+
+/// Resolves the current user's default Tencent Meeting local recordings directory.
+pub fn default_tencent_meeting_recordings_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    Some(tencent_meeting_recordings_dir_for_home(&home))
+}
+
+/// One-click preset descriptor for well-known local recording directories.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchFolderPreset {
+    pub id: String,
+    pub label: String,
+    pub local_dir: String,
+    pub exists: bool,
+    pub default_remote_prefix: String,
+    pub sync_mode: WatchFolderSyncMode,
+    pub stability_window_ms: u64,
+}
+
+pub fn tencent_meeting_watch_preset_for_home(home: &Path) -> WatchFolderPreset {
+    let dir = tencent_meeting_recordings_dir_for_home(home);
+    let exists =
+        fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    WatchFolderPreset {
+        id: "tencent_meeting_recordings".to_string(),
+        label: "Tencent Meeting Recordings".to_string(),
+        local_dir: dir.to_string_lossy().to_string(),
+        exists,
+        default_remote_prefix: TENCENT_MEETING_DEFAULT_REMOTE_PREFIX.to_string(),
+        sync_mode: WatchFolderSyncMode::AudioImport,
+        stability_window_ms: DEFAULT_MEDIA_STABILITY_WINDOW_MS,
+    }
+}
+
+pub fn tencent_meeting_watch_preset() -> Option<WatchFolderPreset> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    Some(tencent_meeting_watch_preset_for_home(&home))
 }
 
 /// Synchronization mode for a watched local folder.
@@ -429,6 +501,8 @@ pub struct WatchFolderConfig {
     pub sync_mode: WatchFolderSyncMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_window_ms: Option<u64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub created_at: String,
@@ -457,6 +531,18 @@ impl WatchFolderConfig {
             WatchFolderSyncMode::AudioImport => DEFAULT_MAX_AUDIO_WATCH_FILE_BYTES,
         }
     }
+
+    /// Returns the file-size stability debounce window required before uploading `path`.
+    pub fn effective_stability_window(&self, path: &Path) -> Duration {
+        if let Some(ms) = self.stability_window_ms {
+            return Duration::from_millis(ms.min(MAX_CONFIGURED_STABILITY_WINDOW_MS));
+        }
+        if is_transcoding_media_file(path) {
+            Duration::from_millis(DEFAULT_MEDIA_STABILITY_WINDOW_MS)
+        } else {
+            Duration::ZERO
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -472,6 +558,8 @@ pub struct AddWatchFolderInput {
     pub sync_mode: WatchFolderSyncMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_window_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -482,7 +570,108 @@ pub struct WatchFolderSyncResult {
     pub uploaded: usize,
     pub skipped: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub deferred_unstable: usize,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StabilityDecision {
+    Stable,
+    Pending { remaining: Duration },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileStabilityObservation {
+    size_bytes: u64,
+    mtime_secs: Option<i64>,
+    mtime_nanos: Option<u32>,
+    first_seen_at: Instant,
+}
+
+/// Tracks file `(size, mtime)` stability across sync passes so partially written or
+/// actively transcoding `.mp4` recordings are deferred until unchanged for `window`.
+#[derive(Debug, Default)]
+struct FileStabilityTracker {
+    observations: HashMap<PathBuf, FileStabilityObservation>,
+}
+
+impl FileStabilityTracker {
+    fn observe(
+        &mut self,
+        path: &Path,
+        stat: &FileStatKey,
+        now: Instant,
+        now_system: SystemTime,
+        window: Duration,
+    ) -> StabilityDecision {
+        if window.is_zero() {
+            return StabilityDecision::Stable;
+        }
+        if stat.size_bytes == 0 {
+            self.observations.insert(
+                path.to_path_buf(),
+                FileStabilityObservation {
+                    size_bytes: 0,
+                    mtime_secs: stat.mtime_secs,
+                    mtime_nanos: stat.mtime_nanos,
+                    first_seen_at: now,
+                },
+            );
+            return StabilityDecision::Pending { remaining: window };
+        }
+        if let Some(prev) = self.observations.get(path) {
+            if prev.size_bytes == stat.size_bytes
+                && prev.mtime_secs == stat.mtime_secs
+                && prev.mtime_nanos == stat.mtime_nanos
+            {
+                let elapsed = now.saturating_duration_since(prev.first_seen_at);
+                if elapsed >= window {
+                    return StabilityDecision::Stable;
+                }
+                return StabilityDecision::Pending {
+                    remaining: window.saturating_sub(elapsed),
+                };
+            }
+            // Size or mtime changed -> reset stability window from now.
+            self.observations.insert(
+                path.to_path_buf(),
+                FileStabilityObservation {
+                    size_bytes: stat.size_bytes,
+                    mtime_secs: stat.mtime_secs,
+                    mtime_nanos: stat.mtime_nanos,
+                    first_seen_at: now,
+                },
+            );
+            return StabilityDecision::Pending { remaining: window };
+        }
+
+        // First time observing this file: if its OS mtime is already strictly older than
+        // `window` (e.g. a pre-existing historical recording), treat it as settled immediately.
+        if let (Some(secs), Some(nanos)) = (stat.mtime_secs, stat.mtime_nanos)
+            && secs >= 0
+            && let Some(mtime_sys) = UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
+            && let Ok(age) = now_system.duration_since(mtime_sys)
+            && age >= window
+        {
+            return StabilityDecision::Stable;
+        }
+
+        self.observations.insert(
+            path.to_path_buf(),
+            FileStabilityObservation {
+                size_bytes: stat.size_bytes,
+                mtime_secs: stat.mtime_secs,
+                mtime_nanos: stat.mtime_nanos,
+                first_seen_at: now,
+            },
+        );
+        StabilityDecision::Pending { remaining: window }
+    }
+
+    fn clear_path(&mut self, path: &Path) {
+        self.observations.remove(path);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -899,6 +1088,7 @@ pub struct WatchFolderManager {
     configs: RwLock<Vec<WatchFolderConfig>>,
     watchers: Mutex<HashMap<String, ActiveWatcherHandle>>,
     sync_lock: Mutex<()>,
+    stability_tracker: Mutex<FileStabilityTracker>,
     last_sync_bytes_hashed: AtomicU64,
     last_sync_fast_path_skips: AtomicU64,
 }
@@ -949,6 +1139,7 @@ impl WatchFolderManager {
             configs: RwLock::new(loaded),
             watchers: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
+            stability_tracker: Mutex::new(FileStabilityTracker::default()),
             last_sync_bytes_hashed: AtomicU64::new(0),
             last_sync_fast_path_skips: AtomicU64::new(0),
         }))
@@ -1005,6 +1196,9 @@ impl WatchFolderManager {
             max_file_bytes: input
                 .max_file_bytes
                 .map(|b| b.clamp(1024, MAX_CONFIGURED_WATCH_FILE_BYTES)),
+            stability_window_ms: input
+                .stability_window_ms
+                .map(|ms| ms.min(MAX_CONFIGURED_STABILITY_WINDOW_MS)),
             enabled: input.enabled.unwrap_or(true),
             created_at: Utc::now().to_rfc3339(),
             last_synced_at: None,
@@ -1110,6 +1304,7 @@ impl WatchFolderManager {
         let root = PathBuf::from(&cfg.local_dir);
         let (tx, mut rx) = mpsc::channel::<Vec<PathBuf>>(64);
         let tx_poll = tx.clone();
+        let tx_recheck = tx.clone();
 
         let make_handler = |sender: mpsc::Sender<Vec<PathBuf>>| {
             move |result: DebounceEventResult| {
@@ -1152,10 +1347,25 @@ impl WatchFolderManager {
 
         let mgr = Arc::clone(self);
         let folder_id = cfg.id.clone();
+        let recheck_delay = Duration::from_millis(
+            cfg.stability_window_ms
+                .unwrap_or(DEFAULT_MEDIA_STABILITY_WINDOW_MS)
+                .clamp(50, MAX_CONFIGURED_STABILITY_WINDOW_MS),
+        );
         let task = tokio::spawn(async move {
             while let Some(_changed_paths) = rx.recv().await {
-                if let Err(err) = mgr.sync_folder(&folder_id).await {
-                    warn!(%folder_id, %err, "watch folder incremental sync failed");
+                match mgr.sync_folder(&folder_id).await {
+                    Ok(res) if res.deferred_unstable > 0 => {
+                        let tx_delayed = tx_recheck.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(recheck_delay).await;
+                            let _ = tx_delayed.send(Vec::new()).await;
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(%folder_id, %err, "watch folder incremental sync failed");
+                    }
                 }
             }
         });
@@ -1306,11 +1516,31 @@ impl WatchFolderManager {
 
         let mut uploaded = 0usize;
         let mut failed = 0usize;
+        let mut deferred_unstable = 0usize;
         let mut errors = Vec::new();
         let mut bytes_hashed: u64 = 0;
         let mut manifest_dirty = false;
 
         for (rel_posix, real_file, stat_key) in candidates {
+            let stability_window = cfg.effective_stability_window(&real_file);
+            if !stability_window.is_zero() {
+                let decision = {
+                    let mut tracker = self.stability_tracker.lock().await;
+                    tracker.observe(
+                        &real_file,
+                        &stat_key,
+                        Instant::now(),
+                        SystemTime::now(),
+                        stability_window,
+                    )
+                };
+                if let StabilityDecision::Pending { .. } = decision {
+                    deferred_unstable += 1;
+                    skipped += 1;
+                    continue;
+                }
+            }
+
             // Streaming BLAKE3 + FastCDC via O_NOFOLLOW bounded reader (512 KiB buffer + effective max_file_bytes cap).
             let fp = match fingerprint_file_streaming_bounded(&real_file, max_file_bytes).await {
                 Ok(fp) => {
@@ -1343,6 +1573,7 @@ impl WatchFolderManager {
                 format!("{}/{rel_posix}", cfg.remote_prefix)
             };
 
+            let local_for_clear = real_file.clone();
             let meta = StreamingUploadMeta {
                 server_id: cfg.server_id.clone(),
                 space_slug: cfg.space_slug.clone(),
@@ -1356,6 +1587,10 @@ impl WatchFolderManager {
                 Ok(()) => {
                     uploaded += 1;
                     manifest_dirty = true;
+                    self.stability_tracker
+                        .lock()
+                        .await
+                        .clear_path(&local_for_clear);
                     manifest.files.insert(
                         rel_posix,
                         ManifestEntry {
@@ -1406,6 +1641,7 @@ impl WatchFolderManager {
             uploaded,
             skipped,
             failed,
+            deferred_unstable,
             errors,
         })
     }
@@ -1848,6 +2084,7 @@ mod tests {
                 enabled: Some(false),
                 sync_mode: WatchFolderSyncMode::AudioImport,
                 max_file_bytes: None,
+                stability_window_ms: None,
             })
             .await
             .unwrap();
@@ -1887,5 +2124,113 @@ mod tests {
         let r2 = mgr.sync_folder(&audio_folder.id).await.unwrap();
         assert!(r2.ok);
         assert_eq!(r2.uploaded, 0);
+    }
+
+    #[test]
+    fn detect_mime_and_preset_cover_tencent_meeting_recordings() {
+        assert_eq!(
+            detect_mime_type(Path::new("minutes.DOCX")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("captions.srt")),
+            "application/x-subrip; charset=utf-8"
+        );
+        assert_eq!(
+            detect_mime_type(Path::new("captions.VTT")),
+            "text/vtt; charset=utf-8"
+        );
+        assert_eq!(detect_mime_type(Path::new("recording.MP4")), "video/mp4");
+        assert!(is_supported_audio_file(Path::new("meeting.mp4")));
+        assert!(is_transcoding_media_file(Path::new("meeting.MP4")));
+        assert!(!is_transcoding_media_file(Path::new("notes.md")));
+        assert_eq!(DEFAULT_MEDIA_STABILITY_WINDOW_MS, 3_000);
+
+        let fake_home = tempdir().unwrap();
+        let expected = fake_home
+            .path()
+            .join("Documents")
+            .join("TencentMeeting")
+            .join("Recordings");
+        assert_eq!(
+            tencent_meeting_recordings_dir_for_home(fake_home.path()),
+            expected
+        );
+        let p_missing = tencent_meeting_watch_preset_for_home(fake_home.path());
+        assert!(!p_missing.exists);
+        assert_eq!(p_missing.sync_mode, WatchFolderSyncMode::AudioImport);
+        assert_eq!(
+            p_missing.stability_window_ms,
+            DEFAULT_MEDIA_STABILITY_WINDOW_MS
+        );
+        assert_eq!(
+            p_missing.default_remote_prefix,
+            TENCENT_MEETING_DEFAULT_REMOTE_PREFIX
+        );
+
+        fs::create_dir_all(&expected).unwrap();
+        let p_exists = tencent_meeting_watch_preset_for_home(fake_home.path());
+        assert!(p_exists.exists);
+    }
+
+    #[tokio::test]
+    async fn mp4_stability_debounce_defers_mid_write_and_uploads_after_settled() {
+        let data_dir = tempdir().unwrap();
+        let rec_dir = tempdir().unwrap();
+        let mp4_path = rec_dir.path().join("tencent-meeting-2026.mp4");
+        fs::write(&mp4_path, b"ftypmp42-part1").unwrap();
+
+        let uploader = Arc::new(RecordingUploader {
+            uploads: Mutex::new(Vec::new()),
+        });
+        let mgr = WatchFolderManager::open(data_dir.path(), uploader.clone()).unwrap();
+        let folder = mgr
+            .add(AddWatchFolderInput {
+                server_id: "srv-tm".into(),
+                local_dir: rec_dir.path().to_string_lossy().into(),
+                space_slug: "personal".into(),
+                remote_prefix: TENCENT_MEETING_DEFAULT_REMOTE_PREFIX.into(),
+                enabled: Some(false),
+                sync_mode: WatchFolderSyncMode::AudioImport,
+                max_file_bytes: None,
+                stability_window_ms: Some(120),
+            })
+            .await
+            .unwrap();
+
+        // Default mp4 stability window without explicit override is 3,000ms.
+        let mut default_cfg = folder.clone();
+        default_cfg.stability_window_ms = None;
+        assert_eq!(
+            default_cfg.effective_stability_window(&mp4_path),
+            Duration::from_millis(3_000)
+        );
+
+        // Pass 1: freshly created .mp4 must be deferred (not uploaded mid-write).
+        let r1 = mgr.sync_folder(&folder.id).await.unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.uploaded, 0);
+        assert_eq!(r1.deferred_unstable, 1);
+
+        // Simulate active transcoding appending more bytes before stability window expires.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fs::write(&mp4_path, b"ftypmp42-part1-part2-transcoding").unwrap();
+        let r2 = mgr.sync_folder(&folder.id).await.unwrap();
+        assert_eq!(r2.uploaded, 0);
+        assert_eq!(r2.deferred_unstable, 1);
+
+        // Wait past the 120ms stability window without writing -> file is now stable & uploaded.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let r3 = mgr.sync_folder(&folder.id).await.unwrap();
+        assert!(r3.ok);
+        assert_eq!(r3.uploaded, 1);
+        assert_eq!(r3.deferred_unstable, 0);
+        let ups = uploader.uploads.lock().await;
+        assert_eq!(ups.len(), 1);
+        assert_eq!(ups[0].mime_type, "video/mp4");
+        assert_eq!(
+            ups[0].rel_path,
+            "meetings/tencent-recordings/tencent-meeting-2026.mp4"
+        );
     }
 }

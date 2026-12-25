@@ -406,10 +406,11 @@ export class EdgeSupervisor {
   setAllowedRoots = (allowedRoots: readonly string[]) => this.requestJson<{ ok: boolean; allowedRoots: string[] }>("POST", "/v1/node/allowed-roots", { allowedRoots });
   discoverLocalIntelligence = (opts?: { forceRefresh?: boolean }) => this.requestJson<T.LocalIntelligenceDiscoveryResult>("POST", "/v1/node/discover", opts?.forceRefresh ? { forceRefresh: true } : undefined);
   listWatchFolders = () => this.requestJson<{ folders: T.WatchFolderConfig[] }>("GET", "/v1/watch/folders");
-  addWatchFolder = (input: { serverId: string; spaceSlug: string; localDir: string; remotePrefix?: string; enabled?: boolean }) => this.requestJson<T.WatchFolderConfig>("POST", "/v1/watch/folders", input);
+  addWatchFolder = (input: { serverId: string; spaceSlug: string; localDir: string; remotePrefix?: string; syncMode?: T.WatchFolderSyncMode; maxFileBytes?: number; stabilityWindowMs?: number; enabled?: boolean }) => this.requestJson<T.WatchFolderConfig>("POST", "/v1/watch/folders", input);
   deleteWatchFolder = (id: string) => this.requestJson<{ deleted: boolean }>("DELETE", `/v1/watch/folders/${encodeURIComponent(id)}`);
   syncWatchFolder = (id: string) => this.requestJson<T.WatchFolderSyncResult>("POST", `/v1/watch/folders/${encodeURIComponent(id)}/sync`);
   toggleWatchFolder = (id: string, enabled: boolean) => this.requestJson<T.WatchFolderConfig>("POST", `/v1/watch/folders/${encodeURIComponent(id)}/toggle`, { enabled });
+  getTencentMeetingWatchPreset = () => this.requestJson<T.WatchFolderPreset>("GET", "/v1/watch/presets/tencent-meeting");
   getCompanionStatus = (serverId?: string) => this.requestJson<T.CompanionStatus>("GET", serverId ? `/v1/companion/status?serverId=${encodeURIComponent(serverId)}` : "/v1/companion/status");
   syncCompanion = (input?: T.CompanionSyncInput) => this.requestJson<T.CompanionSyncResult>("POST", "/v1/companion/sync", input ?? {});
   unsyncCompanion = (targets?: readonly string[]) => this.requestJson<T.CompanionSyncResult>("POST", "/v1/companion/unsync", targets ? { targets } : {});
@@ -419,9 +420,11 @@ export class EdgeSupervisor {
   respondLocalPermission = (input: T.LocalPermissionResponseInput) => this.requestJson<{ ok: boolean }>("POST", `/v1/runs/${encodeURIComponent(input.runId)}/permission`, input);
   listAudioDevices = () => this.requestJson<{ devices: T.AudioDeviceInfo[] }>("GET", "/v1/audio/devices");
   getAudioStatus = () => this.requestJson<T.NativeRecordingStatus>("GET", "/v1/audio/status");
-  startNativeRecording = (serverId: string, input: T.NativeRecordingStartInput) => this.requestJson<T.NativeRecordingStatus>("POST", "/v1/audio/start", { serverId, ...(input.title ? { title: input.title } : {}), ...(input.spaceSlug ? { spaceSlug: input.spaceSlug } : {}), ...(input.deviceName ? { deviceName: input.deviceName } : {}), captureMode: input.captureMode ?? "mic", encodeFlac: Boolean(input.encodeFlac) });
+  listMeetingSessions = () => this.requestJson<{ sessions: T.DetectedMeetingSession[]; autoRecordStarted: false }>("GET", "/v1/audio/meeting-sessions");
+  startNativeRecording = (serverId: string, input: T.NativeRecordingStartInput) => this.requestJson<T.NativeRecordingStatus>("POST", "/v1/audio/start", { serverId, ...(input.title ? { title: input.title } : {}), ...(input.spaceSlug ? { spaceSlug: input.spaceSlug } : {}), ...(input.deviceName ? { deviceName: input.deviceName } : {}), captureMode: input.captureMode ?? "mic", encodeFlac: Boolean(input.encodeFlac), consentMode: input.consentMode ?? "explicit_banner", enableCrossMeetingVoiceprint: false, ...(input.targetProcessBundleId ? { targetProcessBundleId: input.targetProcessBundleId } : {}) });
   stopNativeRecording = () => this.requestJson<T.NativeRecordingStopResult>("POST", "/v1/audio/stop");
   listSpooledAudio = (serverId: string) => this.requestJson<{ entries: T.SpooledAudioEntry[] }>("GET", `/v1/audio/spool/${encodeURIComponent(serverId)}`);
+  chunkSpooledAudio = (serverId: string, id: string, opts?: { targetMs?: number; maxMs?: number }) => this.requestJson<{ segments: T.AudioSegmentChunk[] }>("POST", `/v1/audio/spool/${encodeURIComponent(serverId)}/${encodeURIComponent(id)}/segments`, opts ?? {});
   deleteSpooledAudio = (serverId: string, id: string) => this.requestJson<{ deleted: boolean }>("DELETE", `/v1/audio/spool/${encodeURIComponent(serverId)}/${encodeURIComponent(id)}`);
   getDiagnosticsPreferences = () => this.requestJson<T.DiagnosticsPreferencesIPC>("GET", "/v1/diagnostics/preferences");
   updateDiagnosticsPreferences = (patch: T.DiagnosticsPreferencesPatchIPC) => this.requestJson<T.DiagnosticsPreferencesIPC>("PATCH", "/v1/diagnostics/preferences", patch);

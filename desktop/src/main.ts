@@ -27,7 +27,7 @@ import {
 import { DesktopTrayController, type MenuApiLike, type NativeImageLike, type TrayLike } from "./tray.js";
 
 export const TONE_WINDOW_BG_LIGHT = "#ffffff", TONE_WINDOW_BG_DARK = "#0a0a0b";
-export const DEFAULT_MAX_ACTIVE_SERVER_VIEWS = 2, MAX_CACHE_FILE_BYTES = 100 * 1024 * 1024, MAX_FILE_CACHE_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MAX_ACTIVE_SERVER_VIEWS = 2, MAX_CACHE_FILE_BYTES = 100 * 1024 * 1024, MAX_FILE_CACHE_BYTES = 512 * 1024 * 1024, DEFAULT_AUDIO_CHUNK_THRESHOLD_BYTES = 60 * 1024 * 1024;
 const TOP_CHROME_HEIGHT = 36, QUICK_CAPTURE_ACCELERATOR = "Alt+Space", DEFAULT_LOCAL_SERVER_URL = "http://127.0.0.1:8080";
 const SHELL_SPA_ROUTES = new Set(["/", "/confirm-pair", "/offline", "/preferences"]);
 const ALLOWED_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write"]);
@@ -35,6 +35,10 @@ const VALID_THEME_SOURCES = new Set<T.ThemeSourcePreference>(["system", "light",
 const VALID_ENV_COLORS = new Set<T.ServerEnvColor>(["prod", "personal", "dev"]);
 const VALID_TRUST_LEVELS = new Set<T.ServerTrustLevel>(["standard", "trusted"]);
 const VALID_BILLING_MODES = new Set(["byos_local", "byok", "api"]);
+const VALID_AUDIO_CONSENT_MODES = new Set<T.AudioConsentMode>(["explicit_banner", "announced_notice", "local_private"]);
+export const COMPLIANCE_NOTICE_ZH = "【会议纪要告知】本次会议将开启本地音频记录用于生成会议纪要与待办（不采集跨会议声纹），如有异议请随时告知停止。";
+export const COMPLIANCE_NOTICE_EN = "[Meeting Notice] Local audio recording is enabled to generate meeting minutes and action items (cross-meeting voiceprint is disabled). Please let us know if you prefer not to be recorded.";
+export const complianceNoticeText = (locale?: string): string => ((locale ?? "").toLowerCase().startsWith("zh") ? COMPLIANCE_NOTICE_ZH : COMPLIANCE_NOTICE_EN);
 const MIME_TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".json": "application/json; charset=utf-8" };
 const SHELL_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const CLEAR_UPDATE_ERR = { errorCode: undefined, rawDetail: undefined, error: undefined } as const;
@@ -187,7 +191,7 @@ export interface ElectronRuntimeLike {
   readonly nativeImage: { createEmpty(): NativeImageLike; createFromPath?(p: string): NativeImageLike };
   readonly nativeTheme?: { readonly shouldUseDarkColors: boolean; themeSource?: T.ThemeSourcePreference; on?(e: "updated", fn: () => void): void };
   readonly globalShortcut?: { register(acc: string, cb: () => void): boolean; unregister(acc: string): void };
-  readonly clipboard?: { readText(): string; readImage(): { isEmpty(): boolean; toDataURL(): string } };
+  readonly clipboard?: { readText(): string; writeText?(text: string): void; readImage(): { isEmpty(): boolean; toDataURL(): string } };
   readonly Notification?: new (o: { title: string; body: string }) => { on(e: "click", cb: () => void): void; show(): void };
   readonly shell: { openExternal(url: string): Promise<void>; openPath?(p: string): Promise<string>; showItemInFolder?(p: string): void };
   readonly dialog?: { showOpenDialog(o: unknown): Promise<{ canceled: boolean; filePaths: string[] }>; showSaveDialog?(o: unknown): Promise<{ canceled: boolean; filePath?: string }>; showMessageBox?(o: unknown): Promise<{ response: number }> };
@@ -202,7 +206,7 @@ export interface FDBaseDesktopAppOptions {
   readonly userDataDir?: string; readonly shellPreloadPath?: string; readonly remotePreloadPath?: string; readonly quickCapturePreloadPath?: string;
   readonly launcherDir?: string; readonly edgeSupervisor?: EdgeSupervisor; readonly autoUpdater?: AutoUpdaterLike; readonly logger?: DesktopLoggerLike;
   readonly disableEdgeSidecar?: boolean; readonly seedDefaultLocalServer?: boolean; readonly maxActiveServerViews?: number;
-  readonly maxCacheFileBytes?: number; readonly maxFileCacheBytes?: number; readonly fetchFn?: typeof globalThis.fetch;
+  readonly maxCacheFileBytes?: number; readonly maxFileCacheBytes?: number; readonly audioChunkThresholdBytes?: number; readonly fetchFn?: typeof globalThis.fetch;
 }
 
 export class FDBaseDesktopApp {
@@ -220,6 +224,7 @@ export class FDBaseDesktopApp {
   private readonly maxActiveServerViews: number;
   private readonly maxCacheFileBytes: number;
   private readonly maxFileCacheBytes: number;
+  private readonly audioChunkThresholdBytes: number;
   private readonly serverViews = new Map<string, WebContentsView>();
   private readonly wcToServerId = new Map<number, string>();
   private appliedFeedUrl: string | undefined;
@@ -248,6 +253,7 @@ export class FDBaseDesktopApp {
     this.maxActiveServerViews = Math.max(1, Math.floor(opts.maxActiveServerViews ?? DEFAULT_MAX_ACTIVE_SERVER_VIEWS));
     this.maxCacheFileBytes = Math.max(1, Math.floor(opts.maxCacheFileBytes ?? MAX_CACHE_FILE_BYTES));
     this.maxFileCacheBytes = Math.max(this.maxCacheFileBytes, Math.floor(opts.maxFileCacheBytes ?? MAX_FILE_CACHE_BYTES));
+    this.audioChunkThresholdBytes = Math.max(1024, Math.floor(opts.audioChunkThresholdBytes ?? DEFAULT_AUDIO_CHUNK_THRESHOLD_BYTES));
     this.userDataDir = opts.userDataDir ?? electron.app.getPath("userData");
     this.statePath = path.join(this.userDataDir, "shell-state.json");
     this.state = this.loadState();
@@ -405,6 +411,19 @@ export class FDBaseDesktopApp {
           for (const view of this.serverViews.values()) this.sendTo(view, REMOTE_IPC_CHANNELS.EVENT_COMPUTE_STATE, this.computeSnapshot);
         } else if ((ev.kind === "audio_recording_state" || ev.kind === "recording_state") && isPlainObj(ev.payload)) {
           if (ev.payload["active"]) this.isRecordingActive = true; else this.handleRecordingStopped();
+        } else if (ev.kind === "audio_segment_ready" && isPlainObj(ev.payload)) {
+          this.activeServerWc()?.send(REMOTE_IPC_CHANNELS.EVENT_AUDIO_SEGMENT_READY, ev.payload);
+        } else if (ev.kind === "meeting_detected" && isPlainObj(ev.payload)) {
+          // PIPL redline: non-intrusive prompt ONLY — NEVER auto-start recording!
+          const safeSess = { ...ev.payload, autoRecordStarted: false as const };
+          this.activeServerWc()?.send(REMOTE_IPC_CHANNELS.EVENT_MEETING_DETECTED, safeSess);
+          if (!this.isRecordingActive && this.electron.Notification && this.state.preferences.notificationsEnabled !== false && this.state.preferences.notifyMeetings !== false) {
+            const title = this.isZhLocale() ? "检测到腾讯会议正在进行" : "Active Tencent Meeting Detected";
+            const body = this.isZhLocale() ? "点击打开会议中心，确认合规告知后手动开始录音（不会自动静默录音）。" : "Click to open Meetings and confirm before recording (silent auto-recording is disabled).";
+            const n = new this.electron.Notification({ title, body });
+            n.on("click", () => { this.showMainWindow(); void this.navigateActiveServer("/meetings"); });
+            n.show();
+          }
         }
       }),
     ];
@@ -836,12 +855,19 @@ export class FDBaseDesktopApp {
       if (!localDir && this.electron.dialog) { const picked = await this.electron.dialog.showOpenDialog({ properties: ["openDirectory"] }); if (picked.canceled || !picked.filePaths[0]) return { canceled: true, folders: await this.listWatchFoldersSafe() }; localDir = picked.filePaths[0]; }
       const edge = this.runningEdge;
       if (!localDir || !edge) return { canceled: true, folders: [] };
-      const folder = await edge.addWatchFolder({ serverId: reqCleanStr(i.serverId, 128, "serverId"), spaceSlug: reqCleanStr(i.spaceSlug, 64, "spaceSlug"), localDir, ...(typeof i.remotePrefix === "string" ? { remotePrefix: i.remotePrefix } : {}), ...(i.enabled !== undefined ? { enabled: Boolean(i.enabled) } : {}) });
+      const folder = await edge.addWatchFolder({ serverId: reqCleanStr(i.serverId, 128, "serverId"), spaceSlug: reqCleanStr(i.spaceSlug, 64, "spaceSlug"), localDir, ...(typeof i.remotePrefix === "string" ? { remotePrefix: i.remotePrefix } : {}), ...(i.syncMode === "all_files" || i.syncMode === "audio_import" ? { syncMode: i.syncMode } : {}), ...(typeof i.stabilityWindowMs === "number" && Number.isFinite(i.stabilityWindowMs) && i.stabilityWindowMs >= 0 ? { stabilityWindowMs: Math.floor(i.stabilityWindowMs) } : {}), ...(i.enabled !== undefined ? { enabled: Boolean(i.enabled) } : {}) });
       return { canceled: false, folder, folders: (await edge.listWatchFolders()).folders };
     });
     sh(S.REMOVE_WATCH_FOLDER, (id) => this.withEdgeOr(async (e) => (await e.deleteWatchFolder(reqCleanStr(id, 128, "id"))).deleted, false));
     sh(S.SYNC_WATCH_FOLDER_NOW, (id) => this.requireEdge().syncWatchFolder(reqCleanStr(id, 128, "id")));
     sh(S.TOGGLE_WATCH_FOLDER, (id, e) => this.requireEdge().toggleWatchFolder(reqCleanStr(id, 128, "id"), Boolean(e)));
+    sh(S.GET_TENCENT_MEETING_WATCH_PRESET, async (): Promise<T.WatchFolderPreset | null> => {
+      const edge = this.runningEdge;
+      if (edge && typeof edge.getTencentMeetingWatchPreset === "function") { try { return await edge.getTencentMeetingWatchPreset(); } catch { /* fallback below */ } }
+      const localDir = path.join(os.homedir(), "Documents", "TencentMeeting", "Recordings");
+      return { id: "tencent_meeting_recordings", label: "Tencent Meeting Recordings", localDir, exists: fs.existsSync(localDir) && fs.statSync(localDir).isDirectory(), defaultRemotePrefix: "meetings/tencent-recordings", syncMode: "audio_import", stabilityWindowMs: 3000 };
+    });
+    sh(S.COPY_COMPLIANCE_NOTICE, (loc): T.ComplianceNoticeResult => this.copyComplianceNotice(typeof loc === "string" ? loc : undefined));
     sh(S.GET_COMPANION_CONFIG, () => this.getCompanionConfig());
     sh(S.SET_COMPANION_POLICY, (m, l) => { this.state.companionMode = m === "locked" ? "locked" : "follow_active"; this.state.companionLockedServerId = typeof l === "string" ? l : null; this.saveState(); return this.getCompanionConfig(); });
     sh(S.SYNC_COMPANION, (sid) => this.syncCompanion({ ...(typeof sid === "string" && sid.trim() ? { serverId: sid.trim() } : {}) }));
@@ -999,7 +1025,18 @@ export class FDBaseDesktopApp {
     rm(R.GET_FILE_CACHE_STATS, () => this.getFileCacheStats());
     rm(R.CLEAR_FILE_CACHE, () => this.clearFileCache());
     rm(R.GET_AUDIO_DEVICES, () => this.withEdgeOr(async (e) => (await e.listAudioDevices()).devices, []));
-    rm(R.START_NATIVE_RECORDING, async (srv, i) => { await this.requireRemoteConfirm(srv, "Start Native Audio Recording", "requested starting native microphone/system audio recording."); const st = await this.requireEdge("AUDIO_UNAVAILABLE").startNativeRecording(srv.id, isPlainObj(i) ? (i as T.NativeRecordingStartInput) : {}); if (st?.active) this.isRecordingActive = true; return st; });
+    rm(R.LIST_MEETING_SESSIONS, () => this.withEdgeOr((e) => e.listMeetingSessions(), { sessions: [], autoRecordStarted: false as const }));
+    rm(R.COPY_COMPLIANCE_NOTICE, (_srv, loc): T.ComplianceNoticeResult => this.copyComplianceNotice(typeof loc === "string" ? loc : undefined));
+    rm(R.START_NATIVE_RECORDING, async (srv, i) => {
+      const raw = isPlainObj(i) ? (i as Record<string, unknown>) : {};
+      if (raw["enableCrossMeetingVoiceprint"] === true) throw ipcErr("PERMISSION_DENIED", "voiceprint_hard_locked_false");
+      if (raw["consentMode"] !== undefined && (typeof raw["consentMode"] !== "string" || !VALID_AUDIO_CONSENT_MODES.has(raw["consentMode"] as T.AudioConsentMode))) throw ipcErr("INVALID_INPUT", "invalid_consent_mode");
+      const consentMode = (raw["consentMode"] as T.AudioConsentMode | undefined) ?? "explicit_banner";
+      await this.requireRemoteConfirm(srv, "Start Native Audio Recording", "requested starting native microphone/system audio recording.");
+      const st = await this.requireEdge("AUDIO_UNAVAILABLE").startNativeRecording(srv.id, { ...(raw as T.NativeRecordingStartInput), consentMode, enableCrossMeetingVoiceprint: false });
+      if (st?.active) this.isRecordingActive = true;
+      return st;
+    });
     rm(R.STOP_NATIVE_RECORDING, async () => { const edge = this.requireEdge("AUDIO_UNAVAILABLE"); try { return await edge.stopNativeRecording(); } finally { this.handleRecordingStopped(); } });
     rm(R.LIST_SPOOLED_AUDIO, (srv) => this.withEdgeOr(async (e) => (await e.listSpooledAudio(srv.id)).entries, []));
     rm(R.RETRY_SPOOLED_AUDIO, (srv, id) => this.retrySpooledAudio(srv, String(id)));
@@ -1235,7 +1272,13 @@ export class FDBaseDesktopApp {
     return { ok: true, localPath, fromCache, sizeBytes: fs.statSync(localPath).size };
   }
 
-  private async retrySpooledAudio(srv: T.ServerSummary, rawId: string): Promise<{ ok: boolean; id: string; meeting?: unknown; errorCode?: T.DesktopErrorCode; rawDetail?: string; message?: string }> {
+  private copyComplianceNotice(locale?: string): T.ComplianceNoticeResult {
+    const text = complianceNoticeText(locale || this.electron.app.getLocale?.() || "en");
+    this.electron.clipboard?.writeText?.(text);
+    return { ok: true, text };
+  }
+
+  private async retrySpooledAudio(srv: T.ServerSummary, rawId: string): Promise<{ ok: boolean; id: string; meeting?: unknown; segmentsUploaded?: number; errorCode?: T.DesktopErrorCode; rawDetail?: string; message?: string }> {
     const id = rawId.trim();
     if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return { ok: false, id, errorCode: "INVALID_INPUT" };
     const edge = this.runningEdge;
@@ -1243,14 +1286,17 @@ export class FDBaseDesktopApp {
     try {
       const entry = (await edge.listSpooledAudio(srv.id)).entries.find((e) => e.id === id);
       if (!entry) return { ok: false, id, errorCode: "SERVER_NOT_FOUND", rawDetail: "spooled_audio_not_found" };
-      const spoolRoot = path.resolve(edge.dataDir || path.join(this.userDataDir, "edge"), "recordings", "spool");
+      const recordingsRoot = path.resolve(edge.dataDir || path.join(this.userDataDir, "edge"), "recordings");
+      const spoolRoot = path.resolve(recordingsRoot, "spool"), chunksRoot = path.resolve(recordingsRoot, "chunks");
       const safeSrvDir = path.basename(entry.serverId || srv.id), safeFile = path.basename(entry.filename), audioPath = path.resolve(spoolRoot, safeSrvDir, safeFile);
       if (safeSrvDir !== (entry.serverId || srv.id) || safeSrvDir === "." || safeSrvDir === ".." || safeFile !== entry.filename || !isPathWithinRoot(audioPath, spoolRoot) || !fs.existsSync(audioPath) || !fs.statSync(audioPath).isFile()) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "spooled_audio_missing" };
-      const slug = entry.spaceSlug?.trim() || "personal", title = entry.title?.trim() || safeFile, mime = entry.mimeType || "audio/wav", audioBuf = fs.readFileSync(audioPath);
+      const slug = entry.spaceSlug?.trim() || "personal", title = entry.title?.trim() || safeFile, mime = entry.mimeType || "audio/wav", statSize = fs.statSync(audioPath).size;
+      const consentMode: T.AudioConsentMode = entry.consentMode && VALID_AUDIO_CONSENT_MODES.has(entry.consentMode) ? entry.consentMode : "announced_notice";
+      const retentionPolicy = consentMode === "local_private" ? "burn_24h" : "keep";
       const pFetch = this.partitionFetch(srv.id), { status: mStatus, manifest } = await this.fetchUiManifest(srv), mtg = resolveUiManifestTarget(manifest, "meetings");
       if (mtg.provider === "plugin") {
         const hdrs = { "Content-Type": "application/json", Accept: "application/json", Origin: srv.url, Referer: `${srv.url}/` };
-        const createRes = await pFetch(`${srv.url}/api/v1/ext/routes/workspace-meetings/meetings`, { method: "POST", headers: hdrs, body: JSON.stringify({ space_slug: slug, title, source: "audio_ingest", audio_filename: safeFile, audio_mime_type: mime, audio_size_bytes: audioBuf.byteLength }) });
+        const createRes = await pFetch(`${srv.url}/api/v1/ext/routes/workspace-meetings/meetings`, { method: "POST", headers: hdrs, body: JSON.stringify({ space_slug: slug, title, source: "audio_ingest", consent_ack: true, consent_mode: consentMode, enable_cross_meeting_voiceprint: false, retention_policy: retentionPolicy, audio_filename: safeFile, audio_mime_type: mime, audio_size_bytes: statSize }) });
         if (createRes.url && !isAllowedNavigation(createRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
         if (createRes.status === 404) return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
         if (!createRes.ok) return { ok: false, id, errorCode: `HTTP_${createRes.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${createRes.status}` };
@@ -1274,23 +1320,43 @@ export class FDBaseDesktopApp {
         if (!streamUrl) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "scoped_ticket_missing_stream_url" };
         const uploadUrl = new URL(streamUrl, srv.url).toString();
         if (!isAllowedNavigation(uploadUrl, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
-        const putRes = await pFetch(uploadUrl, { method: "PUT", headers: { "Content-Type": mime, Origin: srv.url, Referer: `${srv.url}/` }, body: new Blob([audioBuf], { type: mime }) });
+        const putRes = await pFetch(uploadUrl, { method: "PUT", headers: { "Content-Type": mime, Origin: srv.url, Referer: `${srv.url}/` }, body: await fs.openAsBlob(audioPath, { type: mime }) });
         if (putRes.url && !isAllowedNavigation(putRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
         if (!putRes.ok) return { ok: false, id, errorCode: `HTTP_${putRes.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${putRes.status}` };
         await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
         return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
       }
       if (mtg.provider === "builtin" || mStatus === 404 || mStatus === 501) {
-        const form = new FormData();
-        form.append("file", new Blob([audioBuf], { type: mime }), safeFile);
-        for (const [k, v] of [["title", title], ["filename", safeFile], ["mime_type", mime], ["source", "audio_ingest"], ["consent_ack", "true"], ["retention_policy", "keep"], ["auto_enhance", "true"], ["async", "true"]] as const) form.append(k, v);
-        const res = await pFetch(`${srv.url}/api/v1/spaces/${encodeURIComponent(slug)}/meetings/transcribe`, { method: "POST", headers: { Origin: srv.url, Referer: `${srv.url}/` }, body: form });
-        if (res.url && !isAllowedNavigation(res.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
-        if (res.status === 404) return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
-        if (!res.ok) return { ok: false, id, errorCode: `HTTP_${res.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${res.status}` };
-        const meeting = await res.json().catch(() => undefined);
+        const endpoint = `${srv.url}/api/v1/spaces/${encodeURIComponent(slug)}/meetings/transcribe`;
+        const postBlob = async (filePath: string, fileName: string, fileMime: string, extra?: Record<string, string>) => {
+          const form = new FormData();
+          form.append("file", await fs.openAsBlob(filePath, { type: fileMime }), fileName);
+          for (const [k, v] of [["title", title], ["filename", fileName], ["mime_type", fileMime], ["source", "audio_ingest"], ["consent_ack", "true"], ["consent_mode", consentMode], ["enable_cross_meeting_voiceprint", "false"], ["retention_policy", retentionPolicy], ["auto_enhance", "true"], ["async", "true"], ...Object.entries(extra ?? {})] as const) form.append(k, v);
+          const res = await pFetch(endpoint, { method: "POST", headers: { Origin: srv.url, Referer: `${srv.url}/` }, body: form });
+          if (res.url && !isAllowedNavigation(res.url, srv.url)) return { ok: false as const, errorCode: "ORIGIN_MISMATCH" as T.DesktopErrorCode };
+          if (res.status === 404) return { ok: false as const, errorCode: "PLUGIN_NOT_INSTALLED" as T.DesktopErrorCode, rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
+          if (!res.ok) return { ok: false as const, errorCode: `HTTP_${res.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${res.status}` };
+          return { ok: true as const, meeting: await res.json().catch(() => undefined) };
+        };
+        if (statSize > this.audioChunkThresholdBytes && typeof edge.chunkSpooledAudio === "function") {
+          const { segments } = await edge.chunkSpooledAudio(srv.id, id);
+          if (!Array.isArray(segments) || segments.length === 0) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "streaming_chunker_empty" };
+          let lastMeeting: unknown;
+          for (const seg of segments) {
+            const segPath = path.resolve(seg.path);
+            if (!isPathWithinRoot(segPath, chunksRoot) || !fs.existsSync(segPath) || !fs.statSync(segPath).isFile()) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "segment_missing" };
+            const r = await postBlob(segPath, path.basename(segPath), seg.mimeType || "audio/flac", { segment_seq: String(seg.segmentSeq), total_segments: String(segments.length), offset_start_ms: String(seg.startMs), offset_end_ms: String(seg.endMs) });
+            if (!r.ok) return { ok: false, id, errorCode: r.errorCode, ...(r.rawDetail ? { rawDetail: r.rawDetail } : {}), ...(r.message ? { message: r.message } : {}) };
+            lastMeeting = r.meeting;
+          }
+          for (const seg of segments) { try { fs.unlinkSync(path.resolve(seg.path)); } catch { /* ignore */ } }
+          await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
+          return { ok: true, id, segmentsUploaded: segments.length, ...(lastMeeting !== undefined ? { meeting: lastMeeting } : {}) };
+        }
+        const single = await postBlob(audioPath, safeFile, mime);
+        if (!single.ok) return { ok: false, id, errorCode: single.errorCode, ...(single.rawDetail ? { rawDetail: single.rawDetail } : {}), ...(single.message ? { message: single.message } : {}) };
         await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
-        return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
+        return { ok: true, id, ...(single.meeting !== undefined ? { meeting: single.meeting } : {}) };
       }
       if (mStatus >= 500 || mStatus === 0) return { ok: false, id, errorCode: (mStatus > 0 ? `HTTP_${mStatus}` : "UPLOAD_FAILED") as T.DesktopErrorCode, rawDetail: mStatus > 0 ? `HTTP ${mStatus}` : "ui_manifest_unreachable" };
       return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
