@@ -1,7 +1,7 @@
 # FDBase Commercial Licensing Guide / FDBase 商业授权说明
 
 > **版权与商标归属主体（Licensor）**：**宁波星核创智科技有限公司**（Ningbo Xinghe Chuangzhi Technology Co., Ltd.）  
-> **适用范围**：`fdbase/fdbase`（服务端与 Web 控制台）、`fdbase/desktop`（桌面客户端与边缘运行时）、`fdbase/mobile`（移动端客户端）  
+> **适用范围**：`fdbase/fdbase`（服务端与 Web 控制台）、`fdbase/desktop`（桌面客户端与边缘运行时）、`fdbase/ios`（iOS 原生客户端）、`fdbase/android`（Android 原生客户端）  
 > **官方授权联系**：`business@fdbase.com` · `https://fdbase.com`
 
 ---
@@ -29,7 +29,8 @@ FDBase 采用与 Dify / FastGPT 同源的 **「改良版 Apache-2.0（FDBase Ope
 | :--- | :--- | :--- |
 | `fdbase/fdbase`（核心服务端与 Web 控制台） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
 | `fdbase/desktop`（桌面客户端与 Rust Edge） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
-| `fdbase/mobile`（Android / iOS 原生端） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
+| `fdbase/ios`（iOS 原生客户端） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
+| `fdbase/android`（Android 原生客户端） | **FDBase Open Source License** | Apache-2.0 + 商业附加条款 |
 | `fdbase/fdbase` 下的 `server/pkg/extsdk`、`sdk/ts`、`sdk/python` | **纯 Apache-2.0** | 生态扩展地基，允许任意开源或闭源商用扩展 |
 | `fdbase/plugins`、`fdbase/templates`、`fdbase/registry` | **纯 Apache-2.0** | 官方基础示例插件、示范模板与静态索引源 |
 | `fdbase/site`（官网与品牌资产） | **All Rights Reserved** | 宁波星核创智科技有限公司保留所有权利 |
@@ -52,7 +53,7 @@ FDBase 采用与 Dify / FastGPT 同源的 **「改良版 Apache-2.0（FDBase Ope
 
 ## English Summary
 
-FDBase (`fdbase/fdbase`, `fdbase/desktop`, and `fdbase/mobile`) is distributed under the **FDBase Open Source License** (Apache License 2.0 with Additional Conditions) by **Ningbo Xinghe Chuangzhi Technology Co., Ltd.**
+FDBase (`fdbase/fdbase`, `fdbase/desktop`, `fdbase/ios`, and `fdbase/android`) is distributed under the **FDBase Open Source License** (Apache License 2.0 with Additional Conditions) by **Ningbo Xinghe Chuangzhi Technology Co., Ltd.**
 
 - **Free to use**: Personal use, single-organization internal enterprise self-hosting (unlimited internal users/Spaces), single-client deployment & consulting services (with official branding preserved), headless API usage without official frontends (single-tenant), and building open-source or proprietary external extensions via the pure **Apache-2.0** SDKs (`server/pkg/extsdk`, `sdk/ts`, `sdk/python`).
 - **Commercial license required**: Removing or altering `FDBase` / `Powered by FDBase` branding in official UIs (white-labeling), operating multi-tenant SaaS or hosted cloud services for multiple independent organizations, or repackaging/reselling FDBase as a competitive platform or OEM appliance.
