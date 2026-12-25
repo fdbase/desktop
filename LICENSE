@@ -1,3 +1,150 @@
+FDBase Open Source License
+Copyright (c) 2026 Ningbo Xinghe Chuangzhi Technology Co., Ltd. (宁波星核创智科技有限公司)
+
+This repository is licensed under the Apache License, Version 2.0, with the
+following additional conditions (the "Additional Conditions"). In the event of
+any conflict between these Additional Conditions and the Apache License 2.0,
+these Additional Conditions shall prevail.
+
+===============================================================================
+ADDITIONAL CONDITIONS (ENGLISH)
+===============================================================================
+
+1. Single-Tenant Limitation
+   Unless explicitly authorized in writing by Ningbo Xinghe Chuangzhi
+   Technology Co., Ltd. ("Licensor"), You may NOT use the Software, or any
+   modified or derivative version thereof, to operate a multi-tenant
+   environment or to provide multi-tenant SaaS, PaaS, or commercial cloud
+   hosting services to multiple independent external organizations or third
+   parties.
+
+   For the purposes of this License, a "Single Tenant" means one independent
+   legal entity or natural person organization (corresponding to a single
+   Organization boundary serving internal members of that entity). Personal
+   use, single-entity internal enterprise deployment (with unlimited internal
+   users, departments, and Spaces), and third-party deployment, customization,
+   or consulting services performed for a single end-customer organization
+   (subject to Condition 2 below) are permitted free of charge.
+
+2. Logo, Branding, and Copyright Notice Protection
+   When using the official user interfaces of FDBase (including the Web
+   frontend under `web/` or its container image, `fdbase/desktop`, and
+   `fdbase/mobile`), You may NOT remove, hide, obscure, or alter the "FDBase"
+   name, logo, "Powered by FDBase" attribution, or copyright notices displayed
+   on sign-in screens, footers, about dialogs, or management consoles, unless
+   You have obtained a written commercial white-label license from Licensor.
+
+   Headless Exemption: If Your usage does not include any official FDBase user
+   interface (for example, consuming `fdbased` solely as a headless backend via
+   OpenAPI 3.1, MCP, or OSDK with Your own independently built frontend), this
+   Condition 2 does not apply, provided You still comply with Conditions 1
+   and 3.
+
+3. No Competitive Platform Repackaging or OEM Resale
+   Unless explicitly authorized in writing by Licensor, You may NOT rebrand or
+   repackage the Software (or any modified/derivative version thereof) as a
+   standalone general-purpose AI foundation, enterprise ontology platform,
+   low-code/application platform, or OEM hardware/software appliance for
+   commercial sale or distribution.
+
+4. Ecosystem SDK & External Extension Exemption
+   Independent external plugins, connectors, industry templates, and standalone
+   headless frontends that strictly integrate through the standalone
+   Apache-2.0-licensed SDKs (`server/pkg/extsdk`, `sdk/ts`, `sdk/python`), the
+   OpenAPI 3.1 contract, or the `.fdbpkg` extension specification are NOT
+   restricted by Conditions 1 through 3 of this License and may be licensed
+   freely (open-source or proprietary commercial) by their respective authors.
+
+5. Contributor Terms
+   By submitting any Contribution (code, documentation, or assets) to this
+   repository, You agree that Licensor reserves the right to adjust the terms
+   of this License (more permissive or more restrictive) in future releases and
+   hereby grant Licensor a perpetual, worldwide, non-exclusive, royalty-free,
+   irrevocable license to use, sublicense, and distribute Your Contribution in
+   open-source editions, proprietary commercial editions, and hosted cloud
+   services.
+
+6. Trademarks
+   This License does not grant permission to use the trade names, trademarks,
+   service marks, or product logos of Licensor ("FDBase" and associated marks),
+   except as required to satisfy Condition 2 and reproduce NOTICE files. See
+   TRADEMARK.md for details.
+
+7. Governing Law, Jurisdiction, and Controlling Language
+   These Additional Conditions shall be governed by and construed in accordance
+   with the laws of the People's Republic of China (excluding conflict-of-law
+   rules). Any dispute arising out of or relating to this License shall be
+   submitted to the exclusive jurisdiction of the competent People's Court at
+   the domicile of Ningbo Xinghe Chuangzhi Technology Co., Ltd. (Ningbo,
+   Zhejiang Province, China). These Additional Conditions are provided in both
+   English and Simplified Chinese; in the event of any discrepancy or conflict,
+   the Simplified Chinese version shall prevail.
+
+For commercial licensing (white-labeling, multi-tenant SaaS, OEM appliances, or
+enterprise support), see COMMERCIAL_LICENSE.md or contact: business@fdbase.com
+
+===============================================================================
+附加商业条款（简体中文 · 具有优先解释效力）
+===============================================================================
+
+本仓库基于 Apache License 2.0 开源协议发布，并附加以下条件（以下简称“附加条款”）。
+若本附加条款与下方 Apache License 2.0 正文存在任何冲突，以本附加条款为准。
+
+1. 单租户限制（Single-Tenant Limitation）
+   未经宁波星核创智科技有限公司（以下简称“许可方”）书面商业授权，您不得使用本软件
+   或其任何修改版、衍生版运行多租户环境，亦不得面向多个独立的外部组织或第三方提供
+   多租户 SaaS、PaaS 或商业云托管服务。
+
+   本协议中，“单租户”明确定义为单一独立的法人实体或自然人组织（对应单一
+   Organization 实例边界，仅服务于该实体内部成员）。个人学习研究、单一企业或组织
+   内部私有化部署自用（不限内部用户数、部门数与空间 Space 数量），以及第三方开发
+   者或实施机构为单一终端客户提供的私有化部署、二次开发、行业定制与技术咨询服务
+   （须遵守下方第 2 条品牌标识保留义务），均永久免费允许。
+
+2. 品牌标识与版权声明保护（反去标与白标限制）
+   在使用 FDBase 官方用户界面（包括但不限于 `web/` 目录前端源码及对应容器镜像、
+   `fdbase/desktop` 桌面客户端与 `fdbase/mobile` 移动客户端）时，未经许可方书面
+   商业白标授权，您不得移除、隐藏、遮挡、弱化或修改登录页、页脚、关于弹窗或管理
+   控制台中的 “FDBase” 名称、Logo、“Powered by FDBase” 标识及版权声明。
+
+   无头模式豁免：若您的使用完全不包含上述任意官方用户界面（例如仅将 `fdbased`
+   作为纯无头后端，通过 OpenAPI 3.1、MCP 或 OSDK 接入您完全自主开发的外部前端），
+   则不受本条前端标识限制，但仍须严格遵守第 1 条与第 3 条。
+
+3. 禁止竞品化包装与 OEM 转售
+   未经许可方书面商业授权，您不得将本软件或其修改版、衍生版更名或重新打包后，作为
+   通用企业 AI 基座、企业数据本体平台、低代码/应用开发平台或 OEM 软硬件一体机产品
+   对外进行商业销售或分发。
+
+4. 生态 SDK 与外部扩展豁免
+   仅通过独立采用纯 Apache License 2.0 协议发布的官方 SDK（`server/pkg/extsdk`、
+   `sdk/ts`、`sdk/python`）、OpenAPI 3.1 接口契约或 `.fdbpkg` 扩展规范开发的独立
+   外部插件、数据源连接器、行业模板与无头独立前端，不受上述第 1 至第 3 条附加商业
+   条款传染或限制，其作者可自由选择开源或闭源商业分发。
+
+5. 贡献者条款
+   向本仓库提交任何代码、文档或资产贡献（Contribution），即视为您同意许可方保留在
+   后续版本中调整本许可协议条款（放宽或收紧）的权利，并授予许可方一项全球范围内、
+   永久、非排他、免费、不可撤销的许可，允许许可方将您的贡献用于本项目的开源版本、
+   闭源商业版本及商业云托管服务。
+
+6. 商标权保留
+   除为履行第 2 条标识保留义务及复制 NOTICE 文件所必需的合理使用外，本协议不授予
+   许可方名下 “FDBase” 及关联图形标识的任何商标使用权。详见 TRADEMARK.md。
+
+7. 适用法律、管辖与效力语言
+   本附加条款的订立、效力、解释与执行均适用中华人民共和国法律（不含冲突规范）。因
+   本协议引起的或与本协议有关的任何争议，均提交至宁波星核创智科技有限公司所在地
+   （中华人民共和国浙江省宁波市）有管辖权的人民法院专属管辖。本附加条款同时提供
+   英文与简体中文版本；如两种语言文本在理解或执行上存在不一致，以简体中文版本为准。
+
+如需商业授权（去标白标、多租户 SaaS/云托管、OEM 一体机或企业级支持），请参阅
+COMMERCIAL_LICENSE.md 或联系：business@fdbase.com
+
+===============================================================================
+APACHE LICENSE, VERSION 2.0
+===============================================================================
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -175,27 +322,7 @@
 
    END OF TERMS AND CONDITIONS
 
-   APPENDIX: How to apply the Apache License to your work.
+   Copyright 2026 Ningbo Xinghe Chuangzhi Technology Co., Ltd. (宁波星核创智科技有限公司)
 
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
+   Licensed under the FDBase Open Source License (Apache License, Version 2.0
+   with Additional Conditions). See LICENSE and COMMERCIAL_LICENSE.md.

@@ -3,7 +3,7 @@
 # NEVER bundle database servers, Docker runtimes, or plaintext credentials.
 appId: com.fdbase.desktop
 productName: FDBase
-copyright: Copyright © FDBase Contributors (Apache-2.0)
+copyright: Copyright © 2026 Ningbo Xinghe Chuangzhi Technology Co., Ltd.
 
 directories:
   output: release
@@ -89,7 +89,7 @@ win:
   verifyUpdateCodeSignature: true
   signtoolOptions:
     publisherName:
-      - FDBase Contributors
+      - Ningbo Xinghe Chuangzhi Technology Co., Ltd.
   signExts:
     - ".exe"
     - ".dll"

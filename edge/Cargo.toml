@@ -11,10 +11,10 @@ members = [
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-license = "Apache-2.0"
+license-file = "../LICENSE"
 repository = "https://github.com/fdbase/desktop"
 homepage = "https://fdbase.com"
-authors = ["FDBase Contributors"]
+authors = ["Ningbo Xinghe Chuangzhi Technology Co., Ltd."]
 
 [workspace.dependencies]
 # Async runtime & utilities
