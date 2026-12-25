@@ -128,6 +128,7 @@ export function createPrefsController(deps) {
   let searchMatches = [];
   let searchSelectedIdx = 0;
   let highlightTimer = null;
+  const renderSeq = { servers: 0, capabilities: 0, engines: 0, companion: 0, general: 0 };
 
   function isMacPlatform() {
     const info = getAppInfo();
@@ -361,17 +362,18 @@ export function createPrefsController(deps) {
   async function renderPrefsServersPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-servers");
-    if (!panel) return;
-    panel.textContent = "";
-    if (!shellApi) return;
-
-    const addBtn = el("button", { type: "button", className: "compact primary", onClick: () => void initLauncherView() }, createSvgIcon("plus", "sm"), t.connectWorkspace);
-    panel.appendChild(createPaneHeader(t.paneServersTitle, "", addBtn));
+    if (!panel || !shellApi) return;
+    const seq = ++renderSeq.servers;
 
     const [servers, active] = await Promise.all([
       shellApi.listServers().catch(() => []),
       shellApi.getActiveServer().catch(() => null),
     ]);
+    if (seq !== renderSeq.servers) return;
+
+    panel.textContent = "";
+    const addBtn = el("button", { type: "button", className: "compact primary", onClick: () => void initLauncherView() }, createSvgIcon("plus", "sm"), t.connectWorkspace);
+    panel.appendChild(createPaneHeader(t.paneServersTitle, "", addBtn));
     setSavedServers(servers);
     setActiveServerId(active && active.id ? active.id : null);
     updateTopbar();
@@ -639,16 +641,17 @@ export function createPrefsController(deps) {
   async function renderPrefsCapabilitiesPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-capabilities");
-    if (!panel) return;
-    panel.textContent = "";
-    if (!shellApi) return;
+    if (!panel || !shellApi) return;
+    const seq = ++renderSeq.capabilities;
 
-    panel.appendChild(createPaneHeader(t.paneCapTitle, ""));
     const [servers, active] = await Promise.all([
       shellApi.listServers().catch(() => []),
       shellApi.getActiveServer().catch(() => null),
     ]);
+    if (seq !== renderSeq.capabilities) return;
     if (servers.length === 0) {
+      panel.textContent = "";
+      panel.appendChild(createPaneHeader(t.paneCapTitle, ""));
       panel.appendChild(el("div", { className: "settings-group" }, el("div", { className: "empty-inline", text: t.noServers })));
       return;
     }
@@ -657,6 +660,14 @@ export function createPrefsController(deps) {
       selectedCapServerId = (active && active.id) || servers[0].id;
     }
 
+    const [cfg, watchFolders] = await Promise.all([
+      shellApi.getServerCapabilities(selectedCapServerId).catch(() => null),
+      typeof shellApi.listWatchFolders === "function" ? shellApi.listWatchFolders(selectedCapServerId).catch(() => []) : Promise.resolve(null),
+    ]);
+    if (seq !== renderSeq.capabilities) return;
+
+    panel.textContent = "";
+    panel.appendChild(createPaneHeader(t.paneCapTitle, ""));
     const srvSelect = /** @type {HTMLSelectElement} */ (el("select"));
     srvSelect.style.maxWidth = "320px";
     for (const srv of servers) {
@@ -670,8 +681,6 @@ export function createPrefsController(deps) {
       void renderPrefsCapabilitiesPanel();
     });
     panel.appendChild(el("div", { className: "settings-group" }, el("div", { className: "settings-row" }, el("span", { className: "row-label", text: t.targetServer }), srvSelect)));
-
-    const cfg = await shellApi.getServerCapabilities(selectedCapServerId).catch(() => null);
     if (!cfg) return;
 
     if (cfg.computeError === "NODE_UNBOUND" || cfg.computeError === "INSECURE_ORIGIN" || cfg.secureOrigin === false) {
@@ -853,7 +862,6 @@ export function createPrefsController(deps) {
         );
       }
 
-      const watchFolders = await shellApi.listWatchFolders(selectedCapServerId).catch(() => []);
       if (!Array.isArray(watchFolders) || watchFolders.length === 0) {
         wfGrp.appendChild(el("div", { className: "empty-inline", text: t.noWatchFolders }));
       } else {
@@ -930,10 +938,13 @@ export function createPrefsController(deps) {
   async function renderPrefsEnginesPanel(forceScan) {
     const t = tr();
     const panel = document.getElementById("prefs-panel-engines");
-    if (!panel) return;
-    panel.textContent = "";
-    if (!shellApi) return;
+    if (!panel || !shellApi) return;
+    const seq = ++renderSeq.engines;
 
+    const discovery = await shellApi.discoverLocalIntelligence(forceScan ? { force: true } : undefined).catch(() => null);
+    if (seq !== renderSeq.engines) return;
+
+    panel.textContent = "";
     const rescanBtn = el("button", {
       type: "button",
       className: "compact",
@@ -944,8 +955,6 @@ export function createPrefsController(deps) {
       },
     }, createSvgIcon("refresh", "sm"), t.rescan);
     panel.appendChild(createPaneHeader(t.paneEnginesTitle, "", rescanBtn));
-
-    const discovery = await shellApi.discoverLocalIntelligence(forceScan ? { force: true } : undefined).catch(() => null);
     panel.appendChild(
       el("div", { className: "group-title" }, el("span", { text: t.detectedHarnesses }), discovery && discovery.discovered_at ? el("span", { className: "section-hint tabular", text: `${t.lastScanned}: ${formatDateShort(discovery.discovered_at)}` }) : null),
     );
@@ -1015,16 +1024,18 @@ export function createPrefsController(deps) {
   async function renderPrefsCompanionPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-companion");
-    if (!panel) return;
-    panel.textContent = "";
-    if (!shellApi) return;
+    if (!panel || !shellApi) return;
+    const seq = ++renderSeq.companion;
 
-    panel.appendChild(createPaneHeader(t.paneCompanionTitle, ""));
     const [servers, active, companionCfg] = await Promise.all([
       shellApi.listServers().catch(() => []),
       shellApi.getActiveServer().catch(() => null),
       shellApi.getCompanionConfig().catch(() => null),
     ]);
+    if (seq !== renderSeq.companion) return;
+
+    panel.textContent = "";
+    panel.appendChild(createPaneHeader(t.paneCompanionTitle, ""));
     if (!companionCfg) return;
 
     if (companionCfg.status && companionCfg.status.fdbaseBinaryFound === false) {
@@ -1151,20 +1162,23 @@ export function createPrefsController(deps) {
   async function renderPrefsGeneralPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-general");
-    if (!panel) return;
-    panel.textContent = "";
-    if (!shellApi) return;
+    if (!panel || !shellApi) return;
+    const seq = ++renderSeq.general;
 
-    panel.appendChild(createPaneHeader(t.paneGeneralTitle, ""));
-
-    const [prefs, appInfo, activeSrv, computeSummary, cacheStats, diagSnap] = await Promise.all([
+    const hasUpdater = typeof shellApi.getUpdateState === "function";
+    const [prefs, appInfo, activeSrv, computeSummary, cacheStats, diagSnap, updState] = await Promise.all([
       shellApi.getAppPreferences().catch(() => ({ launchAtLogin: false, minimizeToTray: true, themeSource: "system", showTopChrome: true })),
       shellApi.getAppInfo().catch(() => null),
       shellApi.getActiveServer().catch(() => null),
       typeof shellApi.getServersComputeSummary === "function" ? shellApi.getServersComputeSummary().catch(() => []) : Promise.resolve([]),
       typeof shellApi.getFileCacheStats === "function" ? shellApi.getFileCacheStats().catch(() => null) : Promise.resolve(null),
       typeof shellApi.getDiagnostics === "function" ? shellApi.getDiagnostics().catch(() => null) : Promise.resolve(null),
+      hasUpdater ? shellApi.getUpdateState().catch(() => getUpdateState()) : Promise.resolve(null),
     ]);
+    if (seq !== renderSeq.general) return;
+
+    panel.textContent = "";
+    panel.appendChild(createPaneHeader(t.paneGeneralTitle, ""));
     if (appInfo) setAppInfo(appInfo);
     const resolvedAppInfo = appInfo || getAppInfo();
     if (prefs.themeSource) applyTheme(prefs.themeSource);
@@ -1172,21 +1186,31 @@ export function createPrefsController(deps) {
     // 1. Appearance & Language (Tactile Miniature Theme Cards)
     panel.appendChild(el("div", { className: "group-title", text: t.sectionAppearance }));
     const appGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-appearance" } });
-    const currentTheme = prefs.themeSource || getThemeSource();
+    let activeThemeVal = prefs.themeSource || getThemeSource();
     const themeOptions = [
       { value: "system", label: t.themeSystem },
       { value: "light", label: t.themeLight },
       { value: "dark", label: t.themeDark },
     ];
     const themeGrid = el("div", { className: "theme-cards-grid", attrs: { role: "radiogroup", "aria-label": t.themeLabel } });
-    const selectTheme = async (nextTheme, cardBtn) => {
-      if (cardBtn.getAttribute("aria-checked") === "true") return;
-      for (const c of themeGrid.querySelectorAll(".theme-card")) c.setAttribute("aria-checked", String(c === cardBtn));
+    const syncThemeCards = (val) => {
+      for (const c of themeGrid.querySelectorAll(".theme-card")) {
+        c.setAttribute("aria-checked", String(c.getAttribute("data-theme-value") === val));
+      }
+    };
+    const selectTheme = async (nextTheme) => {
+      if (nextTheme === activeThemeVal) return;
+      const prevTheme = activeThemeVal;
+      activeThemeVal = nextTheme;
+      syncThemeCards(nextTheme);
       applyTheme(nextTheme);
       try {
         await shellApi.setAppPreferences({ themeSource: nextTheme });
         showToast(tr().saved, { kind: "ok" });
       } catch (err) {
+        activeThemeVal = prevTheme;
+        syncThemeCards(prevTheme);
+        applyTheme(prevTheme);
         showToast(humanizeError(err), { kind: "err" });
       }
     };
@@ -1196,8 +1220,8 @@ export function createPrefsController(deps) {
         {
           type: "button",
           className: "theme-card",
-          attrs: { role: "radio", "aria-checked": String(currentTheme === opt.value), "data-theme-value": opt.value },
-          onClick: () => void selectTheme(opt.value, card),
+          attrs: { role: "radio", "aria-checked": String(activeThemeVal === opt.value), "data-theme-value": opt.value },
+          onClick: () => void selectTheme(opt.value),
         },
         buildThemePreview(opt.value),
         el("div", { className: "theme-card-foot" }, el("span", { className: "theme-card-label", text: opt.label }), el("span", { className: "theme-card-check", attrs: { "aria-hidden": "true" } }, createSvgIcon("check", "sm"))),
@@ -1212,7 +1236,7 @@ export function createPrefsController(deps) {
           const targetCard = themeGrid.querySelectorAll(".theme-card")[nextIdx];
           if (targetCard) {
             focusElement(targetCard);
-            void selectTheme(themeOptions[nextIdx].value, targetCard);
+            void selectTheme(themeOptions[nextIdx].value);
           }
         }
       });
@@ -1250,8 +1274,8 @@ export function createPrefsController(deps) {
 
     notifGrp.appendChild(
       createSettingsToggleRow(t.notifEnableTitle, t.notifEnableDesc, notifEnabled, async (nextVal) => {
-        notifChildren.classList.toggle("hidden", !nextVal);
         await shellApi.setAppPreferences({ notificationsEnabled: nextVal });
+        notifChildren.classList.toggle("hidden", !nextVal);
         showToast(tr().saved, { kind: "ok" });
       }, showToast).row,
     );
@@ -1285,7 +1309,7 @@ export function createPrefsController(deps) {
     panel.appendChild(notifGrp);
 
     // 4. Desktop Updates (Single Authoritative Version Display)
-    if (typeof shellApi.getUpdateState === "function") {
+    if (hasUpdater) {
       panel.appendChild(el("div", { className: "group-title", text: t.sectionUpdates }));
       const updGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-updates" } });
       for (const [title, desc, checked, key] of [
@@ -1300,7 +1324,7 @@ export function createPrefsController(deps) {
         }, showToast).row);
       }
 
-      setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
+      if (updState) setUpdateState(updState);
       const updSub = el("div", { className: "row-sub tabular" });
       updateStatusSubEl = updSub;
       const updBtn = el("button", {

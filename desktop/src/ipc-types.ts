@@ -123,7 +123,7 @@ export interface ChromeStateIPC {
   readonly canGoBack: boolean; readonly canGoForward: boolean; readonly isLoading: boolean; readonly computeEnabled: boolean; readonly wsState: WsStateKind;
   readonly activeSlots: number; readonly themeSource: ThemeSourcePreference; readonly shouldUseDarkColors: boolean; readonly locale: string; readonly platform: string;
 }
-export interface ShellRouteEventIPC { readonly path: ShellRoutePath; readonly tab?: string; }
+export interface ShellRouteEventIPC { readonly path: ShellRoutePath; readonly tab?: string; readonly toggle?: boolean; }
 export interface PendingPairState { readonly origin: string; readonly code?: string; readonly fingerprint?: string; readonly receivedAt: string; }
 export interface OfflineShellState { readonly serverId: string | null; readonly serverName: string; readonly serverUrl: string; readonly errorCode?: number; readonly errorDescription?: string; readonly failedAt: string; }
 export interface NotifyNativeInput { readonly title: string; readonly body: string; readonly routePath?: string; readonly tag?: string; readonly force?: boolean; }

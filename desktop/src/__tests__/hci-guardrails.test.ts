@@ -295,6 +295,9 @@ test("HCI guardrail: Preferences v1.3 shell enforces seamless sidebar, 660px wid
   assert.ok(css.includes(".theme-cards-grid") && css.includes(".theme-preview-window"), "launcher.css must define pure-CSS miniature theme preview cards");
   assert.ok(css.includes(".health-strip") && css.includes(".shortcut-list"), "launcher.css must define calm health strip and borderless shortcut list");
   assert.equal(css.includes(".shortcut-grid"), false, "launcher.css must replace heavy bordered .shortcut-grid with borderless .shortcut-list");
+  assert.ok(css.includes(".settings-row.pref-section-highlight"), "launcher.css must provide inset highlight for rows inside overflow:hidden groups");
+  assert.ok(css.includes('.theme-card[aria-checked="true"]:focus-visible'), "selected theme card must preserve :focus-visible ring (P1-11)");
+  assert.equal(/max-width:\s*760px[\s\S]*body\.platform-nonmac\s+\.prefs-sidebar\s*\{\s*padding-top:\s*10px/.test(css), false, "narrow non-mac sidebar must clear fixed 46px topbar");
   assert.ok(tokensCss.includes('[data-theme="light"]'), "tone-tokens.css must scope [data-theme=\"light\"] tokens for miniature theme cards");
   assert.ok(overrideCss.includes('[data-theme="light"]'), "tone-theme-override.css must scope [data-theme=\"light\"] accent tokens");
 });

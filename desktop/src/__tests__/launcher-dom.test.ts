@@ -814,12 +814,18 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     offlineMode: false,
   };
   let fileCacheState = { fileCount: 3, totalBytes: 2048, maxBytes: 1024 * 1024, cacheDir: "/tmp/cache" };
+  let failNextSetPrefs = false;
+  let routeCb: ((r: { path: string; tab?: string; toggle?: boolean }) => void) | null = null;
   const calls: Array<{ fn: string; args: unknown[] }> = [];
 
   const shellApi = {
     getAppPreferences: async () => ({ ...prefsState }),
     setAppPreferences: async (patch: Record<string, any>) => {
       calls.push({ fn: "setAppPreferences", args: [patch] });
+      if (failNextSetPrefs) {
+        failNextSetPrefs = false;
+        throw new Error("[EDGE_UNAVAILABLE] simulated write failure");
+      }
       prefsState = { ...prefsState, ...patch };
       return { ...prefsState };
     },
@@ -873,7 +879,7 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     getDiagnostics: async () => ({ generatedAt: "2026-12-25T00:00:00Z", appVersion: "0.3.0", sidecarVersion: "0.3.0", recentEvents: [] }),
     exportDiagnostics: async () => ({ canceled: false, path: "/tmp/diag.json" }),
     openDataDir: async () => true,
-    onShellRoute: () => () => {},
+    onShellRoute: (cb: any) => { routeCb = cb; return () => {}; },
     onUpdateState: () => () => {},
   };
 
@@ -908,10 +914,13 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     assert.equal(serversPanel.querySelector("img"), null, "Workspace alias XSS must stay inert");
     assert.ok(serversPanel.textContent.includes(xssAlias));
 
-    // Expand-to-edit toggle opens L1 editor for srv-1; alias change persists; Esc collapses editor without exiting Settings
+    // Expand-to-edit toggle opens L1 editor for srv-1; overlapping rapid clicks must not duplicate DOM; Esc collapses editor
     const editBtn = serversPanel.querySelector('.workspace-edit-btn[data-edit-server="srv-1"]')!;
     editBtn.click();
+    editBtn.click();
+    editBtn.click();
     await waitUntil(() => serversPanel.querySelectorAll(".workspace-editor").length === 1);
+    assert.equal(serversPanel.querySelectorAll(".workspace-row").length, 2, "Overlapping async server renders must never duplicate rows");
     const aliasInput = serversPanel.querySelector("input")!;
     aliasInput.value = "Primary HQ";
     aliasInput.dispatchEvent({ type: "change" });
@@ -961,11 +970,25 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     assert.equal(doc.documentElement.getAttribute("data-theme"), "dark");
     assert.equal(darkCard.getAttribute("aria-checked"), "true");
 
-    // 4. Notification master-switch progressive disclosure collapses 5 child toggles when OFF
+    // Theme card IPC failure rolls back aria-checked and data-theme cleanly
+    const lightCard = generalPanel.querySelector('.theme-card[data-theme-value="light"]')!;
+    failNextSetPrefs = true;
+    lightCard.click();
+    await waitUntil(() => !failNextSetPrefs && darkCard.getAttribute("aria-checked") === "true");
+    assert.equal(doc.documentElement.getAttribute("data-theme"), "dark", "Failed theme IPC must roll back data-theme");
+    assert.equal(lightCard.getAttribute("aria-checked"), "false", "Failed theme IPC must roll back aria-checked");
+
+    // 4. Notification master-switch progressive disclosure collapses 5 child toggles when OFF & rolls back on IPC failure
     const notifSection = generalPanel.querySelector('.pref-section[data-pref-section="section-notifications"]')!;
     const notifChildren = notifSection.querySelector(".notif-children")!;
     assert.equal(notifChildren.classList.contains("hidden"), false, "Notification children start visible when enabled");
     const masterNotifSwitch = notifSection.querySelector(".tone-switch")!;
+    failNextSetPrefs = true;
+    masterNotifSwitch.click();
+    await waitUntil(() => !failNextSetPrefs && !masterNotifSwitch.disabled);
+    assert.equal(masterNotifSwitch.getAttribute("aria-checked"), "true", "Failed notification toggle must roll back switch");
+    assert.equal(notifChildren.classList.contains("hidden"), false, "Failed notification toggle must keep child rows in sync");
+
     masterNotifSwitch.click();
     await waitUntil(() => notifChildren.classList.contains("hidden") && !masterNotifSwitch.disabled);
     masterNotifSwitch.click();
@@ -1007,13 +1030,23 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     await waitUntil(() => capPanel.querySelector(".watch-folder-toggle-btn") !== null && capPanel.querySelector(".watch-folder-drawer") === null);
     assert.equal(calls.filter((c) => c.fn === "returnToServer").length, 0);
 
-    // 8. Final Esc & Cmd+, toggle exit cleanly to active workspace
+    // 8. Final Esc, renderer Cmd+, and native macOS menu shell-route toggle exit cleanly to active workspace
     calls.length = 0;
     doc.dispatchEvent({ type: "keydown", key: "Escape" });
     await waitUntil(() => calls.some((c) => c.fn === "returnToServer"));
 
     calls.length = 0;
     doc.dispatchEvent({ type: "keydown", key: ",", metaKey: true });
+    await waitUntil(() => calls.some((c) => c.fn === "returnToServer"));
+
+    // Native macOS menu Cmd+, with toggle:true toggles Preferences closed; without toggle (from server view) stays open
+    calls.length = 0;
+    (routeCb as ((r: { path: string; tab?: string; toggle?: boolean }) => void) | null)?.({ path: "/preferences" });
+    await waitUntil(() => !viewPrefs.classList.contains("hidden"));
+    assert.equal(calls.filter((c) => c.fn === "returnToServer").length, 0, "Non-toggle /preferences route must open/stay in Preferences");
+
+    calls.length = 0;
+    (routeCb as ((r: { path: string; tab?: string; toggle?: boolean }) => void) | null)?.({ path: "/preferences", toggle: true });
     await waitUntil(() => calls.some((c) => c.fn === "returnToServer"));
     await new Promise((r) => setTimeout(r, 25));
   } finally {

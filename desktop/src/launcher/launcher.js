@@ -2135,7 +2135,10 @@ if (shellApi && typeof shellApi.onShellRoute === "function") {
     if (!route || typeof route.path !== "string") return;
     if (route.path.includes("confirm-pair")) void initPairView();
     else if (route.path.includes("offline")) void initOfflineView();
-    else if (route.path.includes("preferences")) void prefsCtrl.initPreferencesView(route.tab);
+    else if (route.path.includes("preferences")) {
+      if (route.toggle && currentView === "preferences" && !route.tab) void exitPreferencesView();
+      else void prefsCtrl.initPreferencesView(route.tab);
+    }
     else void initLauncherView();
   });
 }
