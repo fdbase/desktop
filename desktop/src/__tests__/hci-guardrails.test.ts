@@ -477,4 +477,12 @@ test("HCI guardrail: main/oidc/preload IPC uses structured errorCode & zero hard
     else (globalThis as Record<string, unknown>).window = prevWindow;
     if (prevNavigator !== undefined) Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
   }
+
+  const css = readLauncher("launcher.css");
+  assert.ok(css.includes(".workspace-editor .segmented"), "Workspace editor segmented control must define crisp card contrast on subtle drawer");
+  assert.ok(css.includes(".trust-option") && css.includes("border: 1px solid var(--tone-border)"), "Unselected trust option card must keep a visible hairline border");
+  assert.ok(css.includes('.trust-option[aria-pressed="true"]:focus-visible'), "Selected trust option card must preserve --tone-shadow-focus ring (P1-11)");
+
+  const afterPack = fs.readFileSync(path.join(desktopRoot, "scripts/after-pack.mjs"), "utf8");
+  assert.ok(afterPack.includes('identity !== "-"'), "after-pack.mjs must route ad-hoc '-' identity to ad-hoc codesign without hardened runtime");
 });

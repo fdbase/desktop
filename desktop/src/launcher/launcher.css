@@ -2617,6 +2617,16 @@ body.platform-nonmac .prefs-sidebar {
   animation: pref-drawer-enter 200ms var(--spring-snappy) both;
 }
 
+.workspace-editor .segmented {
+  background: var(--tone-bg-card);
+  border-color: var(--tone-border);
+}
+
+.workspace-editor .seg-btn[aria-pressed="true"] {
+  background: var(--tone-bg-subtle);
+  border-color: var(--tone-border-strong);
+}
+
 .workspace-editor-foot {
   display: flex;
   align-items: center;
@@ -2975,9 +2985,9 @@ body.platform-nonmac .prefs-sidebar {
 .trust-option {
   height: auto;
   padding: 12px 14px;
-  border: 1px solid transparent;
+  border: 1px solid var(--tone-border);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--tone-bg-card);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2985,12 +2995,24 @@ body.platform-nonmac .prefs-sidebar {
   gap: 3px;
   text-align: left;
   white-space: normal;
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
+}
+
+.trust-option:hover:not(:disabled) {
+  border-color: var(--tone-border-strong);
+  background: var(--tone-bg-hover);
 }
 
 .trust-option[aria-pressed="true"] {
   border-color: var(--primary);
-  background: var(--surface-card);
-  box-shadow: var(--shadow-xs);
+  background: var(--tone-bg-card);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+.trust-option:focus-visible,
+.trust-option[aria-pressed="true"]:focus-visible {
+  box-shadow: var(--tone-shadow-focus);
 }
 
 .trust-option-title {

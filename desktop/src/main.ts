@@ -525,7 +525,8 @@ export class FDBaseDesktopApp {
     try {
       const c = classifyFDBDeepLink(rawUrl);
       if (c.kind === "pair") {
-        this.pendingPair = { origin: c.pair.origin, ...(c.pair.code ? { code: c.pair.code } : {}), ...(c.pair.fingerprint ? { fingerprint: c.pair.fingerprint } : {}), receivedAt: new Date().toISOString() };
+        const pairBase: T.PendingPairState = { origin: c.pair.origin, ...(c.pair.code ? { code: c.pair.code } : {}), ...(c.pair.fingerprint ? { fingerprint: c.pair.fingerprint } : {}), receivedAt: new Date().toISOString() };
+        this.pendingPair = c.pair.code ? { ...pairBase, ...(await this.previewPairCode(c.pair.origin, c.pair.code)) } : pairBase;
         this.showMainWindow(); this.openShellRoute("/confirm-pair"); return null;
       }
       if (c.kind === "auth-callback") { await this.oidcManager.handleDeepLinkCallback(c.authCallback.origin, c.authCallback.code); return null; }
@@ -665,7 +666,7 @@ export class FDBaseDesktopApp {
     sr(R.UPDATE_INSTALL, async (caller) => caller !== "shell" && !(await this.confirmRemoteAction("Install FDBase Update", `${this.serverTitle(caller)} requested installing the downloaded desktop update.`)) ? { ok: false, reason: "USER_CANCELLED" } : this.installDownloadedUpdate());
 
     sh(S.LIST_SERVERS, () => [...this.state.servers]);
-    sh(S.ADD_SERVER, (i) => this.addServer(i as T.AddServerInput));
+    sh(S.ADD_SERVER, async (i) => { const inp = i as T.AddServerInput; const srv = await this.addServer(inp); if (inp?.setActive) await this.activateServerView(srv); return srv; });
     sh(S.UPDATE_SERVER, (id, p) => this.updateServer(reqCleanStr(id, 128, "serverId"), p as T.UpdateServerInput));
     sh(S.REMOVE_SERVER, (id) => this.removeServer(reqCleanStr(id, 128, "serverId")));
     sh(S.SWITCH_SERVER, (id) => this.switchServer(reqCleanStr(id, 128, "serverId")));
@@ -674,7 +675,7 @@ export class FDBaseDesktopApp {
     sh(S.RETURN_TO_SERVER, () => this.activateActiveServer());
     sh(S.GET_PENDING_PAIR, () => this.pendingPair);
     sh(S.OPEN_PAIR_LINK, async (u) => { await this.handleDeepLink(reqCleanStr(u, 2048, "rawFdbUrl")); return true; });
-    sh(S.CONFIRM_PAIR, async () => { const p = this.pendingPair; if (!p) return null; this.pendingPair = null; const existing = this.state.servers.find((s) => s.url === p.origin); const srv = await this.addServer({ ...(existing ? { id: existing.id } : {}), name: existing?.name || new URL(p.origin).host, url: p.origin, ...(p.fingerprint ? { pinnedCertSpkiSha256: p.fingerprint } : {}), setActive: true }); await this.activateServerView(srv); return srv; });
+    sh(S.CONFIRM_PAIR, async () => this.confirmPendingPair());
     sh(S.CANCEL_PAIR, () => { this.pendingPair = null; return true; });
     sh(S.GET_OFFLINE_STATE, () => this.offlineState);
     sh(S.RETRY_ACTIVE_SERVER, () => this.activateActiveServer());
@@ -839,7 +840,7 @@ export class FDBaseDesktopApp {
     }
     this.state.servers = [...this.state.servers.filter((s) => s.id !== id), srv];
     if (input.setActive || !this.state.activeServerId) this.state.activeServerId = id;
-    this.saveState(); this.trayController.update(this.buildTrayState()); return srv;
+    this.saveState(); this.attachPartitionTlsPinning(srv); this.trayController.update(this.buildTrayState()); return srv;
   }
 
   async updateServer(serverId: string, patch: T.UpdateServerInput): Promise<T.ServerSummary> {
@@ -871,6 +872,48 @@ export class FDBaseDesktopApp {
     await part?.clearStorageData?.().catch(() => {});
     if (this.edgeSupervisor?.isRunning) await this.edgeSupervisor.deleteServer(serverId).catch(() => {});
     this.trayController.update(this.buildTrayState()); return this.state.servers.length < before;
+  }
+
+  private async previewPairCode(origin: string, code: string): Promise<{ preview?: T.PendingPairPreview; previewError?: T.DesktopErrorCode }> {
+    try {
+      const res = await this.fetchFn(`${origin}/api/v1/auth/pair-codes/preview`, { method: "POST", redirect: "error", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ code }), signal: AbortSignal.timeout(5_000) });
+      if (res.url && !isAllowedNavigation(res.url, origin)) return { previewError: "ORIGIN_MISMATCH" };
+      if (!res.ok) return { previewError: `HTTP_${res.status}` as T.DesktopErrorCode };
+      const b = (await res.json().catch(() => ({}))) as { org_name?: string; username?: string; display_name?: string; origin?: string; expires_at?: string };
+      return { preview: { ...(b.org_name ? { orgName: b.org_name } : {}), ...(b.username ? { username: b.username } : {}), ...(b.display_name ? { displayName: b.display_name } : {}), ...(b.origin ? { origin: b.origin } : {}), ...(b.expires_at ? { expiresAt: b.expires_at } : {}) } };
+    } catch { return { previewError: "SERVER_UNREACHABLE" }; }
+  }
+
+  private async confirmPendingPair(): Promise<T.ServerSummary | null> {
+    const p = this.pendingPair;
+    if (!p) return null;
+    const existing = this.state.servers.find((s) => s.url === p.origin);
+    const srv = await this.addServer({
+      ...(existing ? { id: existing.id } : {}),
+      name: existing?.name || p.preview?.orgName || new URL(p.origin).host,
+      url: p.origin,
+      ...(p.preview?.orgName ? { brandName: p.preview.orgName } : {}),
+      ...(p.fingerprint ? { pinnedCertSpkiSha256: p.fingerprint } : {}),
+      setActive: true,
+    });
+    if (p.code && (p.preview || p.fingerprint || p.previewError !== "SERVER_UNREACHABLE")) {
+      const res = await this.partitionFetch(srv.id)(`${srv.url}/api/v1/auth/pair-codes/redeem`, {
+        method: "POST", redirect: "error",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Origin: srv.url },
+        body: JSON.stringify({ code: p.code, device_name: os.hostname(), device_id: this.state.deviceId }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.url && !isAllowedNavigation(res.url, srv.url)) throw ipcErr("ORIGIN_MISMATCH", "pair_redeem_redirect");
+      if (!res.ok) throw ipcErr(`HTTP_${res.status}` as T.DesktopErrorCode, `pair_redeem_http_${res.status}`);
+      const data = (await res.json().catch(() => ({}))) as { desktop_token?: string };
+      if (data.desktop_token) {
+        if (this.edgeSupervisor?.isRunning) await this.syncServerToEdge(this.edgeSupervisor, { ...srv, hasToken: true }, data.desktop_token).catch(() => {});
+        await this.exchangeWebSessionTicket(srv.id, data.desktop_token).catch(() => false);
+      }
+    }
+    this.pendingPair = null;
+    await this.activateServerView(srv);
+    return srv;
   }
 
   async switchServer(serverId: string): Promise<T.ServerSummary> {
