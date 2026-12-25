@@ -1553,7 +1553,10 @@ mod tests {
             "github_pat", "11ABCDEFG0123456789_abcdefghijklmnop"
         );
         let aiza_tok = format!("{}{}", "AIza", "SyDaGmW1234567890abcdefghijklmnop");
-        let xox_tok = format!("{}-123456789012-987654321098-AbCdEfGhIjKlMnOpQrStUvWx", "xoxb");
+        let xox_tok = format!(
+            "{}-123456789012-987654321098-AbCdEfGhIjKlMnOpQrStUvWx",
+            "xoxb"
+        );
         let bearer_basic = "Authorization: Bearer my_ultra_secret_bearer_token_12345 and Basic dXNlcjpwYXNzd29yZA==";
         let argon_hash =
             "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
