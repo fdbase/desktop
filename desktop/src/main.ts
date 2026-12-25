@@ -5,6 +5,7 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1135,16 +1136,40 @@ export class FDBaseDesktopApp {
   }
 }
 
-export async function bootstrapElectronMain(): Promise<FDBaseDesktopApp | null> {
-  const proc = process as NodeJS.Process & { type?: string };
-  if (typeof process === "undefined" || !(process.versions && "electron" in process.versions) || proc.type !== "browser") return null;
-  const [{ default: log }, { default: electronUpdater }, electron] = await Promise.all([import("electron-log/main.js"), import("electron-updater"), import("electron")]);
-  log.initialize();
-  electron.app.setName("FDBase");
-  electron.protocol.registerSchemesAsPrivileged([{ scheme: SHELL_APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
-  const app = new FDBaseDesktopApp(electron as unknown as ElectronRuntimeLike, { logger: log, autoUpdater: electronUpdater.autoUpdater as AutoUpdaterLike });
-  app.start();
-  return app;
+export const SHELL_PRIVILEGED_SCHEME = {
+  scheme: SHELL_APP_SCHEME,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+} as const;
+
+export interface BootstrapElectronDeps {
+  readonly isElectronMain?: () => boolean;
+  readonly loadElectronSync?: () => ElectronRuntimeLike;
+  readonly loadAsyncDeps?: () => Promise<{ readonly logger: DesktopLoggerLike & { initialize?(): void }; readonly autoUpdater: AutoUpdaterLike }>;
+  readonly createApp?: (electron: ElectronRuntimeLike, opts: FDBaseDesktopAppOptions) => Pick<FDBaseDesktopApp, "start">;
 }
 
-void bootstrapElectronMain();
+const isElectronMainProcess = (): boolean => {
+  const proc = process as NodeJS.Process & { type?: string };
+  return typeof process !== "undefined" && Boolean(process.versions && "electron" in process.versions) && proc.type === "browser";
+};
+
+export async function bootstrapElectronMain(deps?: BootstrapElectronDeps): Promise<FDBaseDesktopApp | null> {
+  if (!(deps?.isElectronMain ?? isElectronMainProcess)()) return null;
+  // Register privileged scheme and app name synchronously before any `await` so slow
+  // dynamic imports (electron-updater / electron-log) can never race past app ready.
+  const electron = deps?.loadElectronSync ? deps.loadElectronSync() : (createRequire(import.meta.url)("electron") as ElectronRuntimeLike);
+  electron.app.setName("FDBase");
+  electron.protocol?.registerSchemesAsPrivileged?.([SHELL_PRIVILEGED_SCHEME]);
+  const { logger, autoUpdater } = deps?.loadAsyncDeps
+    ? await deps.loadAsyncDeps()
+    : await Promise.all([import("electron-log/main.js"), import("electron-updater")]).then(([{ default: log }, { default: electronUpdater }]) => ({
+        logger: log as DesktopLoggerLike & { initialize?(): void },
+        autoUpdater: electronUpdater.autoUpdater as AutoUpdaterLike,
+      }));
+  logger.initialize?.();
+  const app = (deps?.createApp ?? ((e, o) => new FDBaseDesktopApp(e, o)))(electron, { logger, autoUpdater });
+  app.start();
+  return app as FDBaseDesktopApp;
+}
+
+void bootstrapElectronMain().catch((err) => { console.error("FDBase Electron bootstrap failed:", err); process.exitCode = 1; });
