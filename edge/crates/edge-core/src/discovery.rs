@@ -23,7 +23,7 @@ pub const DEFAULT_CLI_PROBE_TIMEOUT_MS: u64 = 3_000;
 pub const DEFAULT_LOCAL_MODEL_PROBE_TIMEOUT_MS: u64 = 1_500;
 pub const DEFAULT_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const LOCAL_ASR_ENGINE_ID: &str = "ext-local-asr";
-pub const DEFAULT_LOCAL_ASR_BASE_URL: &str = "http://127.0.0.1:8786";
+pub const DEFAULT_LOCAL_ASR_BASE_URL: &str = "http://127.0.0.1:18095";
 pub const LOCAL_ASR_CLI_BINARY: &str = "local-asr";
 
 static LOOPBACK_HTTP_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
@@ -426,7 +426,7 @@ pub const LOCAL_MODEL_SERVER_SPECS: &[LocalModelServerSpec] = &[
         engine: LOCAL_ASR_ENGINE_ID,
         display_name: "FDBase Local ASR (ext-local-asr)",
         base_url: DEFAULT_LOCAL_ASR_BASE_URL,
-        probe_path: "/health",
+        probe_path: "/healthz",
         protocol: "local_asr",
     },
 ];
@@ -1085,8 +1085,31 @@ async fn probe_local_model_server(
     }
 
     let started = Instant::now();
-    let resp = match client.get(&probe_url).send().await {
-        Ok(r) if r.status().is_success() => r,
+    let (probe_url, resp) = match client.get(&probe_url).send().await {
+        Ok(r) if r.status().is_success() => (probe_url, r),
+        _ if spec.protocol == "local_asr" => {
+            let fallback_path = if spec.probe_path == "/healthz" {
+                "/health"
+            } else {
+                "/healthz"
+            };
+            let fallback_url = format!("{base_url}{fallback_path}");
+            match client.get(&fallback_url).send().await {
+                Ok(r) if r.status().is_success() => (fallback_url, r),
+                _ => {
+                    return DiscoveredLocalModelServer {
+                        engine: spec.engine.to_string(),
+                        base_url,
+                        probe_url,
+                        protocol: spec.protocol.to_string(),
+                        status: "unreachable".to_string(),
+                        latency_ms: None,
+                        models: Vec::new(),
+                        model_details: None,
+                    };
+                }
+            }
+        }
         _ => {
             return DiscoveredLocalModelServer {
                 engine: spec.engine.to_string(),
@@ -1260,18 +1283,32 @@ async fn probe_local_asr_cli(
     (true, Some(resolved.to_string_lossy().to_string()), version)
 }
 
-/// Parses loopback `ext-local-asr` `/health` or `/v1/models` JSON responses.
-/// Returns `Some(models)` when the endpoint reports healthy status (`ok: true` or `status: "ok"|"healthy"|"ready"`).
+/// Parses loopback `ext-local-asr` `/healthz`, `/health`, or `/v1/models` JSON responses.
+/// Returns `Some(models)` when the endpoint reports healthy status (`healthy: true`, `ok: true`,
+/// `status: "ok"|"healthy"|"ready"|"online"`, or `state: "ready"|"ok"|"healthy"|"online"`).
 pub fn parse_local_asr_health(payload: &serde_json::Value) -> Option<Vec<String>> {
     let obj = payload.as_object()?;
-    if let Some(ok_flag) = obj.get("ok").and_then(|v| v.as_bool())
-        && !ok_flag
+    if let Some(ok_val) = obj.get("ok").filter(|v| !v.is_null())
+        && ok_val.as_bool() != Some(true)
     {
         return None;
     }
-    if let Some(status) = obj.get("status").and_then(|v| v.as_str()) {
+    if let Some(healthy_val) = obj.get("healthy").filter(|v| !v.is_null())
+        && healthy_val.as_bool() != Some(true)
+    {
+        return None;
+    }
+    if let Some(status_val) = obj.get("status").filter(|v| !v.is_null()) {
+        let status = status_val.as_str()?;
         let low = status.trim().to_ascii_lowercase();
         if !matches!(low.as_str(), "ok" | "healthy" | "ready" | "online") {
+            return None;
+        }
+    }
+    if let Some(state_val) = obj.get("state").filter(|v| !v.is_null()) {
+        let state = state_val.as_str()?;
+        let low = state.trim().to_ascii_lowercase();
+        if !matches!(low.as_str(), "ready" | "ok" | "healthy" | "online") {
             return None;
         }
     }
@@ -1283,24 +1320,33 @@ pub fn parse_local_asr_health(payload: &serde_json::Value) -> Option<Vec<String>
     if let Some(single) = obj
         .get("model")
         .or_else(|| obj.get("default_model"))
+        .or_else(|| obj.get("asr_model"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         return Some(vec![single.to_string()]);
     }
-    // Healthy minimal `/health` payload (e.g. `{"status":"ok"}` or `{"ok":true}`)
-    if obj.contains_key("status") || obj.contains_key("ok") || obj.contains_key("engine") {
+    // Healthy minimal `/healthz` or `/health` payload
+    // (e.g. `{"healthy":true,"state":"ready","plugin_slug":"ext-local-asr"}` or `{"status":"ok"}`)
+    if obj.contains_key("healthy")
+        || obj.contains_key("state")
+        || obj.contains_key("status")
+        || obj.contains_key("ok")
+        || obj.contains_key("engine")
+        || obj.contains_key("plugin_slug")
+    {
         return Some(vec!["local-asr".to_string()]);
     }
     None
 }
 
 /// Directly probes a loopback `ext-local-asr` HTTP endpoint for health and advertised ASR models.
+/// Tries `/healthz` first (aligned with `ext-local-asr` manifest) and falls back to `/health`.
 /// Strictly enforces loopback-only SSRF validation before making any network request.
 pub async fn probe_local_asr_endpoint(base_url: &str) -> EdgeResult<DiscoveredLocalModelServer> {
     let clean_base = base_url.trim().trim_end_matches('/');
-    let probe_url = format!("{clean_base}/health");
+    let probe_url = format!("{clean_base}/healthz");
     assert_loopback_url(&probe_url)?;
     let client = shared_loopback_http_client()
         .ok_or_else(|| EdgeError::Discovery("loopback HTTP client unavailable".to_string()))?;
@@ -1308,7 +1354,7 @@ pub async fn probe_local_asr_endpoint(base_url: &str) -> EdgeResult<DiscoveredLo
     let (effective_probe_url, resp) = match client.get(&probe_url).send().await {
         Ok(r) if r.status().is_success() => (probe_url.clone(), r),
         _ => {
-            let fallback_url = format!("{clean_base}/healthz");
+            let fallback_url = format!("{clean_base}/health");
             match client.get(&fallback_url).send().await {
                 Ok(r) if r.status().is_success() => (fallback_url, r),
                 _ => {
@@ -1472,16 +1518,46 @@ mod tests {
         use axum::{Json, Router, routing::get};
         use tokio::net::TcpListener;
 
+        // 0. Default spec aligns with ext-local-asr manifest (127.0.0.1:18095 + /healthz)
+        assert_eq!(DEFAULT_LOCAL_ASR_BASE_URL, "http://127.0.0.1:18095");
+        let spec = get_local_model_server_spec(LOCAL_ASR_ENGINE_ID).unwrap();
+        assert_eq!(spec.base_url, "http://127.0.0.1:18095");
+        assert_eq!(spec.probe_path, "/healthz");
+
         // 1. Non-loopback URL is strictly blocked by SSRF guard
         assert!(
-            probe_local_asr_endpoint("http://169.254.169.254:8786")
+            probe_local_asr_endpoint("http://169.254.169.254:18095")
                 .await
                 .is_err()
         );
 
-        // 2. Unhealthy response JSON parses as None
+        // 2. Unhealthy response JSON parses as None; native ext-local-asr & extended payloads parse cleanly
         assert!(
             parse_local_asr_health(&serde_json::json!({"status": "error", "ok": false})).is_none()
+        );
+        assert!(
+            parse_local_asr_health(&serde_json::json!({
+                "healthy": false,
+                "state": "ready",
+                "plugin_slug": "ext-local-asr"
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_local_asr_health(&serde_json::json!({
+                "healthy": true,
+                "state": "degraded",
+                "plugin_slug": "ext-local-asr"
+            }))
+            .is_none()
+        );
+        assert_eq!(
+            parse_local_asr_health(&serde_json::json!({
+                "healthy": true,
+                "state": "ready",
+                "plugin_slug": "ext-local-asr"
+            })),
+            Some(vec!["local-asr".to_string()])
         );
         assert_eq!(
             parse_local_asr_health(&serde_json::json!({
@@ -1491,7 +1567,34 @@ mod tests {
             Some(vec!["qwen3-asr-1.7b-8bit".to_string()])
         );
 
-        // 3. Live loopback mock ext-local-asr server probe succeeds
+        // 3. Live loopback mock ext-local-asr server serving native `/healthz` JSON succeeds
+        let healthz_app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                Json(serde_json::json!({
+                    "healthy": true,
+                    "state": "ready",
+                    "plugin_slug": "ext-local-asr"
+                }))
+            }),
+        );
+        let listener_hz = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_hz = listener_hz.local_addr().unwrap();
+        let handle_hz = tokio::spawn(async move {
+            let _ = axum::serve(listener_hz, healthz_app).await;
+        });
+
+        let probed_hz = probe_local_asr_endpoint(&format!("http://{addr_hz}"))
+            .await
+            .unwrap();
+        assert_eq!(probed_hz.engine, LOCAL_ASR_ENGINE_ID);
+        assert_eq!(probed_hz.status, "online");
+        assert!(probed_hz.probe_url.ends_with("/healthz"));
+        assert_eq!(probed_hz.models, vec!["local-asr"]);
+        assert!(probed_hz.latency_ms.is_some());
+        handle_hz.abort();
+
+        // 4. Live loopback mock server serving `/health` fallback with explicit models succeeds
         let app = Router::new().route(
             "/health",
             get(|| async {
@@ -1514,6 +1617,7 @@ mod tests {
             .unwrap();
         assert_eq!(probed.engine, LOCAL_ASR_ENGINE_ID);
         assert_eq!(probed.status, "online");
+        assert!(probed.probe_url.ends_with("/health"));
         assert_eq!(
             probed.models,
             vec!["qwen3-asr-1.7b-8bit", "senko-campp-192d"]

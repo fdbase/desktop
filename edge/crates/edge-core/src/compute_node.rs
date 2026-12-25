@@ -2645,8 +2645,8 @@ mod tests {
                 cli_agents: vec![],
                 local_models: vec![DiscoveredLocalModelServer {
                     engine: LOCAL_ASR_ENGINE_ID.into(),
-                    base_url: "http://127.0.0.1:8786".into(),
-                    probe_url: "http://127.0.0.1:8786/health".into(),
+                    base_url: "http://127.0.0.1:18095".into(),
+                    probe_url: "http://127.0.0.1:18095/healthz".into(),
                     protocol: "local_asr".into(),
                     status: "online".into(),
                     latency_ms: Some(2),
@@ -2761,9 +2761,16 @@ mod tests {
         let asr_proxy_ok = serde_json::json!({
             "engine": "ext-local-asr",
             "method": "GET",
-            "path": "/health"
+            "path": "/healthz"
         });
         assert!(validate_local_llm_proxy_params(&asr_proxy_ok, caps).is_ok());
+
+        let asr_proxy_health = serde_json::json!({
+            "engine": "ext-local-asr",
+            "method": "GET",
+            "path": "/health"
+        });
+        assert!(validate_local_llm_proxy_params(&asr_proxy_health, caps).is_ok());
 
         let asr_proxy_bad = serde_json::json!({
             "engine": "ext-local-asr",
