@@ -1010,52 +1010,114 @@ async fn sync_replayer_handles_all_status_codes_tool_merging_and_http_transport(
         SyncOutcome::Synced
     );
 
-    // Real HttpRunSyncTransport against local axum mock server
-    let hit_count = Arc::new(AtomicUsize::new(0));
-    let hc = hit_count.clone();
-    let app = axum::Router::new().route(
-        "/api/v1/conversations/{conv}/runs/{run}/sync",
-        axum::routing::post(move || {
-            let hc = hc.clone();
-            async move {
-                hc.fetch_add(1, Ordering::SeqCst);
-                axum::http::StatusCode::OK
-            }
-        }),
-    );
+    // Real HttpRunSyncTransport against local axum mock servers:
+    // 1. Modern host mounts stable Headless Agent Run sync endpoint `/api/v1/agent/runs/{run}/sync`.
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let ph = primary_hits.clone();
+    let lh = legacy_hits.clone();
+    let modern_app = axum::Router::new()
+        .route(
+            "/api/v1/agent/runs/{run}/sync",
+            axum::routing::post(move || {
+                let ph = ph.clone();
+                async move {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/api/v1/conversations/{conv}/runs/{run}/sync",
+            axum::routing::post(move || {
+                let lh = lh.clone();
+                async move {
+                    lh.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, modern_app).await;
     });
 
     let http_client =
         edge_core::discovery::build_loopback_http_client(Duration::from_secs(5)).unwrap();
-    let http_transport =
-        HttpRunSyncTransport::new(http_client, format!("http://{addr}"), "tok-sync".into());
+    let sample_payload = ExternalRunSyncPayload {
+        lease_epoch: 1,
+        phase: "final".into(),
+        status: "completed".into(),
+        content_md: Some("ok".into()),
+        tool_meta: vec![],
+        token_usage: None,
+        external_message_id: "m1".into(),
+        external_session_id: None,
+        error: None,
+        billing_mode: Some("byok_api".into()),
+    };
+    let http_transport = HttpRunSyncTransport::new(
+        http_client.clone(),
+        format!("http://{addr}"),
+        "tok-sync".into(),
+    );
     let status = http_transport
-        .post_sync(
-            "srv1",
-            "conv-1",
-            "run-http",
-            &ExternalRunSyncPayload {
-                lease_epoch: 1,
-                phase: "final".into(),
-                status: "completed".into(),
-                content_md: Some("ok".into()),
-                tool_meta: vec![],
-                token_usage: None,
-                external_message_id: "m1".into(),
-                external_session_id: None,
-                error: None,
-                billing_mode: Some("byok_api".into()),
-            },
-        )
+        .post_sync("srv1", "conv-1", "run-http", &sample_payload)
         .await
         .unwrap();
     assert_eq!(status, 200);
-    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    // Headless run (empty conversation_id) also hits primary endpoint cleanly.
+    let headless_status = http_transport
+        .post_sync("srv1", "", "run-headless", &sample_payload)
+        .await
+        .unwrap();
+    assert_eq!(headless_status, 200);
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
     srv.abort();
+
+    // 2. Legacy host without `/api/v1/agent/runs/{run}/sync` falls back on 404 to
+    //    `/api/v1/conversations/{conv}/runs/{run}/sync` when conversation_id is present.
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fh = fallback_hits.clone();
+    let legacy_app = axum::Router::new().route(
+        "/api/v1/conversations/{conv}/runs/{run}/sync",
+        axum::routing::post(move || {
+            let fh = fh.clone();
+            async move {
+                fh.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_addr = legacy_listener.local_addr().unwrap();
+    let legacy_srv = tokio::spawn(async move {
+        let _ = axum::serve(legacy_listener, legacy_app).await;
+    });
+    let legacy_transport = HttpRunSyncTransport::new(
+        http_client,
+        format!("http://{legacy_addr}"),
+        "tok-sync".into(),
+    );
+    assert_eq!(
+        legacy_transport
+            .post_sync("srv1", "conv-legacy", "run-legacy", &sample_payload)
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+    // Without conversation_id on a legacy host, returns 404 cleanly without panicking.
+    assert_eq!(
+        legacy_transport
+            .post_sync("srv1", "", "run-legacy-headless", &sample_payload)
+            .await
+            .unwrap(),
+        404
+    );
+    legacy_srv.abort();
 }
 
 #[cfg(unix)]

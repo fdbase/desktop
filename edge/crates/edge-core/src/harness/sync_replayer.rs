@@ -2,9 +2,12 @@
 //! `desktop/src/harness/sync-replayer.ts`.
 //!
 //! Accumulates local harness events, posts idempotent `phase: "checkpoint"` and `phase: "final"`
-//! updates to `POST /api/v1/conversations/{conversation_id}/runs/{run_id}/sync`, deletes the
-//! transient spool ONLY upon `200 OK` (or terminal `409`/`404`/`400`/`422`), pauses cleanly on
-//! `401`/`403`, and replays unsynced spools on startup/reconnect.
+//! updates to the stable host Headless Agent Run sync endpoint
+//! `POST /api/v1/agent/runs/{run_id}/sync` (with transitional fallback to
+//! `POST /api/v1/conversations/{conversation_id}/runs/{run_id}/sync` on `404`/`405`
+//! when `conversation_id` is present), deletes the transient spool ONLY upon `200 OK`
+//! (or terminal `409`/`404`/`400`/`422`), pauses cleanly on `401`/`403`, and replays
+//! unsynced spools on startup/reconnect.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -89,6 +92,14 @@ impl HttpRunSyncTransport {
     }
 }
 
+fn is_safe_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains("..")
+        && !seg.chars().any(|c| c.is_control() || c == '?' || c == '#')
+}
+
 impl RunSyncTransport for HttpRunSyncTransport {
     fn post_sync<'a>(
         &'a self,
@@ -98,19 +109,42 @@ impl RunSyncTransport for HttpRunSyncTransport {
         payload: &'a ExternalRunSyncPayload,
     ) -> SyncTransportFuture<'a> {
         Box::pin(async move {
-            let url = format!(
-                "{}/api/v1/conversations/{conversation_id}/runs/{run_id}/sync",
-                self.server_origin
-            );
+            let run_id = run_id.trim();
+            if !is_safe_path_segment(run_id) {
+                return Ok(400);
+            }
+            let primary_url = format!("{}/api/v1/agent/runs/{run_id}/sync", self.server_origin);
             let resp = self
                 .client
-                .post(&url)
+                .post(&primary_url)
                 .bearer_auth(&self.bearer_token)
                 .json(payload)
                 .send()
                 .await
                 .map_err(|e| crate::error::EdgeError::Io(std::io::Error::other(e.to_string())))?;
-            Ok(resp.status().as_u16())
+            let primary_status = resp.status().as_u16();
+
+            // Transitional fallback for pre-Stage-2 hosts that have not mounted
+            // `/api/v1/agent/runs/{run_id}/sync` yet (fdbase/fdbase#198).
+            let conv_id = conversation_id.trim();
+            if matches!(primary_status, 404 | 405) && is_safe_path_segment(conv_id) {
+                let legacy_url = format!(
+                    "{}/api/v1/conversations/{conv_id}/runs/{run_id}/sync",
+                    self.server_origin
+                );
+                let legacy_resp = self
+                    .client
+                    .post(&legacy_url)
+                    .bearer_auth(&self.bearer_token)
+                    .json(payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        crate::error::EdgeError::Io(std::io::Error::other(e.to_string()))
+                    })?;
+                return Ok(legacy_resp.status().as_u16());
+            }
+            Ok(primary_status)
         })
     }
 }
@@ -283,22 +317,22 @@ impl SyncReplayer {
     }
 
     pub async fn flush_final(&self, server_id: &str, run_id: &str) -> EdgeResult<SyncOutcome> {
-        let acc = {
+        let (conv_id, payload) = {
             let guard = self.runs.lock().await;
             let Some(acc) = guard.get(&Self::key(server_id, run_id)) else {
                 return Ok(SyncOutcome::Synced);
             };
             (acc.conversation_id.clone(), acc.build_payload("final"))
         };
-        let (Some(conv_id), payload) = acc else {
-            let _ = self.spool.acknowledge(server_id, run_id).await;
-            self.runs.lock().await.remove(&Self::key(server_id, run_id));
-            return Ok(SyncOutcome::Synced);
-        };
 
         let status = self
             .transport
-            .post_sync(server_id, &conv_id, run_id, &payload)
+            .post_sync(
+                server_id,
+                conv_id.as_deref().unwrap_or(""),
+                run_id,
+                &payload,
+            )
             .await?;
         match status {
             200..=299 => {
@@ -463,5 +497,56 @@ mod tests {
         let sent = transport.sent.lock().await;
         assert_eq!(sent.last().unwrap().status, "aborted");
         assert_eq!(sent.last().unwrap().lease_epoch, 3);
+    }
+
+    #[tokio::test]
+    async fn replays_headless_run_without_conversation_id() {
+        let dir = tempdir().unwrap();
+        let spool = TransientRunSpool::new(dir.path(), None).unwrap();
+        spool
+            .write_header(
+                "srv1",
+                "run-headless-1",
+                SpoolRunMetadata {
+                    conversation_id: None,
+                    lease_epoch: Some(2),
+                    external_message_id: Some("msg-headless-1".into()),
+                    billing_mode: Some("byos_local".into()),
+                },
+            )
+            .await
+            .unwrap();
+        spool
+            .append_batch(
+                "srv1",
+                "run-headless-1",
+                &[LocalHarnessEvent::new(
+                    "run-headless-1",
+                    Some("srv1".into()),
+                    None,
+                    1,
+                    LocalHarnessEventPayload::Done {
+                        content: Some("headless done".into()),
+                        usage: None,
+                        external_session_id: None,
+                        billing_mode: None,
+                        stop_reason: Some("end_turn".into()),
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+
+        let transport = Arc::new(MockTransport {
+            status: AtomicU16::new(200),
+            sent: Mutex::new(Vec::new()),
+        });
+        let replayer = SyncReplayer::new(spool.clone(), transport.clone());
+        assert_eq!(replayer.replay_pending(Some("srv1")).await.unwrap(), 1);
+        assert!(spool.list_pending(Some("srv1")).await.unwrap().is_empty());
+        let sent = transport.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].content_md.as_deref(), Some("headless done"));
+        assert_eq!(sent[0].status, "completed");
     }
 }

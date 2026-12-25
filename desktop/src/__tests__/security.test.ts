@@ -1002,7 +1002,7 @@ test("Issue #135: Quick Capture notes calls real PUT /api/v1/spaces/{slug}/file 
   }
 });
 
-test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spaces/{slug}/meetings/transcribe and deletes spool entry on success", async () => {
+test("Issue #135 & #20: RETRY_SPOOLED_AUDIO discovers workspace-meetings via ui-manifest, uploads via scoped-ticket vfs-stream, handles missing plugin, and falls back to legacy builtin", async () => {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-spool-retry-"));
   const edgeDataDir = path.join(userDataDir, "edge");
   const spoolDir = path.join(edgeDataDir, "recordings", "spool", "local");
@@ -1011,8 +1011,11 @@ test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spac
   fs.writeFileSync(path.join(spoolDir, "rec-123.wav"), audioBytes);
 
   const deletedIds: Array<{ serverId: string; id: string }> = [];
-  const uploads: Array<{ url: string; method: string; origin: string | undefined; form: FormData }> = [];
+  const requests: Array<{ url: string; method: string; origin: string | undefined; body: unknown }> = [];
+  let manifestBody: Record<string, unknown> = { capabilities: {}, extensions: [], slots: [] };
+  let manifestStatus = 200;
   let uploadStatus = 201;
+  let ticketStreamUrl = "/api/v1/ext/vfs-stream/fdft_v1.test-ticket";
 
   try {
     const fakeEdge = {
@@ -1051,14 +1054,26 @@ test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spac
     const mock = createHardeningMockRuntime(userDataDir, {
       fetchResp: async (url: string, init?: RequestInit) => {
         const hdrs = init?.headers as Record<string, string> | undefined;
-        uploads.push({
-          url,
-          method: init?.method ?? "GET",
-          origin: hdrs?.["Origin"],
-          form: init?.body as FormData,
-        });
-        if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
-        return new Response(JSON.stringify({ id: "mtg-99", title: "Weekly Sync", status: "transcribing" }), { status: uploadStatus });
+        requests.push({ url, method: init?.method ?? "GET", origin: hdrs?.["Origin"], body: init?.body });
+        if (url.endsWith("/api/v1/extensions/ui-manifest")) {
+          return new Response(JSON.stringify(manifestBody), { status: manifestStatus });
+        }
+        if (url.endsWith("/api/v1/ext/routes/workspace-meetings/meetings")) {
+          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
+          return new Response(JSON.stringify({ id: "mtg-ext-1", title: "Weekly Sync", status: "uploaded" }), { status: 201 });
+        }
+        if (url.includes("/api/v1/ext/routes/workspace-meetings/meetings/mtg-ext-1/audio/ticket")) {
+          return new Response(JSON.stringify({ ticket: "fdft_v1.test-ticket", stream_url: ticketStreamUrl }), { status: 200 });
+        }
+        if (url.includes("/api/v1/ext/vfs-stream/")) {
+          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith("/meetings/transcribe")) {
+          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
+          return new Response(JSON.stringify({ id: "mtg-99", title: "Weekly Sync", status: "transcribing" }), { status: uploadStatus });
+        }
+        return new Response("not found", { status: 404 });
       },
     });
     const app = new FDBaseDesktopApp(mock.runtime, {
@@ -1072,21 +1087,57 @@ test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spac
     await new Promise((r) => setTimeout(r, 25));
 
     const retry = mock.handlers.get(REMOTE_IPC_CHANNELS.RETRY_SPOOLED_AUDIO)!;
-    const remoteEv: IpcMainInvokeEventLike = { senderFrame: { url: "http://127.0.0.1:8080/meetings" } };
+    const remoteEv: IpcMainInvokeEventLike = { senderFrame: { url: "http://127.0.0.1:8080/workspace/meetings" } };
 
     // 1. Unknown recording ID returns SERVER_NOT_FOUND
     const missing = (await retry(remoteEv, "rec-missing")) as { ok: boolean; errorCode?: string };
     assert.equal(missing.ok, false);
     assert.equal(missing.errorCode, "SERVER_NOT_FOUND");
 
-    // 2. Server error keeps spooled entry intact and returns HTTP_503
+    // 2. Stage 3 / FDE server without meetings plugin surfaces PLUGIN_NOT_INSTALLED & preserves spool (no 404 call)
+    manifestStatus = 200;
+    manifestBody = { profile: "fde", capabilities: { "ext-tables": true }, extensions: [], slots: [] };
+    const noPlugin = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string; message?: string };
+    assert.equal(noPlugin.ok, false);
+    assert.equal(noPlugin.errorCode, "PLUGIN_NOT_INSTALLED");
+    assert.match(noPlugin.message ?? "", /workspace-meetings/i);
+    assert.equal(deletedIds.length, 0);
+    assert.equal(requests.some((r) => r.url.includes("/meetings/transcribe")), false);
+
+    // 3. External workspace-meetings plugin rejects cross-origin stream_url (SSRF defense)
+    manifestBody = {
+      profile: "fde",
+      capabilities: {},
+      extensions: [{ slug: "workspace-meetings", enabled: true, capabilities: ["cap.workspace.meetings/v1"] }],
+      slots: [{ slot: "view.route", extension: "workspace-meetings", path: "/workspace/meetings" }],
+    };
+    ticketStreamUrl = "https://evil.example/steal";
+    const evilStream = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string };
+    assert.equal(evilStream.ok, false);
+    assert.equal(evilStream.errorCode, "ORIGIN_MISMATCH");
+    assert.equal(deletedIds.length, 0);
+
+    // 4. External workspace-meetings plugin succeeds via proxy + scoped-ticket PUT /api/v1/ext/vfs-stream/{ticket}
+    ticketStreamUrl = "/api/v1/ext/vfs-stream/fdft_v1.test-ticket";
+    uploadStatus = 200;
+    const extOk = (await retry(remoteEv, "rec-123")) as { ok: boolean; id: string; meeting?: { id: string } };
+    assert.equal(extOk.ok, true);
+    assert.equal(extOk.id, "rec-123");
+    assert.equal(extOk.meeting?.id, "mtg-ext-1");
+    assert.deepEqual(deletedIds, [{ serverId: "local", id: "rec-123" }]);
+    const putReq = requests.find((r) => r.method === "PUT" && r.url.includes("/api/v1/ext/vfs-stream/fdft_v1.test-ticket"));
+    assert.ok(putReq, "expected PUT to scoped-ticket vfs-stream URL");
+    assert.equal(Buffer.from(await (putReq.body as Blob).arrayBuffer()).toString("utf8"), audioBytes.toString("utf8"));
+
+    // 5. Legacy built-in meetings advertised in ui-manifest: 503 preserves spool, 201 uploads multipart FormData
+    deletedIds.length = 0;
+    manifestBody = { profile: "enterprise", capabilities: { "ext-meetings": true }, extensions: [], slots: [] };
     uploadStatus = 503;
     const failed = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string };
     assert.equal(failed.ok, false);
     assert.equal(failed.errorCode, "HTTP_503");
     assert.equal(deletedIds.length, 0);
 
-    // 3. Successful upload posts multipart FormData to real transcribe endpoint & removes spool entry
     uploadStatus = 201;
     const ok = (await retry(remoteEv, "rec-123")) as { ok: boolean; id: string; meeting?: { id: string; title: string } };
     assert.equal(ok.ok, true);
@@ -1094,15 +1145,123 @@ test("Issue #135: RETRY_SPOOLED_AUDIO uploads real spooled audio to /api/v1/spac
     assert.equal(ok.meeting?.id, "mtg-99");
     assert.deepEqual(deletedIds, [{ serverId: "local", id: "rec-123" }]);
 
-    const lastUpload = uploads[uploads.length - 1]!;
+    const lastUpload = requests[requests.length - 1]!;
     assert.equal(lastUpload.method, "POST");
     assert.equal(lastUpload.url, "http://127.0.0.1:8080/api/v1/spaces/product/meetings/transcribe");
     assert.equal(lastUpload.origin, "http://127.0.0.1:8080");
-    assert.equal(lastUpload.form.get("title"), "Weekly Sync");
-    assert.equal(lastUpload.form.get("consent_ack"), "true");
-    assert.equal(lastUpload.form.get("filename"), "rec-123.wav");
-    const uploadedFile = lastUpload.form.get("file") as Blob;
+    const form = lastUpload.body as FormData;
+    assert.equal(form.get("title"), "Weekly Sync");
+    assert.equal(form.get("consent_ack"), "true");
+    assert.equal(form.get("filename"), "rec-123.wav");
+    const uploadedFile = form.get("file") as Blob;
     assert.equal(Buffer.from(await uploadedFile.arrayBuffer()).toString("utf8"), audioBytes.toString("utf8"));
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #20: Quick Capture & Tray meetings route via ui-manifest discovery and degrade gracefully to /spaces when plugins are absent", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-qc-manifest-"));
+  let manifestBody: Record<string, unknown> = { profile: "fde", capabilities: {}, extensions: [], slots: [] };
+  const loadedUrls: string[] = [];
+  const trayMenus: Array<readonly { label?: string; click?: () => void }[]> = [];
+  const shownNotifs: Array<{ title: string; body: string }> = [];
+
+  try {
+    const mock = createHardeningMockRuntime(userDataDir, {
+      fetchResp: async (url: string) => {
+        if (url.endsWith("/api/v1/extensions/ui-manifest")) {
+          return new Response(JSON.stringify(manifestBody), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const runtimeWithHooks = {
+      ...mock.runtime,
+      Menu: {
+        buildFromTemplate: ((items: readonly { label?: string; click?: () => void }[]) => {
+          trayMenus.push(items);
+          return { items };
+        }) as never,
+      },
+      Notification: class {
+        constructor(private readonly opts: { title: string; body: string }) {}
+        on() {}
+        show() { shownNotifs.push(this.opts); }
+      } as never,
+    };
+    const app = new FDBaseDesktopApp(runtimeWithHooks, {
+      userDataDir,
+      disableEdgeSidecar: true,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Record server view loadURL calls
+    const serverView = mock.createdViews.find((v) => String(v.wc.getURL?.() ?? "").startsWith("http://127.0.0.1:8080"));
+    assert.ok(serverView, "expected server view");
+    const origLoad = serverView.wc.loadURL.bind(serverView.wc);
+    serverView.wc.loadURL = async (url: string) => {
+      loadedUrls.push(url);
+      return origLoad(url);
+    };
+
+    const submit = mock.handlers.get("fdbase:quick-capture:submit")!;
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: "fdb-app://shell/quick-capture.html" } };
+
+    // 1. FDE host without workspace-hub-chat or workspace-projects degrades cleanly to /spaces with message
+    const agentDegraded = (await submit(shellEv, { mode: "agent", text: "Summarize Q4" })) as { ok: boolean; code?: string; message?: string };
+    assert.equal(agentDegraded.ok, true);
+    assert.equal(agentDegraded.code, "OPENED");
+    assert.match(agentDegraded.message ?? "", /workspace-hub-chat/i);
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/spaces");
+
+    const taskDegraded = (await submit(shellEv, { mode: "task", text: "Ship v0.4" })) as { ok: boolean; code?: string; message?: string };
+    assert.equal(taskDegraded.ok, true);
+    assert.match(taskDegraded.message ?? "", /workspace-projects/i);
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/spaces");
+
+    // 2. Tray "Start Meeting Recording" without workspace-meetings notifies user & degrades to /spaces
+    const trayMenu = trayMenus.at(-1) ?? [];
+    const recItem = trayMenu.find((item) => /meeting|recording|会议/i.test(item.label ?? ""));
+    assert.ok(recItem?.click, "expected tray meeting recording menu item");
+    recItem.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/spaces");
+    assert.equal(shownNotifs.length, 1);
+    assert.match(shownNotifs[0]!.body, /workspace-meetings/i);
+
+    // 3. Host with external workspace-* slots routes dynamically via ui-manifest
+    manifestBody = {
+      profile: "fde",
+      capabilities: {},
+      extensions: [
+        { slug: "workspace-meetings", enabled: true, capabilities: ["cap.workspace.meetings/v1"] },
+        { slug: "workspace-hub-chat", enabled: true, capabilities: ["cap.workspace.hub-chat/v1"] },
+        { slug: "workspace-projects", enabled: true, capabilities: ["cap.workspace.projects/v1"] },
+      ],
+      slots: [
+        { slot: "view.route", extension: "workspace-meetings", path: "/workspace/meetings" },
+        { slot: "view.route", extension: "workspace-hub-chat", path: "/workspace/hub-chat" },
+        { slot: "view.route", extension: "workspace-projects", path: "/workspace/projects" },
+      ],
+    };
+    const agentPlugin = (await submit(shellEv, { mode: "agent", text: "Hello AI" })) as { ok: boolean; message?: string };
+    assert.equal(agentPlugin.ok, true);
+    assert.equal(agentPlugin.message, undefined);
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/workspace/hub-chat?prompt=Hello%20AI");
+
+    const taskPlugin = (await submit(shellEv, { mode: "task", text: "Fix bug" })) as { ok: boolean; message?: string };
+    assert.equal(taskPlugin.ok, true);
+    assert.equal(taskPlugin.message, undefined);
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/workspace/projects?quickTask=Fix%20bug");
+
+    recItem.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/workspace/meetings");
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }

@@ -842,6 +842,7 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
           clearStorageData: async () => {},
           setPermissionRequestHandler: (h) => { if (h) permHandlers.set(part, h); },
           fetch: async (url: string, init?: RequestInit) => {
+            if (url.endsWith("/api/v1/extensions/ui-manifest")) return new Response(JSON.stringify({ extensions: [{ slug: "workspace-hub-chat", enabled: true }, { slug: "workspace-projects", enabled: true }], slots: [{ slot: "view.route", extension: "workspace-hub-chat", path: "/workspace/hub-chat" }, { slot: "view.route", extension: "workspace-projects", path: "/workspace/projects" }] }), { status: 200 });
             if (url.includes("/spaces/") && url.endsWith("/file") && init?.method === "PUT") return new Response("{}", { status: notePostOk ? 200 : 500 });
             if (url.includes("/files/fail")) return new Response("err", { status: 500 });
             return new Response(Buffer.from("cached-doc"), { status: 200 });
