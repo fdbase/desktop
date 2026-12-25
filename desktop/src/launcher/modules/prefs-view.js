@@ -6,6 +6,7 @@ import {
   createSettingsToggleRow,
   createSvgIcon,
   createToneSwitch,
+  el,
 } from "./disclosure.js";
 import { formatProbeDiagnostic, humanizeError } from "./error-humanizer.js";
 import {
@@ -41,41 +42,254 @@ const PREF_NAV_GROUPS = [
 
 const PREF_NAV_ITEMS = PREF_NAV_GROUPS.flatMap((g) => g.items);
 
+const PREF_SEARCH_INDEX = [
+  { id: "section-workspaces", tab: "servers", titleKey: "searchItemWorkspaces", tabKey: "navServers", kw: "工作台 服务器 地址 别名 证书 信任 连接 workspace server url alias cert trust" },
+  { id: "section-appearance", tab: "general", titleKey: "searchItemAppearance", tabKey: "navGeneral", kw: "外观 主题 浅色 深色 跟随系统 暗黑 appearance theme light dark system" },
+  { id: "section-language", tab: "general", titleKey: "searchItemLanguage", tabKey: "navGeneral", kw: "语言 中文 英文 界面语言 language locale chinese english" },
+  { id: "section-behavior", tab: "general", titleKey: "searchItemStartup", tabKey: "navGeneral", kw: "启动 开机 托盘 菜单栏 导航条 速记 startup login tray chrome quick capture" },
+  { id: "section-notifications", tab: "general", titleKey: "searchItemNotifications", tabKey: "navGeneral", kw: "通知 提醒 审批 会议 失焦 测试通知 notifications alerts approvals meetings" },
+  { id: "section-updates", tab: "general", titleKey: "searchItemUpdates", tabKey: "navGeneral", kw: "更新 离线 内网 自动更新 版本 updates version offline intranet" },
+  { id: "section-health", tab: "general", titleKey: "searchItemHealth", tabKey: "navGeneral", kw: "状态 健康 缓存 清理缓存 数据目录 诊断 设备 日志 health cache clear diagnostics folder device" },
+  { id: "section-shortcuts", tab: "general", titleKey: "searchItemShortcuts", tabKey: "navGeneral", kw: "快捷键 键盘 热键 shortcuts keyboard hotkeys" },
+  { id: "section-compute", tab: "capabilities", titleKey: "searchItemCompute", tabKey: "navCapabilities", kw: "本机协作 权限 浏览器 本地工具 模型 local collaboration capabilities browser" },
+  { id: "section-roots", tab: "capabilities", titleKey: "searchItemRoots", tabKey: "navCapabilities", kw: "授权文件夹 目录 只读 allowed folders directories files" },
+  { id: "section-watch-folders", tab: "capabilities", titleKey: "searchItemWatchFolders", tabKey: "navCapabilities", kw: "同步文件夹 自动同步 资料库 sync folders auto-sync library" },
+  { id: "section-harnesses", tab: "engines", titleKey: "searchItemHarnesses", tabKey: "navEngines", kw: "编程助手 claude code codex pi opencode assistants cli" },
+  { id: "section-models", tab: "engines", titleKey: "searchItemModels", tabKey: "navEngines", kw: "本地模型 ollama lm studio vllm mlx local models" },
+  { id: "section-companion", tab: "companion", titleKey: "searchItemCompanion", tabKey: "navCompanion", kw: "外部工具同步 cursor claude code codex companion sync" },
+];
+
+function formatCompactBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function focusElement(node) {
+  const target = /** @type {any} */ (node);
+  if (target && typeof target.focus === "function") target.focus();
+}
+
+function buildMiniWindow(themeAttr) {
+  return el(
+    "div",
+    { className: "theme-preview-window", attrs: { "data-theme": themeAttr } },
+    el(
+      "div",
+      { className: "tp-sidebar" },
+      el("div", { className: "tp-dots" }, el("span", { className: "tp-dot" }), el("span", { className: "tp-dot" }), el("span", { className: "tp-dot" })),
+      el("div", { className: "tp-nav-bar is-active" }),
+      el("div", { className: "tp-nav-bar" }),
+      el("div", { className: "tp-nav-bar" }),
+    ),
+    el(
+      "div",
+      { className: "tp-canvas" },
+      el("div", { className: "tp-head-bar" }),
+      el("div", { className: "tp-card" }, el("span", { className: "tp-line" }), el("span", { className: "tp-pill" })),
+      el("div", { className: "tp-card" }, el("span", { className: "tp-line" })),
+    ),
+  );
+}
+
+function buildThemePreview(kind) {
+  if (kind === "system") {
+    return el(
+      "div",
+      { className: "theme-preview", attrs: { "aria-hidden": "true" } },
+      el(
+        "div",
+        { className: "theme-preview-split" },
+        el("div", { className: "theme-preview-half", attrs: { "data-theme": "light" } }, buildMiniWindow("light")),
+        el("div", { className: "theme-preview-half", attrs: { "data-theme": "dark" } }, buildMiniWindow("dark")),
+      ),
+    );
+  }
+  return el("div", { className: "theme-preview", attrs: { "aria-hidden": "true" } }, buildMiniWindow(kind));
+}
+
 export function createPrefsController(deps) {
   const {
-    shellApi,
-    viewPreferences,
-    showOnly,
-    showToast,
-    copyToClipboard,
-    isImeActive,
-    applyTheme,
-    getThemeSource,
-    setLocalePreference,
-    updateTopbar,
-    initLauncherView,
-    getAppInfo,
-    setAppInfo,
-    getUpdateState,
-    setUpdateState,
-    setSavedServers,
-    getActiveServerId,
-    setActiveServerId,
-    getPendingDeleteServerId,
-    setPendingDeleteServerId,
+    shellApi, viewPreferences, showOnly, showToast, copyToClipboard, isImeActive,
+    applyTheme, getThemeSource, setLocalePreference, updateTopbar, initLauncherView,
+    getAppInfo, setAppInfo, getUpdateState, setUpdateState, setSavedServers,
+    getActiveServerId, setActiveServerId, getPendingDeleteServerId, setPendingDeleteServerId,
   } = deps;
 
   let activePrefTab = "servers";
   let selectedCapServerId = null;
   let expandedPrefServerId = null;
+  let editingServerId = null;
+  let watchFolderAddOpen = false;
   let updateStatusSubEl = null;
   let updateActionBtnEl = null;
+  let searchBound = false;
+  let searchMatches = [];
+  let searchSelectedIdx = 0;
+  let highlightTimer = null;
+
+  function isMacPlatform() {
+    const info = getAppInfo();
+    return !(info && info.platform && info.platform !== "darwin");
+  }
+
+  function syncSearchLocale() {
+    const t = tr();
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const kbd = document.getElementById("prefs-search-kbd");
+    const clearBtn = document.getElementById("prefs-search-clear");
+    const results = document.getElementById("prefs-search-results");
+    if (input) {
+      input.placeholder = t.prefsSearchPlaceholder;
+      input.setAttribute("aria-label", t.prefsSearchAria);
+    }
+    if (kbd) kbd.textContent = isMacPlatform() ? "⌘K" : "Ctrl K";
+    if (clearBtn) clearBtn.setAttribute("aria-label", t.prefsSearchClearAria);
+    if (results) results.setAttribute("aria-label", t.prefsSearchResultsAria);
+  }
+
+  function clearPrefsSearch() {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const kbd = document.getElementById("prefs-search-kbd");
+    const clearBtn = document.getElementById("prefs-search-clear");
+    const results = document.getElementById("prefs-search-results");
+    const nav = document.getElementById("prefs-nav");
+    if (input) input.value = "";
+    searchMatches = [];
+    searchSelectedIdx = 0;
+    if (results) {
+      results.textContent = "";
+      results.classList.add("hidden");
+    }
+    if (nav) nav.classList.remove("hidden");
+    if (kbd) kbd.classList.remove("hidden");
+    if (clearBtn) clearBtn.classList.add("hidden");
+  }
+
+  function renderSearchResults(query) {
+    const t = tr();
+    const q = query.trim().toLowerCase();
+    const kbd = document.getElementById("prefs-search-kbd");
+    const clearBtn = document.getElementById("prefs-search-clear");
+    const results = document.getElementById("prefs-search-results");
+    const nav = document.getElementById("prefs-nav");
+    if (!results || !nav) return;
+    if (!q) {
+      clearPrefsSearch();
+      return;
+    }
+
+    if (kbd) kbd.classList.add("hidden");
+    if (clearBtn) clearBtn.classList.remove("hidden");
+    nav.classList.add("hidden");
+    results.classList.remove("hidden");
+    results.textContent = "";
+
+    searchMatches = PREF_SEARCH_INDEX.filter((entry) => {
+      const title = (t[entry.titleKey] || "").toLowerCase();
+      const tabLabel = (t[entry.tabKey] || "").toLowerCase();
+      return title.includes(q) || tabLabel.includes(q) || entry.kw.toLowerCase().includes(q);
+    });
+    if (searchSelectedIdx >= searchMatches.length) searchSelectedIdx = 0;
+
+    if (searchMatches.length === 0) {
+      results.appendChild(el("div", { className: "prefs-search-empty", text: t.prefsSearchEmpty }));
+      return;
+    }
+
+    searchMatches.forEach((entry, idx) => {
+      results.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "prefs-search-hit",
+            attrs: { role: "option", "aria-selected": String(idx === searchSelectedIdx), "data-search-target": entry.id },
+            onClick: () => void jumpToPrefSection(entry.tab, entry.id),
+          },
+          el("span", { className: "prefs-search-hit-title", text: t[entry.titleKey] }),
+          el("span", { className: "prefs-search-hit-tab", text: t[entry.tabKey] }),
+        ),
+      );
+    });
+  }
+
+  async function jumpToPrefSection(tab, sectionId) {
+    clearPrefsSearch();
+    await switchPrefTab(tab);
+    const panel = document.getElementById(`prefs-panel-${tab}`);
+    const target = panel ? panel.querySelector(`.pref-section[data-pref-section="${sectionId}"]`) : null;
+    if (!target) return;
+    if (target.tagName === "DETAILS") {
+      target.setAttribute("open", "");
+      /** @type {any} */ (target).open = true;
+    }
+    if (typeof target.scrollIntoView === "function") target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (highlightTimer !== null) clearTimeout(highlightTimer);
+    target.classList.remove("pref-section-highlight");
+    target.classList.add("pref-section-highlight");
+    highlightTimer = setTimeout(() => {
+      target.classList.remove("pref-section-highlight");
+      highlightTimer = null;
+    }, 1000);
+  }
+
+  function bindPrefsSearch() {
+    if (searchBound) return;
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const clearBtn = document.getElementById("prefs-search-clear");
+    if (!input) return;
+    searchBound = true;
+
+    input.addEventListener("input", () => {
+      searchSelectedIdx = 0;
+      renderSearchResults(input.value);
+    });
+    input.addEventListener("keydown", (e) => {
+      if (isImeActive(e)) return;
+      if (e.key === "ArrowDown" && searchMatches.length > 0) {
+        e.preventDefault();
+        searchSelectedIdx = (searchSelectedIdx + 1) % searchMatches.length;
+        renderSearchResults(input.value);
+      } else if (e.key === "ArrowUp" && searchMatches.length > 0) {
+        e.preventDefault();
+        searchSelectedIdx = (searchSelectedIdx - 1 + searchMatches.length) % searchMatches.length;
+        renderSearchResults(input.value);
+      } else if (e.key === "Enter" && searchMatches.length > 0) {
+        e.preventDefault();
+        const picked = searchMatches[searchSelectedIdx] || searchMatches[0];
+        if (picked) void jumpToPrefSection(picked.tab, picked.id);
+      } else if (e.key === "Escape" && input.value.trim()) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearPrefsSearch();
+      }
+    });
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        clearPrefsSearch();
+        input.focus();
+      });
+    }
+  }
+
+  function focusSearch() {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    if (!input) return;
+    input.focus();
+    if (typeof input.select === "function") input.select();
+  }
+
+  function hasActiveSearch() {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    return Boolean(input && input.value.trim().length > 0);
+  }
 
   function syncUpdateRowDom() {
-    const cachedUpdateState = getUpdateState();
-    if (!updateStatusSubEl || !updateActionBtnEl || !cachedUpdateState) return;
+    const st = getUpdateState();
+    if (!updateStatusSubEl || !updateActionBtnEl || !st) return;
     const t = tr();
-    const st = cachedUpdateState;
     updateStatusSubEl.textContent = formatUpdateStatusText(st);
     const ver = st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
     if (st.status === "downloaded") {
@@ -91,8 +305,7 @@ export function createPrefsController(deps) {
       updateActionBtnEl.className = "compact primary";
       updateActionBtnEl.disabled = false;
     } else if (st.status === "checking" || st.status === "downloading" || st.status === "installing") {
-      updateActionBtnEl.textContent =
-        st.status === "downloading" ? `${Math.round(st.progressPercent || 0)}%` : t.updateStatusChecking;
+      updateActionBtnEl.textContent = st.status === "downloading" ? `${Math.round(st.progressPercent || 0)}%` : t.updateStatusChecking;
       updateActionBtnEl.className = "compact";
       updateActionBtnEl.disabled = true;
     } else {
@@ -106,46 +319,40 @@ export function createPrefsController(deps) {
     const t = tr();
     const nav = document.getElementById("prefs-nav");
     if (!nav) return;
+    syncSearchLocale();
+    bindPrefsSearch();
     nav.textContent = "";
 
     let flatIdx = 0;
     for (const group of PREF_NAV_GROUPS) {
-      const groupLbl = document.createElement("div");
-      groupLbl.className = "prefs-nav-group-label";
-      groupLbl.textContent = t[group.groupKey];
-      nav.appendChild(groupLbl);
-
+      nav.appendChild(el("div", { className: "prefs-nav-group-label", text: t[group.groupKey] }));
       for (const item of group.items) {
         const idx = flatIdx++;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "prefs-nav-btn";
-        btn.setAttribute("role", "tab");
-        btn.setAttribute("data-tab", item.id);
-        btn.setAttribute("aria-selected", String(item.id === activePrefTab));
-        btn.appendChild(createSvgIcon(item.icon));
-        const span = document.createElement("span");
-        span.textContent = t[item.key];
-        btn.appendChild(span);
-
-        btn.addEventListener("click", () => switchPrefTab(item.id));
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            className: "prefs-nav-btn",
+            attrs: { role: "tab", "data-tab": item.id, "aria-selected": String(item.id === activePrefTab) },
+            onClick: () => void switchPrefTab(item.id),
+          },
+          createSvgIcon(item.icon),
+          el("span", { text: t[item.key] }),
+        );
         btn.addEventListener("keydown", (e) => {
           if (isImeActive(e)) return;
           let nextIdx = -1;
           if (e.key === "ArrowDown" || e.key === "ArrowRight") nextIdx = (idx + 1) % PREF_NAV_ITEMS.length;
-          else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
-            nextIdx = (idx - 1 + PREF_NAV_ITEMS.length) % PREF_NAV_ITEMS.length;
-          } else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "ArrowUp" || e.key === "ArrowLeft") nextIdx = (idx - 1 + PREF_NAV_ITEMS.length) % PREF_NAV_ITEMS.length;
+          else if (e.key === "Home") nextIdx = 0;
           else if (e.key === "End") nextIdx = PREF_NAV_ITEMS.length - 1;
           if (nextIdx >= 0) {
             e.preventDefault();
             const targetItem = PREF_NAV_ITEMS[nextIdx];
-            switchPrefTab(targetItem.id);
-            const nextBtn = nav.querySelector(`[data-tab="${targetItem.id}"]`);
-            if (nextBtn instanceof HTMLElement) nextBtn.focus();
+            void switchPrefTab(targetItem.id);
+            focusElement(nav.querySelector(`.prefs-nav-btn[data-tab="${targetItem.id}"]`));
           }
         });
-
         nav.appendChild(btn);
       }
     }
@@ -154,16 +361,12 @@ export function createPrefsController(deps) {
   async function renderPrefsServersPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-servers");
+    if (!panel) return;
     panel.textContent = "";
     if (!shellApi) return;
 
-    const addBtn = document.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "compact";
-    addBtn.appendChild(createSvgIcon("plus", "sm"));
-    addBtn.appendChild(document.createTextNode(t.connectWorkspace));
-    addBtn.addEventListener("click", () => void initLauncherView());
-    panel.appendChild(createPaneHeader(t.paneServersTitle, t.paneServersDesc, addBtn));
+    const addBtn = el("button", { type: "button", className: "compact primary", onClick: () => void initLauncherView() }, createSvgIcon("plus", "sm"), t.connectWorkspace);
+    panel.appendChild(createPaneHeader(t.paneServersTitle, "", addBtn));
 
     const [servers, active] = await Promise.all([
       shellApi.listServers().catch(() => []),
@@ -173,14 +376,18 @@ export function createPrefsController(deps) {
     setActiveServerId(active && active.id ? active.id : null);
     updateTopbar();
 
+    const focusTargetId = expandedPrefServerId;
+    if (focusTargetId && servers.some((s) => s.id === focusTargetId)) {
+      editingServerId = focusTargetId;
+      expandedPrefServerId = null;
+    } else if (editingServerId && !servers.some((s) => s.id === editingServerId)) {
+      editingServerId = null;
+    }
+
+    const listGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-workspaces" } });
     if (servers.length === 0) {
-      const grp = document.createElement("div");
-      grp.className = "settings-group";
-      const empty = document.createElement("div");
-      empty.className = "empty-inline";
-      empty.textContent = t.noServers;
-      grp.appendChild(empty);
-      panel.appendChild(grp);
+      listGrp.appendChild(el("div", { className: "empty-inline", text: t.noServers }));
+      panel.appendChild(listGrp);
       return;
     }
 
@@ -189,345 +396,260 @@ export function createPrefsController(deps) {
 
     servers.forEach((srv, idx) => {
       const isActive = srv.id === activeServerId;
-      const grp = document.createElement("div");
-      grp.className = "settings-group";
-      if (idx > 0) grp.style.marginTop = "14px";
+      const isEditing = srv.id === editingServerId;
+      const item = el("div", { className: "workspace-item", attrs: { "data-server-id": srv.id } });
+      const envDot = el("span", { className: srv.envColor ? `dot ${srv.envColor}` : "dot hidden" });
+      const nameSpan = el("span", { className: "row-title", text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) });
+      const titleLine = el(
+        "div",
+        { className: "row-title-line" },
+        envDot,
+        nameSpan,
+        isActive ? el("span", { className: "badge active", text: t.activeBadge }) : null,
+        idx < 9 ? el("kbd", { text: `${isMacPlatform() ? "⌘" : "Ctrl+"}${idx + 1}` }) : null,
+      );
 
-      const headRow = document.createElement("div");
-      headRow.className = "settings-row";
-
-      const titleLine = document.createElement("div");
-      titleLine.className = "row-title-line";
-      const envDot = document.createElement("span");
-      envDot.className = srv.envColor ? `dot ${srv.envColor}` : "dot hidden";
-      titleLine.appendChild(envDot);
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "row-title";
-      nameSpan.textContent = resolveFriendlyHostLabel(srv.url, displayServerTitle(srv));
-      titleLine.appendChild(nameSpan);
-      if (isActive) {
-        const badge = document.createElement("span");
-        badge.className = "badge active";
-        badge.textContent = t.activeBadge;
-        titleLine.appendChild(badge);
-      }
-      if (idx < 9) {
-        const k = document.createElement("kbd");
-        k.textContent = `⌘${idx + 1}`;
-        titleLine.appendChild(k);
-      }
-
-      const headActions = document.createElement("div");
-      headActions.className = "row-actions";
-
-      const testBtn = document.createElement("button");
-      testBtn.type = "button";
-      testBtn.className = "compact";
-      testBtn.textContent = t.testConnection;
-      testBtn.addEventListener("click", async () => {
-        testBtn.disabled = true;
-        testBtn.textContent = tr().testingConnection;
-        try {
-          const res = await shellApi.probeServer(srv.id, { force: true });
-          if (res && res.reachable && res.healthy) {
-            showToast(`${resolveFriendlyHostLabel(srv.url, displayServerTitle(srv))} — ${tr().testConnectedOk}`, {
-              kind: "ok",
-            });
-          } else {
-            showToast(formatProbeDiagnostic(res), { kind: "err" });
+      const openBtn = el("button", {
+        type: "button",
+        className: "compact",
+        text: isActive ? t.returnShort : t.openShort,
+        onClick: async () => {
+          openBtn.disabled = true;
+          try {
+            if (isActive) await shellApi.returnToServer();
+            else await shellApi.switchServer(srv.id);
+          } catch (err) {
+            showToast(humanizeError(err, tr().unreachable), { kind: "err" });
+          } finally {
+            openBtn.disabled = false;
           }
-        } catch (err) {
-          showToast(humanizeError(err, tr().unreachable), { kind: "err" });
-        } finally {
-          testBtn.disabled = false;
-          testBtn.textContent = tr().testConnection;
-        }
+        },
       });
+      const editBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "compact workspace-edit-btn",
+          attrs: { "aria-expanded": String(isEditing), "data-edit-server": srv.id },
+          onClick: () => {
+            editingServerId = isEditing ? null : srv.id;
+            void renderPrefsServersPanel();
+          },
+        },
+        el("span", { text: isEditing ? t.collapseLabel : t.editLabel }),
+        createSvgIcon("chevron-down", "sm"),
+      );
+      const delBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "icon-btn danger-icon",
+          title: t.removeAria,
+          attrs: { "aria-label": t.removeAria },
+          onClick: () => {
+            setPendingDeleteServerId(getPendingDeleteServerId() === srv.id ? null : srv.id);
+            void renderPrefsServersPanel();
+          },
+        },
+        createSvgIcon("trash", "sm"),
+      );
 
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "compact";
-      openBtn.textContent = t.openServer;
-      openBtn.addEventListener("click", async () => {
-        openBtn.disabled = true;
-        try {
-          await shellApi.switchServer(srv.id);
-        } catch (err) {
-          showToast(humanizeError(err, tr().unreachable), { kind: "err" });
-        } finally {
-          openBtn.disabled = false;
-        }
-      });
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "icon-btn danger-icon";
-      delBtn.setAttribute("aria-label", t.removeAria);
-      delBtn.title = t.removeAria;
-      delBtn.appendChild(createSvgIcon("trash", "sm"));
-      delBtn.addEventListener("click", () => {
-        setPendingDeleteServerId(getPendingDeleteServerId() === srv.id ? null : srv.id);
-        void renderPrefsServersPanel();
-      });
-
-      headActions.appendChild(testBtn);
-      headActions.appendChild(openBtn);
-      headActions.appendChild(delBtn);
-
-      headRow.appendChild(titleLine);
-      headRow.appendChild(headActions);
-      grp.appendChild(headRow);
+      item.appendChild(el("div", { className: "workspace-row" }, titleLine, el("div", { className: "row-actions" }, openBtn, editBtn, delBtn)));
 
       if (pendingDeleteServerId === srv.id) {
-        const confirmRow = document.createElement("div");
-        confirmRow.className = "inline-confirm";
-        const msg = document.createElement("span");
-        msg.className = "inline-confirm-text";
-        msg.textContent = t.removeConsequence;
-        const acts = document.createElement("div");
-        acts.className = "row-actions";
-        const cBtn = document.createElement("button");
-        cBtn.type = "button";
-        cBtn.className = "compact";
-        cBtn.textContent = t.cancel;
-        cBtn.addEventListener("click", () => {
-          setPendingDeleteServerId(null);
-          void renderPrefsServersPanel();
+        const confirmBtn = el("button", {
+          type: "button",
+          className: "compact danger",
+          text: t.confirmRemove,
+          onClick: async () => {
+            confirmBtn.disabled = true;
+            try {
+              setPendingDeleteServerId(null);
+              if (editingServerId === srv.id) editingServerId = null;
+              await shellApi.removeServer(srv.id);
+              await renderPrefsServersPanel();
+            } catch (err) {
+              showToast(humanizeError(err), { kind: "err" });
+            }
+          },
         });
-        const okBtn = document.createElement("button");
-        okBtn.type = "button";
-        okBtn.className = "compact danger";
-        okBtn.textContent = t.confirmRemove;
-        okBtn.addEventListener("click", async () => {
-          okBtn.disabled = true;
-          try {
-            setPendingDeleteServerId(null);
-            await shellApi.removeServer(srv.id);
-            await renderPrefsServersPanel();
-          } catch (err) {
-            showToast(humanizeError(err), { kind: "err" });
-          }
-        });
-        acts.appendChild(cBtn);
-        acts.appendChild(okBtn);
-        confirmRow.appendChild(msg);
-        confirmRow.appendChild(acts);
-        grp.appendChild(confirmRow);
+        item.appendChild(
+          el(
+            "div",
+            { className: "inline-confirm" },
+            el("span", { className: "inline-confirm-text", text: t.removeConsequence }),
+            el("div", { className: "row-actions" }, el("button", { type: "button", className: "compact", text: t.cancel, onClick: () => { setPendingDeleteServerId(null); void renderPrefsServersPanel(); } }), confirmBtn),
+          ),
+        );
       }
 
-      const formRow = document.createElement("div");
-      formRow.className = "settings-row stack";
-      const grid = document.createElement("div");
-      grid.className = "field-grid";
-
-      const aliasGroup = document.createElement("div");
-      aliasGroup.className = "field-group";
-      const aliasLabel = document.createElement("label");
-      aliasLabel.className = "field-label";
-      aliasLabel.textContent = t.fieldAlias;
-      const aliasInput = document.createElement("input");
-      aliasInput.type = "text";
-      aliasInput.placeholder = t.aliasPlaceholder;
-      aliasInput.value = srv.alias || "";
-      aliasInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !isImeActive(e)) aliasInput.blur();
-      });
-      aliasInput.addEventListener("change", async () => {
-        try {
-          const updated = await shellApi.updateServer(srv.id, {
-            alias: aliasInput.value.trim() || null,
-          });
-          nameSpan.textContent = resolveFriendlyHostLabel(updated.url, displayServerTitle(updated));
-          showToast(tr().saved, { kind: "ok" });
-        } catch (err) {
-          showToast(humanizeError(err), { kind: "err" });
-        }
-      });
-      aliasGroup.appendChild(aliasLabel);
-      aliasGroup.appendChild(aliasInput);
-
-      const urlGroup = document.createElement("div");
-      urlGroup.className = "field-group";
-      const urlLabel = document.createElement("label");
-      urlLabel.className = "field-label";
-      urlLabel.textContent = t.fieldUrl;
-      const urlEdit = document.createElement("input");
-      urlEdit.type = "url";
-      urlEdit.placeholder = t.urlEditPlaceholder;
-      urlEdit.value = srv.url;
-      urlEdit.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !isImeActive(e)) urlEdit.blur();
-      });
-      urlEdit.addEventListener("change", async () => {
-        const nextUrl = urlEdit.value.trim();
-        if (!nextUrl || nextUrl === srv.url) return;
-        try {
-          const updated = await shellApi.updateServer(srv.id, { url: nextUrl });
-          srv.url = updated.url;
-          urlEdit.value = updated.url;
-          showToast(tr().saved, { kind: "ok" });
-        } catch (err) {
-          urlEdit.value = srv.url;
-          showToast(humanizeError(err), { kind: "err" });
-        }
-      });
-      urlGroup.appendChild(urlLabel);
-      urlGroup.appendChild(urlEdit);
-
-      const envGroup = document.createElement("div");
-      envGroup.className = "field-group full";
-      const envLabel = document.createElement("span");
-      envLabel.className = "field-label";
-      envLabel.textContent = t.fieldEnv;
-      const envSeg = createSegmentedControl(
-        [
-          { value: "", label: t.envNone },
-          { value: "prod", label: t.envProd, dotClass: "prod" },
-          { value: "personal", label: t.envPersonal, dotClass: "personal" },
-          { value: "dev", label: t.envDev, dotClass: "dev" },
-        ],
-        srv.envColor || "",
-        async (val) => {
-          const nextEnv = val || null;
-          await shellApi.updateServer(srv.id, { envColor: nextEnv });
-          envDot.className = nextEnv ? `dot ${nextEnv}` : "dot hidden";
-          showToast(tr().saved, { kind: "ok" });
-        },
-        showToast,
-      );
-      envGroup.appendChild(envLabel);
-      envGroup.appendChild(envSeg);
-
-      const trustGroup = document.createElement("div");
-      trustGroup.className = "field-group full";
-      const trustLabel = document.createElement("span");
-      trustLabel.className = "field-label";
-      trustLabel.textContent = t.fieldTrust;
-      const trustGrid = document.createElement("div");
-      trustGrid.className = "trust-grid";
-
-      const currentTrust = srv.trustLevel || "standard";
-      const trustDefs = [
-        { val: "standard", title: t.trustStandardTitle, desc: t.trustStandardDesc },
-        { val: "trusted", title: t.trustTrustedTitle, desc: t.trustTrustedDesc },
-      ];
-      for (const td of trustDefs) {
-        const optBtn = document.createElement("button");
-        optBtn.type = "button";
-        optBtn.className = "trust-option";
-        optBtn.setAttribute("aria-pressed", String(currentTrust === td.val));
-        const tt = document.createElement("span");
-        tt.className = "trust-option-title";
-        tt.textContent = td.title;
-        const dd = document.createElement("span");
-        dd.className = "trust-option-desc";
-        dd.textContent = td.desc;
-        optBtn.appendChild(tt);
-        optBtn.appendChild(dd);
-        optBtn.addEventListener("click", async () => {
-          if (optBtn.getAttribute("aria-pressed") === "true") return;
+      if (isEditing) {
+        const aliasInput = /** @type {HTMLInputElement} */ (el("input", { type: "text", placeholder: t.aliasPlaceholder, value: srv.alias || "", attrs: { "data-field": "alias" } }));
+        aliasInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && !isImeActive(e)) aliasInput.blur(); });
+        aliasInput.addEventListener("change", async () => {
           try {
-            await shellApi.updateServer(srv.id, { trustLevel: td.val });
-            for (const c of trustGrid.querySelectorAll(".trust-option")) {
-              c.setAttribute("aria-pressed", String(c === optBtn));
-            }
+            const updated = await shellApi.updateServer(srv.id, { alias: aliasInput.value.trim() || null });
+            nameSpan.textContent = resolveFriendlyHostLabel(updated.url || srv.url, displayServerTitle(updated));
             showToast(tr().saved, { kind: "ok" });
           } catch (err) {
             showToast(humanizeError(err), { kind: "err" });
           }
         });
-        trustGrid.appendChild(optBtn);
-      }
-      trustGroup.appendChild(trustLabel);
-      trustGroup.appendChild(trustGrid);
 
-      grid.appendChild(aliasGroup);
-      grid.appendChild(urlGroup);
-      grid.appendChild(envGroup);
-      grid.appendChild(trustGroup);
-      formRow.appendChild(grid);
-      grp.appendChild(formRow);
-
-      if (srv.pinnedCertSpkiSha256) {
-        const pinRow = document.createElement("div");
-        pinRow.className = "settings-row";
-
-        const copy = document.createElement("div");
-        copy.className = "row-copy";
-        const lbl = document.createElement("div");
-        lbl.className = "row-label";
-        lbl.appendChild(createSvgIcon("lock", "sm"));
-        lbl.appendChild(document.createTextNode(t.pinnedCert));
-        const fp = document.createElement("div");
-        fp.className = "row-sub mono";
-        const rawFp = srv.pinnedCertSpkiSha256;
-        fp.textContent = `${rawFp.slice(0, 16)}…${rawFp.slice(-12)}`;
-        copy.appendChild(lbl);
-        copy.appendChild(fp);
-
-        const acts = document.createElement("div");
-        acts.className = "row-actions";
-        const cpBtn = document.createElement("button");
-        cpBtn.type = "button";
-        cpBtn.className = "compact";
-        cpBtn.textContent = t.copy;
-        cpBtn.addEventListener("click", () => void copyToClipboard(`sha256:${rawFp}`));
-
-        const clearPinBtn = document.createElement("button");
-        clearPinBtn.type = "button";
-        clearPinBtn.className = "compact";
-        clearPinBtn.textContent = t.clearPin;
-        clearPinBtn.addEventListener("click", async () => {
-          clearPinBtn.disabled = true;
+        const urlEdit = /** @type {HTMLInputElement} */ (el("input", { type: "url", placeholder: t.urlEditPlaceholder, value: srv.url, attrs: { "data-field": "url" } }));
+        urlEdit.addEventListener("keydown", (e) => { if (e.key === "Enter" && !isImeActive(e)) urlEdit.blur(); });
+        urlEdit.addEventListener("change", async () => {
+          const nextUrl = urlEdit.value.trim();
+          if (!nextUrl || nextUrl === srv.url) return;
           try {
-            await shellApi.updateServer(srv.id, { pinnedCertSpkiSha256: null });
-            showToast(tr().pinCleared, { kind: "ok" });
-            await renderPrefsServersPanel();
+            const updated = await shellApi.updateServer(srv.id, { url: nextUrl });
+            srv.url = updated.url || nextUrl;
+            urlEdit.value = srv.url;
+            showToast(tr().saved, { kind: "ok" });
           } catch (err) {
+            urlEdit.value = srv.url;
             showToast(humanizeError(err), { kind: "err" });
-          } finally {
-            clearPinBtn.disabled = false;
           }
         });
 
-        acts.appendChild(cpBtn);
-        acts.appendChild(clearPinBtn);
-        pinRow.appendChild(copy);
-        pinRow.appendChild(acts);
-        grp.appendChild(pinRow);
+        const envSeg = createSegmentedControl(
+          [
+            { value: "", label: t.envNone },
+            { value: "prod", label: t.envProd, dotClass: "prod" },
+            { value: "personal", label: t.envPersonal, dotClass: "personal" },
+            { value: "dev", label: t.envDev, dotClass: "dev" },
+          ],
+          srv.envColor || "",
+          async (val) => {
+            const nextEnv = val || null;
+            await shellApi.updateServer(srv.id, { envColor: nextEnv });
+            envDot.className = nextEnv ? `dot ${nextEnv}` : "dot hidden";
+            showToast(tr().saved, { kind: "ok" });
+          },
+          showToast,
+        );
+
+        const trustGrid = el("div", { className: "trust-grid" });
+        const currentTrust = srv.trustLevel || "standard";
+        for (const td of [
+          { val: "standard", title: t.trustStandardTitle, desc: t.trustStandardDesc },
+          { val: "trusted", title: t.trustTrustedTitle, desc: t.trustTrustedDesc },
+        ]) {
+          const optBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "trust-option",
+              attrs: { "aria-pressed": String(currentTrust === td.val) },
+              onClick: async () => {
+                if (optBtn.getAttribute("aria-pressed") === "true") return;
+                try {
+                  await shellApi.updateServer(srv.id, { trustLevel: td.val });
+                  for (const c of trustGrid.querySelectorAll(".trust-option")) c.setAttribute("aria-pressed", String(c === optBtn));
+                  showToast(tr().saved, { kind: "ok" });
+                } catch (err) {
+                  showToast(humanizeError(err), { kind: "err" });
+                }
+              },
+            },
+            el("span", { className: "trust-option-title", text: td.title }),
+            el("span", { className: "trust-option-desc", text: td.desc }),
+          );
+          trustGrid.appendChild(optBtn);
+        }
+
+        const testBtn = el("button", {
+          type: "button",
+          className: "compact",
+          text: t.testConnection,
+          onClick: async () => {
+            testBtn.disabled = true;
+            testBtn.textContent = tr().testingConnection;
+            try {
+              const res = await shellApi.probeServer(srv.id, { force: true });
+              if (res && res.reachable && res.healthy) showToast(`${resolveFriendlyHostLabel(srv.url, displayServerTitle(srv))} — ${tr().testConnectedOk}`, { kind: "ok" });
+              else showToast(formatProbeDiagnostic(res), { kind: "err" });
+            } catch (err) {
+              showToast(humanizeError(err, tr().unreachable), { kind: "err" });
+            } finally {
+              testBtn.disabled = false;
+              testBtn.textContent = tr().testConnection;
+            }
+          },
+        });
+
+        const editor = el(
+          "div",
+          { className: "workspace-editor" },
+          el(
+            "div",
+            { className: "field-grid" },
+            el("div", { className: "field-group" }, el("label", { className: "field-label", text: t.fieldAlias }), aliasInput),
+            el("div", { className: "field-group" }, el("label", { className: "field-label", text: t.fieldUrl }), urlEdit),
+            el("div", { className: "field-group full" }, el("span", { className: "field-label", text: t.fieldEnv }), envSeg),
+            el("div", { className: "field-group full" }, el("span", { className: "field-label", text: t.fieldTrust }), trustGrid),
+          ),
+          el("div", { className: "workspace-editor-foot" }, testBtn),
+        );
+
+        if (srv.pinnedCertSpkiSha256) {
+          const rawFp = srv.pinnedCertSpkiSha256;
+          const clearPinBtn = el("button", {
+            type: "button",
+            className: "compact",
+            text: t.clearPin,
+            onClick: async () => {
+              clearPinBtn.disabled = true;
+              try {
+                await shellApi.updateServer(srv.id, { pinnedCertSpkiSha256: null });
+                showToast(tr().pinCleared, { kind: "ok" });
+                await renderPrefsServersPanel();
+              } catch (err) {
+                showToast(humanizeError(err), { kind: "err" });
+              } finally {
+                clearPinBtn.disabled = false;
+              }
+            },
+          });
+          editor.appendChild(
+            el(
+              "div",
+              { className: "workspace-cert-bar" },
+              el("div", { className: "row-copy" }, el("div", { className: "row-label" }, createSvgIcon("lock", "sm"), t.pinnedCert), el("div", { className: "row-sub mono", text: `${rawFp.slice(0, 16)}…${rawFp.slice(-12)}` })),
+              el("div", { className: "row-actions" }, el("button", { type: "button", className: "compact", text: t.copy, onClick: () => void copyToClipboard(`sha256:${rawFp}`) }), clearPinBtn),
+            ),
+          );
+        }
+
+        item.appendChild(editor);
+        if (focusTargetId && focusTargetId === srv.id) {
+          requestAnimationFrame(() => {
+            if (typeof item.scrollIntoView === "function") item.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            aliasInput.focus();
+          });
+        }
       }
 
-      panel.appendChild(grp);
-      if (expandedPrefServerId && expandedPrefServerId === srv.id) {
-        expandedPrefServerId = null;
-        requestAnimationFrame(() => {
-          grp.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          aliasInput.focus();
-        });
-      }
+      listGrp.appendChild(item);
     });
+
+    panel.appendChild(listGrp);
   }
 
   async function renderPrefsCapabilitiesPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-capabilities");
+    if (!panel) return;
     panel.textContent = "";
     if (!shellApi) return;
 
-    panel.appendChild(createPaneHeader(t.paneCapTitle, t.paneCapDesc));
-
+    panel.appendChild(createPaneHeader(t.paneCapTitle, ""));
     const [servers, active] = await Promise.all([
       shellApi.listServers().catch(() => []),
       shellApi.getActiveServer().catch(() => null),
     ]);
     if (servers.length === 0) {
-      const grp = document.createElement("div");
-      grp.className = "settings-group";
-      const empty = document.createElement("div");
-      empty.className = "empty-inline";
-      empty.textContent = t.noServers;
-      grp.appendChild(empty);
-      panel.appendChild(grp);
+      panel.appendChild(el("div", { className: "settings-group" }, el("div", { className: "empty-inline", text: t.noServers })));
       return;
     }
 
@@ -535,61 +657,32 @@ export function createPrefsController(deps) {
       selectedCapServerId = (active && active.id) || servers[0].id;
     }
 
-    const selGrp = document.createElement("div");
-    selGrp.className = "settings-group";
-    const selRow = document.createElement("div");
-    selRow.className = "settings-row";
-    const selLabel = document.createElement("span");
-    selLabel.className = "row-label";
-    selLabel.textContent = t.targetServer;
-    const srvSelect = document.createElement("select");
-    srvSelect.style.maxWidth = "340px";
+    const srvSelect = /** @type {HTMLSelectElement} */ (el("select"));
+    srvSelect.style.maxWidth = "320px";
     for (const srv of servers) {
-      const opt = document.createElement("option");
-      opt.value = srv.id;
-      opt.textContent = resolveFriendlyHostLabel(srv.url, displayServerTitle(srv));
+      const opt = /** @type {HTMLOptionElement} */ (el("option", { value: srv.id, text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) }));
       opt.selected = srv.id === selectedCapServerId;
       srvSelect.appendChild(opt);
     }
     srvSelect.addEventListener("change", () => {
       selectedCapServerId = srvSelect.value;
+      watchFolderAddOpen = false;
       void renderPrefsCapabilitiesPanel();
     });
-    selRow.appendChild(selLabel);
-    selRow.appendChild(srvSelect);
-    selGrp.appendChild(selRow);
-    panel.appendChild(selGrp);
+    panel.appendChild(el("div", { className: "settings-group" }, el("div", { className: "settings-row" }, el("span", { className: "row-label", text: t.targetServer }), srvSelect)));
 
     const cfg = await shellApi.getServerCapabilities(selectedCapServerId).catch(() => null);
     if (!cfg) return;
 
-    if (cfg.computeError === "NODE_UNBOUND") {
-      const notice = document.createElement("div");
-      notice.className = "notice-bar";
+    if (cfg.computeError === "NODE_UNBOUND" || cfg.computeError === "INSECURE_ORIGIN" || cfg.secureOrigin === false) {
+      const notice = el("div", { className: "notice-bar", text: cfg.computeError === "NODE_UNBOUND" ? t.computeUnbound : t.computeInsecure });
       notice.style.marginTop = "14px";
-      notice.textContent = t.computeUnbound;
-      panel.appendChild(notice);
-    } else if (cfg.computeError === "INSECURE_ORIGIN" || cfg.secureOrigin === false) {
-      const notice = document.createElement("div");
-      notice.className = "notice-bar";
-      notice.style.marginTop = "14px";
-      notice.textContent = t.computeInsecure;
       panel.appendChild(notice);
     }
 
-    const wsTitle = document.createElement("div");
-    wsTitle.className = "group-title";
-    wsTitle.textContent = t.reverseWsSection;
-    panel.appendChild(wsTitle);
-
-    const wsGrp = document.createElement("div");
-    wsGrp.className = "settings-group";
-
+    panel.appendChild(el("div", { className: "group-title", text: t.reverseWsSection }));
     const wsLoc = localizeWsState(cfg.wsState, cfg.bound);
-    const wsBadge = document.createElement("span");
-    wsBadge.className = wsLoc.kind ? `badge ${wsLoc.kind}` : "badge";
-    wsBadge.textContent = wsLoc.label;
-
+    const wsBadge = el("span", { className: wsLoc.kind ? `badge ${wsLoc.kind}` : "badge", text: wsLoc.label });
     const { row: wsRow } = createSettingsToggleRow(
       t.reverseWsToggle,
       t.reverseWsDesc,
@@ -597,44 +690,31 @@ export function createPrefsController(deps) {
       async (enabled, sw) => {
         const nextCfg = await shellApi.setServerComputeEnabled(selectedCapServerId, enabled);
         sw.setAttribute("aria-checked", String(Boolean(nextCfg.computeEnabled)));
-        if (nextCfg.computeError === "NODE_UNBOUND") {
-          showToast(tr().computeUnbound, { kind: "warn", durationMs: 4000 });
-        } else if (nextCfg.computeError === "INSECURE_ORIGIN") {
-          showToast(tr().computeInsecure, { kind: "warn", durationMs: 4000 });
-        }
+        if (nextCfg.computeError === "NODE_UNBOUND") showToast(tr().computeUnbound, { kind: "warn", durationMs: 4000 });
+        else if (nextCfg.computeError === "INSECURE_ORIGIN") showToast(tr().computeInsecure, { kind: "warn", durationMs: 4000 });
         await renderPrefsCapabilitiesPanel();
       },
       showToast,
       wsBadge,
     );
-    wsGrp.appendChild(wsRow);
-    panel.appendChild(wsGrp);
+    panel.appendChild(el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-compute" } }, wsRow));
 
-    const capTitle = document.createElement("div");
-    capTitle.className = "group-title";
-    capTitle.textContent = t.capabilitiesSection;
-    panel.appendChild(capTitle);
-
-    const capGrp = document.createElement("div");
-    capGrp.className = "settings-group";
+    panel.appendChild(el("div", { className: "group-title", text: t.capabilitiesSection }));
+    const capGrp = el("div", { className: "settings-group" });
     const groups = Object.assign({}, cfg.localCapabilities || {});
-    const groupDefs = [
+    for (const [key, label, desc, requiresSecure] of [
       ["localFiles", t.groupFiles, t.groupFilesDesc, false],
       ["browserAutomation", t.groupBrowser, t.groupBrowserDesc, false],
       ["localCliAgents", t.groupCli, t.groupCliDesc, true],
       ["localModelBridge", t.groupModel, t.groupModelDesc, true],
-    ];
-
-    for (const [key, label, desc, requiresSecure] of groupDefs) {
+    ]) {
       const { row, sw } = createSettingsToggleRow(
         label,
         desc,
         Boolean(groups[key]),
         async (nextVal) => {
           try {
-            const updated = await shellApi.setServerLocalCapabilities(selectedCapServerId, {
-              [key]: nextVal,
-            });
+            const updated = await shellApi.setServerLocalCapabilities(selectedCapServerId, { [key]: nextVal });
             groups[key] = Boolean(updated[key]);
             sw.setAttribute("aria-checked", String(Boolean(updated[key])));
             showToast(tr().saved, { kind: "ok" });
@@ -653,288 +733,194 @@ export function createPrefsController(deps) {
     }
     panel.appendChild(capGrp);
 
-    const rootsHeader = document.createElement("div");
-    rootsHeader.className = "group-title";
-    const rootsLabel = document.createElement("span");
-    rootsLabel.textContent = t.allowedRoots;
-    const addRootBtn = document.createElement("button");
-    addRootBtn.type = "button";
-    addRootBtn.className = "compact";
-    addRootBtn.appendChild(createSvgIcon("plus", "sm"));
-    addRootBtn.appendChild(document.createTextNode(t.addDirectory));
-    addRootBtn.addEventListener("click", async () => {
-      try {
-        const res = await shellApi.selectServerAllowedRoot(selectedCapServerId);
-        if (res && !res.canceled) {
-          showToast(tr().saved, { kind: "ok" });
-          await renderPrefsCapabilitiesPanel();
-        }
-      } catch (err) {
-        showToast(humanizeError(err), { kind: "err" });
-      }
-    });
-    rootsHeader.appendChild(rootsLabel);
-    rootsHeader.appendChild(addRootBtn);
-    panel.appendChild(rootsHeader);
+    panel.appendChild(
+      el(
+        "div",
+        { className: "group-title" },
+        el("span", { text: t.allowedRoots }),
+        el("button", {
+          type: "button",
+          className: "compact",
+          onClick: async () => {
+            try {
+              const res = await shellApi.selectServerAllowedRoot(selectedCapServerId);
+              if (res && !res.canceled) {
+                showToast(tr().saved, { kind: "ok" });
+                await renderPrefsCapabilitiesPanel();
+              }
+            } catch (err) {
+              showToast(humanizeError(err), { kind: "err" });
+            }
+          },
+        }, createSvgIcon("plus", "sm"), t.addDirectory),
+      ),
+    );
 
-    const rootsGrp = document.createElement("div");
-    rootsGrp.className = "settings-group";
+    const rootsGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-roots" } });
     const roots = Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [];
     if (roots.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-inline";
-      empty.textContent = t.noRoots;
-      rootsGrp.appendChild(empty);
+      rootsGrp.appendChild(el("div", { className: "empty-inline", text: t.noRoots }));
     } else {
       for (const rootPath of roots) {
-        const row = document.createElement("div");
-        row.className = "settings-row";
-
-        const pathBtn = document.createElement("button");
-        pathBtn.type = "button";
-        pathBtn.className = "path-btn mono-path";
-        pathBtn.title = t.revealInFinder;
-        pathBtn.textContent = rootPath;
-        pathBtn.addEventListener("click", () => {
-          if (typeof shellApi.revealPath === "function") {
-            void shellApi.revealPath(rootPath).catch(() => {});
-          }
-        });
-
-        const acts = document.createElement("div");
-        acts.className = "row-actions";
-
-        if (typeof shellApi.revealPath === "function") {
-          const revealBtn = document.createElement("button");
-          revealBtn.type = "button";
-          revealBtn.className = "icon-btn";
-          revealBtn.setAttribute("aria-label", t.revealInFinder);
-          revealBtn.title = t.revealInFinder;
-          revealBtn.appendChild(createSvgIcon("folder", "sm"));
-          revealBtn.addEventListener("click", () => {
-            void shellApi.revealPath(rootPath).catch(() => {});
-          });
-          acts.appendChild(revealBtn);
-        }
-
-        const rmBtn = document.createElement("button");
-        rmBtn.type = "button";
-        rmBtn.className = "icon-btn danger-icon";
-        rmBtn.setAttribute("aria-label", t.removeRootAria);
-        rmBtn.title = t.removeRootAria;
-        rmBtn.appendChild(createSvgIcon("trash", "sm"));
-        rmBtn.addEventListener("click", async () => {
-          try {
-            await shellApi.removeServerAllowedRoot(selectedCapServerId, rootPath);
-            showToast(tr().rootRemoved, {
-              kind: "ok",
-              actionLabel: tr().reAddDirectory,
-              onAction: async () => {
-                const res = await shellApi.selectServerAllowedRoot(selectedCapServerId).catch(() => null);
-                if (res && !res.canceled) await renderPrefsCapabilitiesPanel();
-              },
-            });
-            await renderPrefsCapabilitiesPanel();
-          } catch (err) {
-            showToast(humanizeError(err), { kind: "err" });
-          }
-        });
-        acts.appendChild(rmBtn);
-
-        row.appendChild(pathBtn);
-        row.appendChild(acts);
-        rootsGrp.appendChild(row);
+        const reveal = () => { if (typeof shellApi.revealPath === "function") void shellApi.revealPath(rootPath).catch(() => {}); };
+        rootsGrp.appendChild(
+          el(
+            "div",
+            { className: "settings-row" },
+            el("button", { type: "button", className: "path-btn mono-path", title: t.revealInFinder, text: rootPath, onClick: reveal }),
+            el(
+              "div",
+              { className: "row-actions" },
+              typeof shellApi.revealPath === "function"
+                ? el("button", { type: "button", className: "icon-btn", title: t.revealInFinder, attrs: { "aria-label": t.revealInFinder }, onClick: reveal }, createSvgIcon("folder", "sm"))
+                : null,
+              el("button", {
+                type: "button",
+                className: "icon-btn danger-icon",
+                title: t.removeRootAria,
+                attrs: { "aria-label": t.removeRootAria },
+                onClick: async () => {
+                  try {
+                    await shellApi.removeServerAllowedRoot(selectedCapServerId, rootPath);
+                    showToast(tr().rootRemoved, {
+                      kind: "ok",
+                      actionLabel: tr().reAddDirectory,
+                      onAction: async () => {
+                        const res = await shellApi.selectServerAllowedRoot(selectedCapServerId).catch(() => null);
+                        if (res && !res.canceled) await renderPrefsCapabilitiesPanel();
+                      },
+                    });
+                    await renderPrefsCapabilitiesPanel();
+                  } catch (err) {
+                    showToast(humanizeError(err), { kind: "err" });
+                  }
+                },
+              }, createSvgIcon("trash", "sm")),
+            ),
+          ),
+        );
       }
     }
     panel.appendChild(rootsGrp);
 
     if (typeof shellApi.listWatchFolders === "function") {
-      const wfHeader = document.createElement("div");
-      wfHeader.className = "group-title";
-      const wfLabel = document.createElement("span");
-      wfLabel.textContent = t.watchFoldersSection;
-      wfHeader.appendChild(wfLabel);
-      panel.appendChild(wfHeader);
+      const toggleWfBtn = el("button", {
+        type: "button",
+        className: "compact watch-folder-toggle-btn",
+        attrs: { "aria-expanded": String(watchFolderAddOpen) },
+        onClick: () => {
+          watchFolderAddOpen = !watchFolderAddOpen;
+          void renderPrefsCapabilitiesPanel();
+        },
+      }, createSvgIcon(watchFolderAddOpen ? "x" : "plus", "sm"), watchFolderAddOpen ? t.cancel : t.addWatchFolder);
+      panel.appendChild(el("div", { className: "group-title" }, el("span", { text: t.watchFoldersSection }), toggleWfBtn));
 
-      const wfGrp = document.createElement("div");
-      wfGrp.className = "settings-group";
+      const wfGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-watch-folders" } });
 
-      const addRow = document.createElement("div");
-      addRow.className = "settings-row stack";
-      const addDesc = document.createElement("div");
-      addDesc.className = "row-sub";
-      addDesc.style.marginTop = "0";
-      addDesc.textContent = t.watchFoldersDesc;
-      addRow.appendChild(addDesc);
-
-      const addControls = document.createElement("div");
-      addControls.style.display = "flex";
-      addControls.style.flexWrap = "wrap";
-      addControls.style.gap = "8px";
-      addControls.style.alignItems = "center";
-
-      const spaceInput = document.createElement("input");
-      spaceInput.type = "text";
-      spaceInput.value = "personal";
-      spaceInput.placeholder = t.watchFolderSpacePlaceholder;
-      spaceInput.setAttribute("aria-label", t.watchFolderSpacePlaceholder);
-      spaceInput.style.flex = "1 1 150px";
-      spaceInput.style.minWidth = "130px";
-      spaceInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !isImeActive(e)) spaceInput.blur();
-      });
-
-      const prefixInput = document.createElement("input");
-      prefixInput.type = "text";
-      prefixInput.value = "";
-      prefixInput.placeholder = t.watchFolderPrefixPlaceholder;
-      prefixInput.setAttribute("aria-label", t.watchFolderPrefixPlaceholder);
-      prefixInput.style.flex = "1 1 150px";
-      prefixInput.style.minWidth = "130px";
-      prefixInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !isImeActive(e)) prefixInput.blur();
-      });
-
-      const addWfBtn = document.createElement("button");
-      addWfBtn.type = "button";
-      addWfBtn.className = "compact primary";
-      addWfBtn.appendChild(createSvgIcon("plus", "sm"));
-      addWfBtn.appendChild(document.createTextNode(t.addWatchFolder));
-      addWfBtn.addEventListener("click", async () => {
-        const spaceSlug = spaceInput.value.trim() || "personal";
-        const remotePrefix = prefixInput.value.trim();
-        addWfBtn.disabled = true;
-        try {
-          const res = await shellApi.addWatchFolder({
-            serverId: selectedCapServerId,
-            spaceSlug,
-            ...(remotePrefix ? { remotePrefix } : {}),
-          });
-          if (res && !res.canceled) {
-            showToast(tr().saved, { kind: "ok" });
-            await renderPrefsCapabilitiesPanel();
-          }
-        } catch (err) {
-          showToast(humanizeError(err), { kind: "err" });
-        } finally {
-          addWfBtn.disabled = false;
-        }
-      });
-
-      addControls.appendChild(spaceInput);
-      addControls.appendChild(prefixInput);
-      addControls.appendChild(addWfBtn);
-      addRow.appendChild(addControls);
-      wfGrp.appendChild(addRow);
+      if (watchFolderAddOpen) {
+        const spaceInput = /** @type {HTMLInputElement} */ (el("input", { type: "text", value: "personal", placeholder: t.watchFolderSpacePlaceholder, attrs: { "aria-label": t.watchFolderSpacePlaceholder } }));
+        const prefixInput = /** @type {HTMLInputElement} */ (el("input", { type: "text", value: "", placeholder: t.watchFolderPrefixPlaceholder, attrs: { "aria-label": t.watchFolderPrefixPlaceholder } }));
+        for (const inp of [spaceInput, prefixInput]) inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !isImeActive(e)) inp.blur(); });
+        const confirmWfBtn = el("button", {
+          type: "button",
+          className: "compact primary",
+          onClick: async () => {
+            confirmWfBtn.disabled = true;
+            try {
+              const spaceSlug = spaceInput.value.trim() || "personal";
+              const remotePrefix = prefixInput.value.trim();
+              const res = await shellApi.addWatchFolder({ serverId: selectedCapServerId, spaceSlug, ...(remotePrefix ? { remotePrefix } : {}) });
+              if (res && !res.canceled) {
+                watchFolderAddOpen = false;
+                showToast(tr().saved, { kind: "ok" });
+                await renderPrefsCapabilitiesPanel();
+              }
+            } catch (err) {
+              showToast(humanizeError(err), { kind: "err" });
+            } finally {
+              confirmWfBtn.disabled = false;
+            }
+          },
+        }, createSvgIcon("plus", "sm"), t.watchFolderChooseAdd);
+        wfGrp.appendChild(
+          el(
+            "div",
+            { className: "watch-folder-drawer" },
+            el("div", { className: "row-sub", text: t.watchFoldersDesc }),
+            el("div", { className: "watch-folder-inputs" }, spaceInput, prefixInput),
+            el("div", { className: "watch-folder-drawer-foot" }, el("button", { type: "button", className: "compact", text: t.cancel, onClick: () => { watchFolderAddOpen = false; void renderPrefsCapabilitiesPanel(); } }), confirmWfBtn),
+          ),
+        );
+      }
 
       const watchFolders = await shellApi.listWatchFolders(selectedCapServerId).catch(() => []);
       if (!Array.isArray(watchFolders) || watchFolders.length === 0) {
-        const emptyWf = document.createElement("div");
-        emptyWf.className = "empty-inline";
-        emptyWf.textContent = t.noWatchFolders;
-        wfGrp.appendChild(emptyWf);
+        wfGrp.appendChild(el("div", { className: "empty-inline", text: t.noWatchFolders }));
       } else {
         for (const wf of watchFolders) {
-          const wfRow = document.createElement("div");
-          wfRow.className = "settings-row";
-
-          const copy = document.createElement("div");
-          copy.className = "row-copy";
-
-          const topLine = document.createElement("div");
-          topLine.className = "row-label";
+          const dirBtn = el("button", { type: "button", className: "path-btn mono-path", title: t.revealInFinder, text: wf.localDir, onClick: () => { if (typeof shellApi.revealPath === "function") void shellApi.revealPath(wf.localDir).catch(() => {}); } });
+          dirBtn.style.paddingLeft = "0";
+          const topLine = el("div", { className: "row-label" }, dirBtn, el("span", { className: "badge mono", text: wf.remotePrefix ? `${wf.spaceSlug}/${wf.remotePrefix}` : wf.spaceSlug }), el("span", { className: wf.lastError ? "badge err" : "badge", text: wf.enabled ? t.watchFolderWatching : t.watchFolderPaused }));
           topLine.style.flexWrap = "wrap";
 
-          const dirBtn = document.createElement("button");
-          dirBtn.type = "button";
-          dirBtn.className = "path-btn mono-path";
-          dirBtn.style.paddingLeft = "0";
-          dirBtn.title = t.revealInFinder;
-          dirBtn.textContent = wf.localDir;
-          dirBtn.addEventListener("click", () => {
-            if (typeof shellApi.revealPath === "function") {
-              void shellApi.revealPath(wf.localDir).catch(() => {});
-            }
-          });
-          topLine.appendChild(dirBtn);
-
-          const spaceBadge = document.createElement("span");
-          spaceBadge.className = "badge mono";
-          spaceBadge.textContent = wf.remotePrefix ? `${wf.spaceSlug}/${wf.remotePrefix}` : wf.spaceSlug;
-          topLine.appendChild(spaceBadge);
-
-          const statusBadge = document.createElement("span");
-          statusBadge.className = wf.lastError ? "badge err" : wf.enabled ? "badge ok" : "badge";
-          statusBadge.textContent = wf.enabled ? t.watchFolderWatching : t.watchFolderPaused;
-          topLine.appendChild(statusBadge);
-          copy.appendChild(topLine);
-
-          const metaLine = document.createElement("div");
-          metaLine.className = "row-sub tabular";
           const metaParts = [`${t.watchFolderSyncedCount} ${wf.syncedCount || 0} ${t.watchFolderFilesUnit}`];
           if (wf.lastSyncedAt) metaParts.push(formatDateShort(wf.lastSyncedAt));
           if (wf.lastError) metaParts.push(humanizeError(wf.lastError));
-          metaLine.textContent = metaParts.join(" — ");
-          copy.appendChild(metaLine);
 
-          const acts = document.createElement("div");
-          acts.className = "row-actions";
-
-          const syncNowBtn = document.createElement("button");
-          syncNowBtn.type = "button";
-          syncNowBtn.className = "compact";
-          syncNowBtn.textContent = t.watchFolderSyncNow;
-          syncNowBtn.addEventListener("click", async () => {
-            syncNowBtn.disabled = true;
-            syncNowBtn.textContent = tr().watchFolderSyncing;
-            try {
-              const syncRes = await shellApi.syncWatchFolderNow(wf.id);
-              showToast(formatWatchFolderSyncToast(syncRes), {
-                kind: syncRes && syncRes.failed > 0 ? "warn" : "ok",
-              });
-              await renderPrefsCapabilitiesPanel();
-            } catch (err) {
-              showToast(humanizeError(err), { kind: "err" });
-              syncNowBtn.disabled = false;
-              syncNowBtn.textContent = tr().watchFolderSyncNow;
-            }
-          });
-          acts.appendChild(syncNowBtn);
-
-          const sw = createToneSwitch(
-            Boolean(wf.enabled),
-            wf.localDir,
-            async (nextEnabled) => {
-              await shellApi.toggleWatchFolder(wf.id, nextEnabled);
-              showToast(tr().saved, { kind: "ok" });
-              await renderPrefsCapabilitiesPanel();
+          const syncNowBtn = el("button", {
+            type: "button",
+            className: "compact",
+            text: t.watchFolderSyncNow,
+            onClick: async () => {
+              syncNowBtn.disabled = true;
+              syncNowBtn.textContent = tr().watchFolderSyncing;
+              try {
+                const syncRes = await shellApi.syncWatchFolderNow(wf.id);
+                showToast(formatWatchFolderSyncToast(syncRes), { kind: syncRes && syncRes.failed > 0 ? "warn" : "ok" });
+                await renderPrefsCapabilitiesPanel();
+              } catch (err) {
+                showToast(humanizeError(err), { kind: "err" });
+                syncNowBtn.disabled = false;
+                syncNowBtn.textContent = tr().watchFolderSyncNow;
+              }
             },
-            showToast,
-          );
-          acts.appendChild(sw);
-
-          const rmWfBtn = document.createElement("button");
-          rmWfBtn.type = "button";
-          rmWfBtn.className = "icon-btn danger-icon";
-          rmWfBtn.setAttribute("aria-label", t.removeWatchFolderAria);
-          rmWfBtn.title = t.removeWatchFolderAria;
-          rmWfBtn.appendChild(createSvgIcon("trash", "sm"));
-          rmWfBtn.addEventListener("click", async () => {
-            rmWfBtn.disabled = true;
-            try {
-              await shellApi.removeWatchFolder(wf.id);
-              showToast(tr().watchFolderRemoved, { kind: "ok" });
-              await renderPrefsCapabilitiesPanel();
-            } catch (err) {
-              showToast(humanizeError(err), { kind: "err" });
-              rmWfBtn.disabled = false;
-            }
           });
-          acts.appendChild(rmWfBtn);
+          const rmWfBtn = el("button", {
+            type: "button",
+            className: "icon-btn danger-icon",
+            title: t.removeWatchFolderAria,
+            attrs: { "aria-label": t.removeWatchFolderAria },
+            onClick: async () => {
+              rmWfBtn.disabled = true;
+              try {
+                await shellApi.removeWatchFolder(wf.id);
+                showToast(tr().watchFolderRemoved, { kind: "ok" });
+                await renderPrefsCapabilitiesPanel();
+              } catch (err) {
+                showToast(humanizeError(err), { kind: "err" });
+                rmWfBtn.disabled = false;
+              }
+            },
+          }, createSvgIcon("trash", "sm"));
 
-          wfRow.appendChild(copy);
-          wfRow.appendChild(acts);
-          wfGrp.appendChild(wfRow);
+          wfGrp.appendChild(
+            el(
+              "div",
+              { className: "settings-row" },
+              el("div", { className: "row-copy" }, topLine, el("div", { className: "row-sub tabular", text: metaParts.join(" — ") })),
+              el(
+                "div",
+                { className: "row-actions" },
+                syncNowBtn,
+                createToneSwitch(Boolean(wf.enabled), wf.localDir, async (nextEnabled) => {
+                  await shellApi.toggleWatchFolder(wf.id, nextEnabled);
+                  showToast(tr().saved, { kind: "ok" });
+                  await renderPrefsCapabilitiesPanel();
+                }, showToast),
+                rmWfBtn,
+              ),
+            ),
+          );
         }
       }
       panel.appendChild(wfGrp);
@@ -944,180 +930,82 @@ export function createPrefsController(deps) {
   async function renderPrefsEnginesPanel(forceScan) {
     const t = tr();
     const panel = document.getElementById("prefs-panel-engines");
+    if (!panel) return;
     panel.textContent = "";
     if (!shellApi) return;
 
-    const rescanBtn = document.createElement("button");
-    rescanBtn.type = "button";
-    rescanBtn.className = "compact";
-    rescanBtn.appendChild(createSvgIcon("refresh", "sm"));
-    rescanBtn.appendChild(document.createTextNode(t.rescan));
-    rescanBtn.addEventListener("click", async () => {
-      rescanBtn.disabled = true;
-      rescanBtn.textContent = tr().scanning;
-      await renderPrefsEnginesPanel(true);
-    });
+    const rescanBtn = el("button", {
+      type: "button",
+      className: "compact",
+      onClick: async () => {
+        rescanBtn.disabled = true;
+        rescanBtn.textContent = tr().scanning;
+        await renderPrefsEnginesPanel(true);
+      },
+    }, createSvgIcon("refresh", "sm"), t.rescan);
+    panel.appendChild(createPaneHeader(t.paneEnginesTitle, "", rescanBtn));
 
-    panel.appendChild(createPaneHeader(t.paneEnginesTitle, t.paneEnginesDesc, rescanBtn));
+    const discovery = await shellApi.discoverLocalIntelligence(forceScan ? { force: true } : undefined).catch(() => null);
+    panel.appendChild(
+      el("div", { className: "group-title" }, el("span", { text: t.detectedHarnesses }), discovery && discovery.discovered_at ? el("span", { className: "section-hint tabular", text: `${t.lastScanned}: ${formatDateShort(discovery.discovered_at)}` }) : null),
+    );
 
-    const discovery = await shellApi
-      .discoverLocalIntelligence(forceScan ? { force: true } : undefined)
-      .catch(() => null);
-
-    const cliHeader = document.createElement("div");
-    cliHeader.className = "group-title";
-    const cliTitle = document.createElement("span");
-    cliTitle.textContent = t.detectedHarnesses;
-    cliHeader.appendChild(cliTitle);
-    if (discovery && discovery.discovered_at) {
-      const scanTime = document.createElement("span");
-      scanTime.className = "section-hint";
-      scanTime.textContent = `${t.lastScanned}: ${formatDateShort(discovery.discovered_at)}`;
-      cliHeader.appendChild(scanTime);
-    }
-    panel.appendChild(cliHeader);
-
-    const allAgents =
-      discovery && Array.isArray(discovery.installed_agents) ? discovery.installed_agents : [];
+    const allAgents = discovery && Array.isArray(discovery.installed_agents) ? discovery.installed_agents : [];
     const installedAgents = allAgents.filter((a) => a && a.available);
     const missingAgents = allAgents.filter((a) => a && !a.available);
 
-    const cliGrp = document.createElement("div");
-    cliGrp.className = "settings-group";
+    const cliGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-harnesses" } });
     if (installedAgents.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-inline";
-      empty.textContent = t.noHarnesses;
-      cliGrp.appendChild(empty);
+      cliGrp.appendChild(el("div", { className: "empty-inline", text: t.noHarnesses }));
     } else {
       for (const agent of installedAgents) {
-        const row = document.createElement("div");
-        row.className = "settings-row";
-
-        const copy = document.createElement("div");
-        copy.className = "row-copy";
-        const lbl = document.createElement("div");
-        lbl.className = "row-label";
-        const name = document.createElement("span");
-        name.textContent = agent.display_name || agent.id;
-        lbl.appendChild(name);
-        copy.appendChild(lbl);
-
-        if (agent.version) {
-          const sub = document.createElement("div");
-          sub.className = "row-sub tabular";
-          sub.textContent = agent.version;
-          if (agent.resolved_path) sub.title = agent.resolved_path;
-          copy.appendChild(sub);
-        }
-
-        const badge = document.createElement("span");
-        badge.className = agent.auth_ready ? "badge ok" : "badge";
-        badge.textContent = agent.auth_ready ? t.ready : t.available;
-
-        row.appendChild(copy);
-        row.appendChild(badge);
-        cliGrp.appendChild(row);
+        cliGrp.appendChild(
+          el(
+            "div",
+            { className: "settings-row" },
+            el("div", { className: "row-copy" }, el("div", { className: "row-label", text: agent.display_name || agent.id }), agent.version ? el("div", { className: "row-sub tabular", text: agent.version, title: agent.resolved_path || "" }) : null),
+            el("span", { className: "badge", text: agent.auth_ready ? t.ready : t.available }),
+          ),
+        );
       }
     }
     panel.appendChild(cliGrp);
 
     if (missingAgents.length > 0) {
-      const details = document.createElement("details");
-      details.className = "fold-section";
-      const summary = document.createElement("summary");
-      summary.className = "tabular";
-      summary.appendChild(createSvgIcon("chevron-down", "sm"));
-      summary.appendChild(document.createTextNode(`${t.notInstalledHarnesses} (${missingAgents.length})`));
-      details.appendChild(summary);
-
-      const chips = document.createElement("div");
-      chips.className = "chips-wrap";
-      for (const m of missingAgents) {
-        const chip = document.createElement("span");
-        chip.className = "chip";
-        chip.textContent = m.display_name || m.id;
-        chips.appendChild(chip);
-      }
-      details.appendChild(chips);
-      panel.appendChild(details);
+      panel.appendChild(
+        createL2Disclosure(`${t.notInstalledHarnesses} (${missingAgents.length})`, (body) => {
+          const chips = el("div", { className: "chips-wrap" });
+          for (const m of missingAgents) chips.appendChild(el("span", { className: "chip", text: m.display_name || m.id }));
+          body.appendChild(chips);
+        }),
+      );
     }
 
-    const modelHeader = document.createElement("div");
-    modelHeader.className = "group-title";
-    modelHeader.textContent = t.localModels;
-    panel.appendChild(modelHeader);
-
+    panel.appendChild(el("div", { className: "group-title", text: t.localModels }));
     const models = discovery && Array.isArray(discovery.local_models) ? discovery.local_models : [];
-    const modelGrp = document.createElement("div");
-    modelGrp.className = "settings-group";
-
+    const modelGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-models" } });
     if (models.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-inline";
-      empty.textContent = t.noLocalModels;
-      modelGrp.appendChild(empty);
+      modelGrp.appendChild(el("div", { className: "empty-inline", text: t.noLocalModels }));
     } else {
       for (const srv of models) {
-        const row = document.createElement("div");
-        row.className = "settings-row stack";
-
-        const top = document.createElement("div");
+        const count = Array.isArray(srv.models) ? srv.models.length : 0;
+        const badgeText = srv.status === "online" ? (count > 0 ? `${count} ${t.modelCount}` : t.modelOnline) : t.modelOffline;
+        const top = el("div", null, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: formatModelEngineName(srv.engine) })), el("span", { className: "badge tabular", text: badgeText, title: srv.base_url || "" }));
         top.style.display = "flex";
         top.style.alignItems = "center";
         top.style.justifyContent = "space-between";
         top.style.gap = "12px";
 
-        const copy = document.createElement("div");
-        copy.className = "row-copy";
-        const lbl = document.createElement("div");
-        lbl.className = "row-label";
-        const name = document.createElement("span");
-        name.textContent = formatModelEngineName(srv.engine);
-        lbl.appendChild(name);
-        copy.appendChild(lbl);
-
-        const badge = document.createElement("span");
+        const row = el("div", { className: "settings-row stack" }, top);
         if (srv.status === "online") {
-          const count = Array.isArray(srv.models) ? srv.models.length : 0;
-          badge.className = "badge ok tabular";
-          badge.textContent = count > 0 ? `${count} ${t.modelCount}` : t.modelOnline;
-          if (srv.base_url) badge.title = srv.base_url;
-        } else {
-          badge.className = "badge";
-          badge.textContent = t.modelOffline;
-        }
-
-        top.appendChild(copy);
-        top.appendChild(badge);
-        row.appendChild(top);
-
-        if (srv.status === "online") {
-          const detailsList =
-            Array.isArray(srv.model_details) && srv.model_details.length > 0
-              ? srv.model_details
-              : Array.isArray(srv.models)
-                ? srv.models.map((nameStr) => ({ name: nameStr }))
-                : [];
+          const detailsList = Array.isArray(srv.model_details) && srv.model_details.length > 0 ? srv.model_details : Array.isArray(srv.models) ? srv.models.map((nameStr) => ({ name: nameStr })) : [];
           if (detailsList.length > 0) {
-            const chips = document.createElement("div");
-            chips.className = "chips-wrap";
-            for (const m of detailsList.slice(0, 12)) {
-              const chip = document.createElement("span");
-              chip.className = "chip mono";
-              chip.textContent = m.name;
-              chips.appendChild(chip);
-            }
-            if (detailsList.length > 12) {
-              const more = document.createElement("span");
-              more.className = "chip tabular";
-              more.textContent = `+${detailsList.length - 12}`;
-              chips.appendChild(more);
-            }
+            const chips = el("div", { className: "chips-wrap" });
+            for (const m of detailsList.slice(0, 12)) chips.appendChild(el("span", { className: "chip mono", text: m.name }));
+            if (detailsList.length > 12) chips.appendChild(el("span", { className: "chip tabular", text: `+${detailsList.length - 12}` }));
             row.appendChild(chips);
           }
         }
-
         modelGrp.appendChild(row);
       }
     }
@@ -1127,11 +1015,11 @@ export function createPrefsController(deps) {
   async function renderPrefsCompanionPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-companion");
+    if (!panel) return;
     panel.textContent = "";
     if (!shellApi) return;
 
-    panel.appendChild(createPaneHeader(t.paneCompanionTitle, t.paneCompanionDesc));
-
+    panel.appendChild(createPaneHeader(t.paneCompanionTitle, ""));
     const [servers, active, companionCfg] = await Promise.all([
       shellApi.listServers().catch(() => []),
       shellApi.getActiveServer().catch(() => null),
@@ -1140,44 +1028,16 @@ export function createPrefsController(deps) {
     if (!companionCfg) return;
 
     if (companionCfg.status && companionCfg.status.fdbaseBinaryFound === false) {
-      const warnBar = document.createElement("div");
-      warnBar.className = "notice-bar";
-      warnBar.textContent = t.companionBinaryMissing;
-      panel.appendChild(warnBar);
+      panel.appendChild(el("div", { className: "notice-bar", text: t.companionBinaryMissing }));
     }
 
-    const polTitle = document.createElement("div");
-    polTitle.className = "group-title";
-    polTitle.textContent = t.companionPolicyGroup;
-    panel.appendChild(polTitle);
-
-    const polGrp = document.createElement("div");
-    polGrp.className = "settings-group";
-
-    const modeRow = document.createElement("div");
-    modeRow.className = "settings-row";
-    const modeCopy = document.createElement("div");
-    modeCopy.className = "row-copy";
-    const modeLbl = document.createElement("div");
-    modeLbl.className = "row-label";
-    modeLbl.textContent = t.companionMode;
-    const modeSub = document.createElement("div");
-    modeSub.className = "row-sub";
-    modeSub.textContent = t.companionModeDesc;
-    modeCopy.appendChild(modeLbl);
-    modeCopy.appendChild(modeSub);
-
+    panel.appendChild(el("div", { className: "group-title", text: t.companionPolicyGroup }));
+    const polGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-companion" } });
     const modeSeg = createSegmentedControl(
-      [
-        { value: "follow_active", label: t.followActive },
-        { value: "locked", label: t.lockedServer },
-      ],
+      [{ value: "follow_active", label: t.followActive }, { value: "locked", label: t.lockedServer }],
       companionCfg.mode,
       async (nextMode) => {
-        const lockId =
-          nextMode === "locked"
-            ? companionCfg.lockedServerId || (servers[0] && servers[0].id) || null
-            : null;
+        const lockId = nextMode === "locked" ? companionCfg.lockedServerId || (servers[0] && servers[0].id) || null : null;
         if (nextMode === "locked" && !lockId) return;
         await shellApi.setCompanionPolicy(nextMode, lockId);
         showToast(tr().saved, { kind: "ok" });
@@ -1185,23 +1045,13 @@ export function createPrefsController(deps) {
       },
       showToast,
     );
-
-    modeRow.appendChild(modeCopy);
-    modeRow.appendChild(modeSeg);
-    polGrp.appendChild(modeRow);
+    polGrp.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.companionMode }), el("div", { className: "row-sub", text: t.companionModeDesc })), modeSeg));
 
     if (companionCfg.mode === "locked" && servers.length > 0) {
-      const lockRow = document.createElement("div");
-      lockRow.className = "settings-row";
-      const lockLbl = document.createElement("span");
-      lockLbl.className = "row-label";
-      lockLbl.textContent = t.targetServer;
-      const lockSelect = document.createElement("select");
+      const lockSelect = /** @type {HTMLSelectElement} */ (el("select"));
       lockSelect.style.maxWidth = "320px";
       for (const srv of servers) {
-        const opt = document.createElement("option");
-        opt.value = srv.id;
-        opt.textContent = resolveFriendlyHostLabel(srv.url, displayServerTitle(srv));
+        const opt = /** @type {HTMLOptionElement} */ (el("option", { value: srv.id, text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) }));
         opt.selected = srv.id === companionCfg.lockedServerId;
         lockSelect.appendChild(opt);
       }
@@ -1214,158 +1064,85 @@ export function createPrefsController(deps) {
           showToast(humanizeError(err), { kind: "err" });
         }
       });
-      lockRow.appendChild(lockLbl);
-      lockRow.appendChild(lockSelect);
-      polGrp.appendChild(lockRow);
+      polGrp.appendChild(el("div", { className: "settings-row" }, el("span", { className: "row-label", text: t.targetServer }), lockSelect));
     }
 
     const activeServerId = getActiveServerId();
-    const actRow = document.createElement("div");
-    actRow.className = "settings-row";
-    const actCopy = document.createElement("div");
-    actCopy.className = "row-copy";
     const activeTargetUrl = (companionCfg.status && companionCfg.status.activeServerUrl) || "";
     const resolvedTargetSrv =
       companionCfg.mode === "locked"
         ? servers.find((s) => s.id === companionCfg.lockedServerId) || servers[0] || null
         : active || servers.find((s) => s.id === activeServerId) || servers[0] || null;
-    const actSub = document.createElement("div");
-    actSub.className = "row-sub";
-    if (activeTargetUrl && resolvedTargetSrv) {
-      actSub.textContent = resolveFriendlyHostLabel(activeTargetUrl, displayServerTitle(resolvedTargetSrv));
-      actSub.title = activeTargetUrl;
-    } else if (activeTargetUrl) {
-      actSub.textContent = resolveFriendlyHostLabel(activeTargetUrl, "");
-      actSub.title = activeTargetUrl;
-    } else if (resolvedTargetSrv) {
-      actSub.textContent = t.companionNotSynced;
-    } else {
-      actSub.textContent = servers.length > 0 ? t.companionNotSynced : t.noServers;
-    }
-    actCopy.appendChild(actSub);
+    const actText = activeTargetUrl && resolvedTargetSrv
+      ? resolveFriendlyHostLabel(activeTargetUrl, displayServerTitle(resolvedTargetSrv))
+      : activeTargetUrl
+        ? resolveFriendlyHostLabel(activeTargetUrl, "")
+        : resolvedTargetSrv || servers.length > 0
+          ? t.companionNotSynced
+          : t.noServers;
 
-    const actBtns = document.createElement("div");
-    actBtns.className = "row-actions";
-
-    const unsyncBtn = document.createElement("button");
-    unsyncBtn.type = "button";
-    unsyncBtn.className = "compact";
-    unsyncBtn.textContent = t.unsync;
-    unsyncBtn.addEventListener("click", async () => {
-      unsyncBtn.disabled = true;
-      unsyncBtn.textContent = tr().unsyncing;
-      try {
-        const res = await shellApi.unsyncCompanion();
-        if (res && res.ok === false) {
-          showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), {
-            kind: "err",
-            durationMs: 4500,
-          });
-        } else {
-          showToast(tr().unsyncDone, { kind: "ok" });
+    const unsyncBtn = el("button", {
+      type: "button",
+      className: "compact",
+      text: t.unsync,
+      onClick: async () => {
+        unsyncBtn.disabled = true;
+        unsyncBtn.textContent = tr().unsyncing;
+        try {
+          const res = await shellApi.unsyncCompanion();
+          if (res && res.ok === false) showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), { kind: "err", durationMs: 4500 });
+          else showToast(tr().unsyncDone, { kind: "ok" });
+          await renderPrefsCompanionPanel();
+        } catch (err) {
+          showToast(humanizeError(err), { kind: "err" });
+          unsyncBtn.disabled = false;
+          unsyncBtn.textContent = tr().unsync;
         }
-        await renderPrefsCompanionPanel();
-      } catch (err) {
-        showToast(humanizeError(err), { kind: "err" });
-        unsyncBtn.disabled = false;
-        unsyncBtn.textContent = tr().unsync;
-      }
+      },
     });
-
-    const syncBtn = document.createElement("button");
-    syncBtn.type = "button";
-    syncBtn.className = "compact primary";
-    syncBtn.textContent = t.syncNow;
-    syncBtn.addEventListener("click", async () => {
-      syncBtn.disabled = true;
-      syncBtn.textContent = tr().syncing;
-      try {
-        const res = await shellApi.syncCompanion(
-          companionCfg.mode === "locked" ? companionCfg.lockedServerId || undefined : undefined,
-        );
-        if (res && res.ok === false) {
-          showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), {
-            kind: "err",
-            durationMs: 4500,
-          });
-        } else {
-          showToast(tr().syncDone, { kind: "ok" });
+    const syncBtn = el("button", {
+      type: "button",
+      className: "compact primary",
+      text: t.syncNow,
+      onClick: async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = tr().syncing;
+        try {
+          const res = await shellApi.syncCompanion(companionCfg.mode === "locked" ? companionCfg.lockedServerId || undefined : undefined);
+          if (res && res.ok === false) showToast(humanizeError(res.errorCode ? res : res.errors && res.errors[0]), { kind: "err", durationMs: 4500 });
+          else showToast(tr().syncDone, { kind: "ok" });
+          await renderPrefsCompanionPanel();
+        } catch (err) {
+          showToast(humanizeError(err), { kind: "err" });
+          syncBtn.disabled = false;
+          syncBtn.textContent = tr().syncNow;
         }
-        await renderPrefsCompanionPanel();
-      } catch (err) {
-        showToast(humanizeError(err), { kind: "err" });
-        syncBtn.disabled = false;
-        syncBtn.textContent = tr().syncNow;
-      }
+      },
     });
-
-    actBtns.appendChild(unsyncBtn);
-    actBtns.appendChild(syncBtn);
-    actRow.appendChild(actCopy);
-    actRow.appendChild(actBtns);
-    polGrp.appendChild(actRow);
+    polGrp.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-sub", text: actText, title: activeTargetUrl || "" })), el("div", { className: "row-actions" }, unsyncBtn, syncBtn)));
     panel.appendChild(polGrp);
 
-    const targets =
-      companionCfg.status && Array.isArray(companionCfg.status.targets) ? companionCfg.status.targets : [];
+    const targets = companionCfg.status && Array.isArray(companionCfg.status.targets) ? companionCfg.status.targets : [];
     if (targets.length > 0) {
-      const tgtTitle = document.createElement("div");
-      tgtTitle.className = "group-title";
-      tgtTitle.textContent = t.companionTargets;
-      panel.appendChild(tgtTitle);
-
-      const tgtGrp = document.createElement("div");
-      tgtGrp.className = "settings-group";
-
+      panel.appendChild(el("div", { className: "group-title", text: t.companionTargets }));
+      const tgtGrp = el("div", { className: "settings-group" });
       for (const target of targets) {
-        const row = document.createElement("div");
-        row.className = "settings-row";
-
-        const copy = document.createElement("div");
-        copy.className = "row-copy";
-        const lbl = document.createElement("div");
-        lbl.className = "row-label";
-        lbl.textContent = target.displayName || target.id;
-        copy.appendChild(lbl);
-
-        if (target.configPath) {
-          const pathBtn = document.createElement("button");
-          pathBtn.type = "button";
-          pathBtn.className = "path-btn mono";
+        const pathBtn = target.configPath
+          ? el("button", { type: "button", className: "path-btn mono", title: t.revealInFinder, text: target.configPath, onClick: () => { if (typeof shellApi.revealPath === "function") void shellApi.revealPath(target.configPath).catch(() => {}); } })
+          : null;
+        if (pathBtn) {
           pathBtn.style.fontSize = "12px";
           pathBtn.style.color = "var(--ink-muted)";
           pathBtn.style.paddingLeft = "0";
-          pathBtn.title = t.revealInFinder;
-          pathBtn.textContent = target.configPath;
-          pathBtn.addEventListener("click", () => {
-            if (typeof shellApi.revealPath === "function") {
-              void shellApi.revealPath(target.configPath).catch(() => {});
-            }
-          });
-          copy.appendChild(pathBtn);
         }
-
-        const right = document.createElement("div");
-        right.className = "row-actions";
-        const stBadge = document.createElement("span");
-        stBadge.className = target.synced ? "badge ok" : "badge";
-        stBadge.textContent = target.synced
-          ? t.targetSynced
-          : target.detected
-            ? t.targetDetected
-            : t.targetNotDetected;
-        right.appendChild(stBadge);
-
-        if (target.hasBackup) {
-          const bak = document.createElement("span");
-          bak.className = "badge";
-          bak.textContent = t.targetBackup;
-          right.appendChild(bak);
-        }
-
-        row.appendChild(copy);
-        row.appendChild(right);
-        tgtGrp.appendChild(row);
+        tgtGrp.appendChild(
+          el(
+            "div",
+            { className: "settings-row" },
+            el("div", { className: "row-copy" }, el("div", { className: "row-label", text: target.displayName || target.id }), pathBtn),
+            el("div", { className: "row-actions" }, el("span", { className: "badge", text: target.synced ? t.targetSynced : target.detected ? t.targetDetected : t.targetNotDetected }), target.hasBackup ? el("span", { className: "badge", text: t.targetBackup }) : null),
+          ),
+        );
       }
       panel.appendChild(tgtGrp);
     }
@@ -1374,204 +1151,260 @@ export function createPrefsController(deps) {
   async function renderPrefsGeneralPanel() {
     const t = tr();
     const panel = document.getElementById("prefs-panel-general");
+    if (!panel) return;
     panel.textContent = "";
     if (!shellApi) return;
 
-    panel.appendChild(createPaneHeader(t.paneGeneralTitle, t.paneGeneralDesc));
+    panel.appendChild(createPaneHeader(t.paneGeneralTitle, ""));
 
-    const [prefs, appInfo] = await Promise.all([
-      shellApi
-        .getAppPreferences()
-        .catch(() => ({ launchAtLogin: false, minimizeToTray: true, themeSource: "system", showTopChrome: true })),
+    const [prefs, appInfo, activeSrv, computeSummary, cacheStats, diagSnap] = await Promise.all([
+      shellApi.getAppPreferences().catch(() => ({ launchAtLogin: false, minimizeToTray: true, themeSource: "system", showTopChrome: true })),
       shellApi.getAppInfo().catch(() => null),
+      shellApi.getActiveServer().catch(() => null),
+      typeof shellApi.getServersComputeSummary === "function" ? shellApi.getServersComputeSummary().catch(() => []) : Promise.resolve([]),
+      typeof shellApi.getFileCacheStats === "function" ? shellApi.getFileCacheStats().catch(() => null) : Promise.resolve(null),
+      typeof shellApi.getDiagnostics === "function" ? shellApi.getDiagnostics().catch(() => null) : Promise.resolve(null),
     ]);
     if (appInfo) setAppInfo(appInfo);
     const resolvedAppInfo = appInfo || getAppInfo();
     if (prefs.themeSource) applyTheme(prefs.themeSource);
 
-    // 1. Startup & Window
-    const behTitle = document.createElement("div");
-    behTitle.className = "group-title";
-    behTitle.textContent = t.sectionBehavior;
-    panel.appendChild(behTitle);
-
-    const behGrp = document.createElement("div");
-    behGrp.className = "settings-group";
-    const addPrefToggle = (title, desc, checked, key) => {
-      behGrp.appendChild(
-        createSettingsToggleRow(
-          title,
-          desc,
-          checked,
-          async (nextVal) => {
-            await shellApi.setAppPreferences({ [key]: nextVal });
-            showToast(tr().saved, { kind: "ok" });
-          },
-          showToast,
-        ).row,
-      );
-    };
-    addPrefToggle(t.launchAtLogin, t.launchAtLoginDesc, Boolean(prefs.launchAtLogin), "launchAtLogin");
-    addPrefToggle(t.minimizeToTray, t.minimizeToTrayDesc, prefs.minimizeToTray !== false, "minimizeToTray");
-    addPrefToggle(t.showTopChrome, t.showTopChromeDesc, prefs.showTopChrome !== false, "showTopChrome");
-    addPrefToggle(t.quickCaptureToggle, t.quickCaptureDesc, prefs.quickCaptureEnabled !== false, "quickCaptureEnabled");
-    panel.appendChild(behGrp);
-
-    // 1b. Desktop Notifications
-    const notifTitle = document.createElement("div");
-    notifTitle.className = "group-title";
-    notifTitle.textContent = t.sectionNotifications;
-    panel.appendChild(notifTitle);
-
-    const notifGrp = document.createElement("div");
-    notifGrp.className = "settings-group";
-    const addNotifToggle = (title, desc, checked, key) => {
-      notifGrp.appendChild(
-        createSettingsToggleRow(
-          title,
-          desc,
-          checked,
-          async (nextVal) => {
-            await shellApi.setAppPreferences({ [key]: nextVal });
-            showToast(tr().saved, { kind: "ok" });
-          },
-          showToast,
-        ).row,
-      );
-    };
-    addNotifToggle(t.notifEnableTitle, t.notifEnableDesc, prefs.notificationsEnabled !== false, "notificationsEnabled");
-    addNotifToggle(
-      t.notifUnfocusedTitle,
-      t.notifUnfocusedDesc,
-      prefs.notifyOnlyWhenUnfocused !== false,
-      "notifyOnlyWhenUnfocused",
-    );
-    addNotifToggle(t.notifApprovalsTitle, t.notifApprovalsDesc, prefs.notifyApprovals !== false, "notifyApprovals");
-    addNotifToggle(t.notifAgentTitle, t.notifAgentDesc, prefs.notifyAgentEvents !== false, "notifyAgentEvents");
-    addNotifToggle(t.notifMeetingsTitle, t.notifMeetingsDesc, prefs.notifyMeetings !== false, "notifyMeetings");
-    addNotifToggle(
-      t.notifWatchFolderTitle,
-      t.notifWatchFolderDesc,
-      prefs.notifyWatchFolder !== false,
-      "notifyWatchFolder",
-    );
-
-    if (typeof shellApi.sendTestNotification === "function") {
-      const testRow = document.createElement("div");
-      testRow.className = "settings-row";
-      const testCopy = document.createElement("div");
-      testCopy.className = "row-copy";
-      const testLbl = document.createElement("div");
-      testLbl.className = "row-label";
-      testLbl.textContent = t.notifTestTitle;
-      const testSub = document.createElement("div");
-      testSub.className = "row-sub";
-      testSub.textContent = t.notifTestDesc;
-      testCopy.appendChild(testLbl);
-      testCopy.appendChild(testSub);
-      const testBtn = document.createElement("button");
-      testBtn.type = "button";
-      testBtn.className = "compact";
-      testBtn.textContent = t.notifTestBtn;
-      testBtn.addEventListener("click", async () => {
-        testBtn.disabled = true;
-        try {
-          const ok = await shellApi.sendTestNotification();
-          showToast(ok ? tr().notifTestSent : tr().notifTestUnavailable, { kind: ok ? "ok" : "err" });
-        } finally {
-          testBtn.disabled = false;
-        }
-      });
-      testRow.appendChild(testCopy);
-      testRow.appendChild(testBtn);
-      notifGrp.appendChild(testRow);
-    }
-    panel.appendChild(notifGrp);
-
-    // 2. Appearance & Language
-    const appTitle = document.createElement("div");
-    appTitle.className = "group-title";
-    appTitle.textContent = t.sectionAppearance;
-    panel.appendChild(appTitle);
-
-    const appGrp = document.createElement("div");
-    appGrp.className = "settings-group";
-
-    const themeRow = document.createElement("div");
-    themeRow.className = "settings-row";
-    const themeCopy = document.createElement("div");
-    themeCopy.className = "row-copy";
-    const themeLbl = document.createElement("div");
-    themeLbl.className = "row-label";
-    themeLbl.textContent = t.themeLabel;
-    const themeSub = document.createElement("div");
-    themeSub.className = "row-sub";
-    themeSub.textContent = t.themeDesc;
-    themeCopy.appendChild(themeLbl);
-    themeCopy.appendChild(themeSub);
-
-    const themeSeg = createSegmentedControl(
-      [
-        { value: "system", label: t.themeSystem },
-        { value: "light", label: t.themeLight },
-        { value: "dark", label: t.themeDark },
-      ],
-      prefs.themeSource || getThemeSource(),
-      async (nextTheme) => {
-        applyTheme(nextTheme);
+    // 1. Appearance & Language (Tactile Miniature Theme Cards)
+    panel.appendChild(el("div", { className: "group-title", text: t.sectionAppearance }));
+    const appGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-appearance" } });
+    const currentTheme = prefs.themeSource || getThemeSource();
+    const themeOptions = [
+      { value: "system", label: t.themeSystem },
+      { value: "light", label: t.themeLight },
+      { value: "dark", label: t.themeDark },
+    ];
+    const themeGrid = el("div", { className: "theme-cards-grid", attrs: { role: "radiogroup", "aria-label": t.themeLabel } });
+    const selectTheme = async (nextTheme, cardBtn) => {
+      if (cardBtn.getAttribute("aria-checked") === "true") return;
+      for (const c of themeGrid.querySelectorAll(".theme-card")) c.setAttribute("aria-checked", String(c === cardBtn));
+      applyTheme(nextTheme);
+      try {
         await shellApi.setAppPreferences({ themeSource: nextTheme });
         showToast(tr().saved, { kind: "ok" });
-      },
-      showToast,
-    );
-    themeRow.appendChild(themeCopy);
-    themeRow.appendChild(themeSeg);
-    appGrp.appendChild(themeRow);
-
-    const langRow = document.createElement("div");
-    langRow.className = "settings-row";
-    const langCopy = document.createElement("div");
-    langCopy.className = "row-copy";
-    const langLbl = document.createElement("div");
-    langLbl.className = "row-label";
-    langLbl.textContent = t.langLabel;
-    const langSub = document.createElement("div");
-    langSub.className = "row-sub";
-    langSub.textContent = t.langDesc;
-    langCopy.appendChild(langLbl);
-    langCopy.appendChild(langSub);
+      } catch (err) {
+        showToast(humanizeError(err), { kind: "err" });
+      }
+    };
+    themeOptions.forEach((opt, idx) => {
+      const card = el(
+        "button",
+        {
+          type: "button",
+          className: "theme-card",
+          attrs: { role: "radio", "aria-checked": String(currentTheme === opt.value), "data-theme-value": opt.value },
+          onClick: () => void selectTheme(opt.value, card),
+        },
+        buildThemePreview(opt.value),
+        el("div", { className: "theme-card-foot" }, el("span", { className: "theme-card-label", text: opt.label }), el("span", { className: "theme-card-check", attrs: { "aria-hidden": "true" } }, createSvgIcon("check", "sm"))),
+      );
+      card.addEventListener("keydown", (e) => {
+        if (isImeActive(e)) return;
+        let nextIdx = -1;
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % themeOptions.length;
+        else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx - 1 + themeOptions.length) % themeOptions.length;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const targetCard = themeGrid.querySelectorAll(".theme-card")[nextIdx];
+          if (targetCard) {
+            focusElement(targetCard);
+            void selectTheme(themeOptions[nextIdx].value, targetCard);
+          }
+        }
+      });
+      themeGrid.appendChild(card);
+    });
+    appGrp.appendChild(el("div", { className: "settings-row stack" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.themeLabel })), themeGrid));
 
     const langSeg = createSegmentedControl(
-      [
-        { value: "auto", label: t.langAuto },
-        { value: "zh", label: t.langZh },
-        { value: "en", label: t.langEn },
-      ],
+      [{ value: "auto", label: t.langAuto }, { value: "zh", label: t.langZh }, { value: "en", label: t.langEn }],
       getLocalePref(),
-      async (nextLang) => {
-        setLocalePreference(nextLang);
-      },
+      async (nextLang) => { setLocalePreference(nextLang); },
       showToast,
     );
-    langRow.appendChild(langCopy);
-    langRow.appendChild(langSeg);
-    appGrp.appendChild(langRow);
+    appGrp.appendChild(el("div", { className: "settings-row pref-section", attrs: { "data-pref-section": "section-language" } }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.langLabel }), el("div", { className: "row-sub", text: t.langDesc })), langSeg));
     panel.appendChild(appGrp);
 
-    // 3. Keyboard Shortcuts Reference
-    const scTitle = document.createElement("div");
-    scTitle.className = "group-title";
-    scTitle.textContent = t.sectionShortcuts;
-    panel.appendChild(scTitle);
+    // 2. Startup & Window
+    panel.appendChild(el("div", { className: "group-title", text: t.sectionBehavior }));
+    const behGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-behavior" } });
+    for (const [title, desc, checked, key] of [
+      [t.launchAtLogin, t.launchAtLoginDesc, Boolean(prefs.launchAtLogin), "launchAtLogin"],
+      [t.minimizeToTray, t.minimizeToTrayDesc, prefs.minimizeToTray !== false, "minimizeToTray"],
+      [t.showTopChrome, t.showTopChromeDesc, prefs.showTopChrome !== false, "showTopChrome"],
+      [t.quickCaptureToggle, t.quickCaptureDesc, prefs.quickCaptureEnabled !== false, "quickCaptureEnabled"],
+    ]) {
+      behGrp.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => { await shellApi.setAppPreferences({ [key]: nextVal }); showToast(tr().saved, { kind: "ok" }); }, showToast).row);
+    }
+    panel.appendChild(behGrp);
 
-    const scGrp = document.createElement("div");
-    scGrp.className = "settings-group";
-    const scGrid = document.createElement("div");
-    scGrid.className = "shortcut-grid";
-    const isMac = !(resolvedAppInfo && resolvedAppInfo.platform && resolvedAppInfo.platform !== "darwin");
-    const mod = isMac ? "⌘" : "Ctrl+";
+    // 3. Desktop Notifications (Master-Switch Progressive Disclosure)
+    panel.appendChild(el("div", { className: "group-title", text: t.sectionNotifications }));
+    const notifGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-notifications" } });
+    const notifEnabled = prefs.notificationsEnabled !== false;
+    const notifChildren = el("div", { className: notifEnabled ? "notif-children" : "notif-children hidden" });
+
+    notifGrp.appendChild(
+      createSettingsToggleRow(t.notifEnableTitle, t.notifEnableDesc, notifEnabled, async (nextVal) => {
+        notifChildren.classList.toggle("hidden", !nextVal);
+        await shellApi.setAppPreferences({ notificationsEnabled: nextVal });
+        showToast(tr().saved, { kind: "ok" });
+      }, showToast).row,
+    );
+    for (const [title, desc, checked, key] of [
+      [t.notifUnfocusedTitle, t.notifUnfocusedDesc, prefs.notifyOnlyWhenUnfocused !== false, "notifyOnlyWhenUnfocused"],
+      [t.notifApprovalsTitle, t.notifApprovalsDesc, prefs.notifyApprovals !== false, "notifyApprovals"],
+      [t.notifAgentTitle, t.notifAgentDesc, prefs.notifyAgentEvents !== false, "notifyAgentEvents"],
+      [t.notifMeetingsTitle, t.notifMeetingsDesc, prefs.notifyMeetings !== false, "notifyMeetings"],
+      [t.notifWatchFolderTitle, t.notifWatchFolderDesc, prefs.notifyWatchFolder !== false, "notifyWatchFolder"],
+    ]) {
+      notifChildren.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => { await shellApi.setAppPreferences({ [key]: nextVal }); showToast(tr().saved, { kind: "ok" }); }, showToast).row);
+    }
+    if (typeof shellApi.sendTestNotification === "function") {
+      const testBtn = el("button", {
+        type: "button",
+        className: "compact",
+        text: t.notifTestBtn,
+        onClick: async () => {
+          testBtn.disabled = true;
+          try {
+            const ok = await shellApi.sendTestNotification();
+            showToast(ok ? tr().notifTestSent : tr().notifTestUnavailable, { kind: ok ? "ok" : "err" });
+          } finally {
+            testBtn.disabled = false;
+          }
+        },
+      });
+      notifChildren.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.notifTestTitle }), el("div", { className: "row-sub", text: t.notifTestDesc })), testBtn));
+    }
+    notifGrp.appendChild(notifChildren);
+    panel.appendChild(notifGrp);
+
+    // 4. Desktop Updates (Single Authoritative Version Display)
+    if (typeof shellApi.getUpdateState === "function") {
+      panel.appendChild(el("div", { className: "group-title", text: t.sectionUpdates }));
+      const updGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-updates" } });
+      for (const [title, desc, checked, key] of [
+        [t.autoUpdateToggle, t.autoUpdateDesc, prefs.autoUpdateEnabled !== false, "autoUpdateEnabled"],
+        [t.offlineModeToggle, t.offlineModeDesc, Boolean(prefs.offlineMode), "offlineMode"],
+      ]) {
+        updGrp.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => {
+          await shellApi.setAppPreferences({ [key]: nextVal });
+          setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
+          syncUpdateRowDom();
+          showToast(tr().saved, { kind: "ok" });
+        }, showToast).row);
+      }
+
+      setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
+      const updSub = el("div", { className: "row-sub tabular" });
+      updateStatusSubEl = updSub;
+      const updBtn = el("button", {
+        type: "button",
+        className: "compact",
+        onClick: async () => {
+          const st = getUpdateState();
+          try {
+            if (st && st.status === "downloaded") {
+              const res = await shellApi.installUpdate();
+              if (res && res.deferred) showToast(tr().updateStatusDeferredRecording, { kind: "warn" });
+            } else if (st && st.status === "available") await shellApi.downloadUpdate();
+            else await shellApi.checkForUpdates();
+          } catch (err) {
+            showToast(humanizeError(err), { kind: "err" });
+          }
+        },
+      });
+      updateActionBtnEl = updBtn;
+      syncUpdateRowDom();
+      updGrp.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-label tabular", text: `${t.version}${resolvedAppInfo ? ` v${resolvedAppInfo.version}` : ""}` }), updSub), updBtn));
+      panel.appendChild(updGrp);
+    }
+
+    // 5. Calm System Health & Maintenance (Silent monochrome defaults, zero green self-praise banners)
+    panel.appendChild(el("div", { className: "group-title", text: t.sectionHealth }));
+    const healthGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-health" } });
+
+    const activeSummary = activeSrv && Array.isArray(computeSummary) ? computeSummary.find((c) => c.serverId === activeSrv.id) : null;
+    const wsNeedsAttention = Boolean(activeSummary && activeSummary.computeEnabled && activeSummary.wsState === "backoff");
+    const wsLabel = activeSrv ? resolveFriendlyHostLabel(activeSrv.url, displayServerTitle(activeSrv)) : t.healthNotConnected;
+    const engineVer = (diagSnap && diagSnap.sidecarVersion) || (resolvedAppInfo && resolvedAppInfo.edgeSidecarVersion) || "";
+    const engineStatusText = engineVer ? `${t.healthReady} · v${String(engineVer).replace(/^v/i, "")}` : t.healthStandby;
+    const cacheMetricVal = el("div", { className: "health-v", text: cacheStats && cacheStats.fileCount > 0 ? `${cacheStats.fileCount} · ${formatCompactBytes(cacheStats.totalBytes)}` : t.healthCacheEmpty });
+
+    healthGrp.appendChild(
+      el(
+        "div",
+        { className: "health-strip" },
+        el("div", { className: "health-cell" }, el("span", { className: "health-k", text: t.healthWorkspaceLabel }), el("div", { className: "health-v", title: wsNeedsAttention ? t.healthAttention : wsLabel }, wsNeedsAttention ? el("span", { className: "dot warn" }) : null, el("span", { text: wsLabel }))),
+        el("div", { className: "health-cell" }, el("span", { className: "health-k", text: t.healthEngineLabel }), el("div", { className: "health-v", text: engineStatusText })),
+        el("div", { className: "health-cell" }, el("span", { className: "health-k", text: t.healthCacheLabel }), cacheMetricVal),
+      ),
+    );
+
+    if (cacheStats) {
+      const cacheSub = el("div", { className: "row-sub tabular", text: formatFileCacheStatsText(cacheStats) });
+      const clearBtn = typeof shellApi.clearFileCache === "function"
+        ? el("button", {
+            type: "button",
+            className: "compact",
+            text: t.localFileCacheClear,
+            disabled: cacheStats.fileCount === 0,
+            onClick: async () => {
+              clearBtn.disabled = true;
+              try {
+                await shellApi.clearFileCache();
+                const nextStats = await shellApi.getFileCacheStats().catch(() => ({ fileCount: 0, totalBytes: 0, maxBytes: cacheStats.maxBytes }));
+                cacheSub.textContent = formatFileCacheStatsText(nextStats);
+                cacheMetricVal.textContent = nextStats.fileCount > 0 ? `${nextStats.fileCount} · ${formatCompactBytes(nextStats.totalBytes)}` : t.healthCacheEmpty;
+                showToast(tr().localFileCacheCleared, { kind: "ok" });
+              } catch (err) {
+                clearBtn.disabled = false;
+                showToast(humanizeError(err), { kind: "err" });
+              }
+            },
+          })
+        : null;
+      healthGrp.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.localFileCache }), cacheSub), clearBtn));
+    }
+
+    const diagBtns = el("div", { className: "row-actions" });
+    diagBtns.style.width = "100%";
+    diagBtns.style.justifyContent = "flex-end";
+    if (typeof shellApi.openDataDir === "function") {
+      diagBtns.appendChild(el("button", { type: "button", className: "compact", onClick: async () => { try { await shellApi.openDataDir(); } catch (err) { showToast(humanizeError(err), { kind: "err" }); } } }, createSvgIcon("folder", "sm"), t.openDataDir));
+    }
+    if (typeof shellApi.exportDiagnostics === "function") {
+      const expBtn = el("button", {
+        type: "button",
+        className: "compact",
+        text: t.exportDiagnostics,
+        onClick: async () => {
+          expBtn.disabled = true;
+          try {
+            const res = await shellApi.exportDiagnostics();
+            if (res && !res.canceled) showToast(tr().exportSuccess, { kind: "ok" });
+          } catch (err) {
+            showToast(humanizeError(err), { kind: "err" });
+          } finally {
+            expBtn.disabled = false;
+          }
+        },
+      });
+      diagBtns.appendChild(expBtn);
+    }
+    if (diagBtns.childNodes.length > 0) healthGrp.appendChild(el("div", { className: "settings-row" }, diagBtns));
+    panel.appendChild(healthGrp);
+
+    // 6. Keyboard Shortcuts Reference Drawer (Borderless 2-col inside ToneL2Disclosure)
+    const mod = isMacPlatform() ? "⌘" : "Ctrl+";
     const shortcuts = [
-      [t.scQuickCapture, isMac ? "⌥Space" : "Alt+Space"],
+      [t.scSearchPrefs, `${mod}K`],
+      [t.scQuickCapture, isMacPlatform() ? "⌥Space" : "Alt+Space"],
       [t.scPrefs, `${mod},`],
       [t.scSwitcher, `${mod}⇧S`],
       [t.scQuick, `${mod}1–9`],
@@ -1581,223 +1414,20 @@ export function createPrefsController(deps) {
       [t.scZoom, `${mod}+ / - / 0`],
       [t.scBack, "Esc"],
     ];
-    for (const [desc, keyStr] of shortcuts) {
-      const cell = document.createElement("div");
-      cell.className = "shortcut-cell";
-      const lbl = document.createElement("span");
-      lbl.textContent = desc;
-      const k = document.createElement("kbd");
-      k.textContent = keyStr;
-      cell.appendChild(lbl);
-      cell.appendChild(k);
-      scGrid.appendChild(cell);
-    }
-    scGrp.appendChild(scGrid);
-    panel.appendChild(scGrp);
-
-    // 3b. Desktop Updates
-    if (typeof shellApi.getUpdateState === "function") {
-      const updTitle = document.createElement("div");
-      updTitle.className = "group-title";
-      updTitle.textContent = t.sectionUpdates;
-      panel.appendChild(updTitle);
-
-      const updGrp = document.createElement("div");
-      updGrp.className = "settings-group";
-
-      updGrp.appendChild(
-        createSettingsToggleRow(
-          t.autoUpdateToggle,
-          t.autoUpdateDesc,
-          prefs.autoUpdateEnabled !== false,
-          async (nextVal) => {
-            await shellApi.setAppPreferences({ autoUpdateEnabled: nextVal });
-            setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
-            syncUpdateRowDom();
-            showToast(tr().saved, { kind: "ok" });
-          },
-          showToast,
-        ).row,
-      );
-      updGrp.appendChild(
-        createSettingsToggleRow(
-          t.offlineModeToggle,
-          t.offlineModeDesc,
-          Boolean(prefs.offlineMode),
-          async (nextVal) => {
-            await shellApi.setAppPreferences({ offlineMode: nextVal });
-            setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
-            syncUpdateRowDom();
-            showToast(tr().saved, { kind: "ok" });
-          },
-          showToast,
-        ).row,
-      );
-
-      setUpdateState(await shellApi.getUpdateState().catch(() => getUpdateState()));
-      const updRow = document.createElement("div");
-      updRow.className = "settings-row";
-      const updCopy = document.createElement("div");
-      updCopy.className = "row-copy";
-      const updLbl = document.createElement("div");
-      updLbl.className = "row-label tabular";
-      updLbl.textContent = `${t.version}${resolvedAppInfo ? ` v${resolvedAppInfo.version}` : ""}`;
-      const updSub = document.createElement("div");
-      updSub.className = "row-sub tabular";
-      updateStatusSubEl = updSub;
-      updCopy.appendChild(updLbl);
-      updCopy.appendChild(updSub);
-
-      const updBtn = document.createElement("button");
-      updBtn.type = "button";
-      updBtn.className = "compact";
-      updateActionBtnEl = updBtn;
-      updBtn.addEventListener("click", async () => {
-        const st = getUpdateState();
-        try {
-          if (st && st.status === "downloaded") {
-            const res = await shellApi.installUpdate();
-            if (res && res.deferred) showToast(tr().updateStatusDeferredRecording, { kind: "warn" });
-          } else if (st && st.status === "available") {
-            await shellApi.downloadUpdate();
-          } else {
-            await shellApi.checkForUpdates();
-          }
-        } catch (err) {
-          showToast(humanizeError(err), { kind: "err" });
-        }
-      });
-      syncUpdateRowDom();
-
-      updRow.appendChild(updCopy);
-      updRow.appendChild(updBtn);
-      updGrp.appendChild(updRow);
-      panel.appendChild(updGrp);
-    }
-
-    // 4. About & Maintenance
-    const aboutTitle = document.createElement("div");
-    aboutTitle.className = "group-title";
-    aboutTitle.textContent = t.sectionAbout;
-    panel.appendChild(aboutTitle);
-
-    const aboutGrp = document.createElement("div");
-    aboutGrp.className = "settings-group";
-
-    if (resolvedAppInfo) {
-      const verRow = document.createElement("div");
-      verRow.className = "settings-row";
-      const verKey = document.createElement("span");
-      verKey.className = "row-label";
-      verKey.textContent = t.version;
-      const verVal = document.createElement("span");
-      verVal.className = "row-sub tabular";
-      verVal.style.marginTop = "0";
-      verVal.textContent = `v${resolvedAppInfo.version}`;
-      verRow.appendChild(verKey);
-      verRow.appendChild(verVal);
-      aboutGrp.appendChild(verRow);
-    }
-
-    if (typeof shellApi.getFileCacheStats === "function") {
-      const cacheStats = await shellApi.getFileCacheStats().catch(() => null);
-      if (cacheStats) {
-        const cacheRow = document.createElement("div");
-        cacheRow.className = "settings-row";
-        const cacheCopy = document.createElement("div");
-        cacheCopy.className = "row-copy";
-        const cacheLbl = document.createElement("div");
-        cacheLbl.className = "row-label";
-        cacheLbl.textContent = t.localFileCache;
-        const cacheSub = document.createElement("div");
-        cacheSub.className = "row-sub tabular";
-        cacheSub.textContent = formatFileCacheStatsText(cacheStats);
-        cacheCopy.appendChild(cacheLbl);
-        cacheCopy.appendChild(cacheSub);
-        cacheRow.appendChild(cacheCopy);
-
-        if (typeof shellApi.clearFileCache === "function") {
-          const clearBtn = document.createElement("button");
-          clearBtn.type = "button";
-          clearBtn.className = "compact";
-          clearBtn.textContent = t.localFileCacheClear;
-          clearBtn.disabled = cacheStats.fileCount === 0;
-          clearBtn.addEventListener("click", async () => {
-            clearBtn.disabled = true;
-            try {
-              await shellApi.clearFileCache();
-              const nextStats = await shellApi.getFileCacheStats().catch(() => ({
-                fileCount: 0,
-                totalBytes: 0,
-                maxBytes: cacheStats.maxBytes,
-              }));
-              cacheSub.textContent = formatFileCacheStatsText(nextStats);
-              showToast(tr().localFileCacheCleared, { kind: "ok" });
-            } catch (err) {
-              clearBtn.disabled = false;
-              showToast(humanizeError(err), { kind: "err" });
-            }
-          });
-          cacheRow.appendChild(clearBtn);
-        }
-        aboutGrp.appendChild(cacheRow);
-      }
-    }
-
-    const diagRow = document.createElement("div");
-    diagRow.className = "settings-row";
-    const diagBtns = document.createElement("div");
-    diagBtns.className = "row-actions";
-    diagBtns.style.width = "100%";
-    diagBtns.style.justifyContent = "flex-end";
-
-    if (typeof shellApi.openDataDir === "function") {
-      const openDirBtn = document.createElement("button");
-      openDirBtn.type = "button";
-      openDirBtn.className = "compact";
-      openDirBtn.appendChild(createSvgIcon("folder", "sm"));
-      openDirBtn.appendChild(document.createTextNode(t.openDataDir));
-      openDirBtn.addEventListener("click", async () => {
-        try {
-          await shellApi.openDataDir();
-        } catch (err) {
-          showToast(humanizeError(err), { kind: "err" });
-        }
-      });
-      diagBtns.appendChild(openDirBtn);
-    }
-
-    if (typeof shellApi.exportDiagnostics === "function") {
-      const expBtn = document.createElement("button");
-      expBtn.type = "button";
-      expBtn.className = "compact";
-      expBtn.textContent = t.exportDiagnostics;
-      expBtn.addEventListener("click", async () => {
-        expBtn.disabled = true;
-        try {
-          const res = await shellApi.exportDiagnostics();
-          if (res && !res.canceled) showToast(tr().exportSuccess, { kind: "ok" });
-        } catch (err) {
-          showToast(humanizeError(err), { kind: "err" });
-        } finally {
-          expBtn.disabled = false;
-        }
-      });
-      diagBtns.appendChild(expBtn);
-    }
-
-    diagRow.appendChild(diagBtns);
-    aboutGrp.appendChild(diagRow);
-    panel.appendChild(aboutGrp);
+    panel.appendChild(
+      createL2Disclosure(t.sectionShortcuts, (body) => {
+        const list = el("div", { className: "shortcut-list" });
+        for (const [desc, keyStr] of shortcuts) list.appendChild(el("div", { className: "shortcut-item" }, el("span", { text: desc }), el("kbd", { text: keyStr })));
+        body.appendChild(list);
+      }, { sectionId: "section-shortcuts" }),
+    );
 
     if (resolvedAppInfo && (resolvedAppInfo.hostname || resolvedAppInfo.deviceId || resolvedAppInfo.platform)) {
       panel.appendChild(
         createL2Disclosure(t.l2DeviceDetails, (body) => {
-          const techKv = document.createElement("div");
-          techKv.className = "diag-kv";
-          appendKvRow(techKv, t.version, `v${resolvedAppInfo.version} (${resolvedAppInfo.platform}/${resolvedAppInfo.arch})`, {
-            mono: true,
-          });
+          const techKv = el("div", { className: "diag-kv" });
+          appendKvRow(techKv, t.version, `v${resolvedAppInfo.version} (${resolvedAppInfo.platform}/${resolvedAppInfo.arch})`, { mono: true });
+          if (engineVer) appendKvRow(techKv, t.engineVersion, `v${String(engineVer).replace(/^v/i, "")}`, { mono: true });
           if (resolvedAppInfo.hostname) appendKvRow(techKv, t.hostname, resolvedAppInfo.hostname, { mono: true });
           if (resolvedAppInfo.deviceId) appendKvRow(techKv, t.deviceId, resolvedAppInfo.deviceId, { mono: true });
           body.appendChild(techKv);
@@ -1805,89 +1435,104 @@ export function createPrefsController(deps) {
       );
     }
 
-    if (typeof shellApi.getDiagnostics === "function") {
-      const diagSnap = await shellApi.getDiagnostics().catch(() => null);
-      const events = diagSnap && Array.isArray(diagSnap.recentEvents) ? diagSnap.recentEvents : [];
-      if (events.length > 0) {
-        const details = document.createElement("details");
-        details.className = "fold-section";
-        const summary = document.createElement("summary");
-        summary.className = "tabular";
-        summary.appendChild(createSvgIcon("chevron-down", "sm"));
-        summary.appendChild(document.createTextNode(`${t.recentEventsLabel} (${events.length})`));
-        details.appendChild(summary);
-
-        const list = document.createElement("div");
-        list.className = "diag-events-list";
-        for (const ev of events.slice(-8).reverse()) {
-          const r = document.createElement("div");
-          r.className = "diag-event-row";
-          const dot = document.createElement("span");
-          dot.className = ev.level === "error" ? "dot err" : ev.level === "warn" ? "dot warn" : "dot dev";
-          const tm = document.createElement("span");
-          tm.className = "diag-event-time mono";
-          tm.textContent = formatDateShort(ev.timestamp);
-          const msg = document.createElement("span");
-          msg.className = "diag-event-msg";
-          msg.textContent = `[${ev.category}] ${ev.message}`;
-          r.appendChild(dot);
-          r.appendChild(tm);
-          r.appendChild(msg);
-          list.appendChild(r);
-        }
-        details.appendChild(list);
-        panel.appendChild(details);
-      }
+    const events = diagSnap && Array.isArray(diagSnap.recentEvents) ? diagSnap.recentEvents : [];
+    if (events.length > 0) {
+      panel.appendChild(
+        createL2Disclosure(`${t.recentEventsLabel} (${events.length})`, (body) => {
+          const list = el("div", { className: "diag-events-list" });
+          for (const ev of events.slice(-8).reverse()) {
+            list.appendChild(el("div", { className: "diag-event-row" }, el("span", { className: ev.level === "error" ? "dot err" : ev.level === "warn" ? "dot warn" : "dot dev" }), el("span", { className: "diag-event-time mono", text: formatDateShort(ev.timestamp) }), el("span", { className: "diag-event-msg", text: `[${ev.category}] ${ev.message}` })));
+          }
+          body.appendChild(list);
+        }),
+      );
     }
   }
 
   function switchPrefTab(tabName) {
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
     const valid = PREF_NAV_ITEMS.some((i) => i.id === tabName) ? tabName : "servers";
     activePrefTab = valid;
-    for (const btn of document.querySelectorAll("#prefs-nav .prefs-nav-btn")) {
-      const isSel = btn.getAttribute("data-tab") === valid;
-      btn.setAttribute("aria-selected", String(isSel));
+    const nav = document.getElementById("prefs-nav");
+    if (nav) {
+      for (const btn of nav.querySelectorAll(".prefs-nav-btn")) btn.setAttribute("aria-selected", String(btn.getAttribute("data-tab") === valid));
     }
     for (const item of PREF_NAV_ITEMS) {
-      const el = document.getElementById(`prefs-panel-${item.id}`);
-      if (el) el.classList.toggle("hidden", item.id !== valid);
+      const pane = document.getElementById(`prefs-panel-${item.id}`);
+      if (pane) pane.classList.toggle("hidden", item.id !== valid);
     }
     const contentEl = document.getElementById("prefs-content");
     if (contentEl) contentEl.scrollTop = 0;
+    document.body.classList.remove("prefs-scrolled");
 
-    if (valid === "servers") void renderPrefsServersPanel();
-    else if (valid === "capabilities") void renderPrefsCapabilitiesPanel();
-    else if (valid === "engines") void renderPrefsEnginesPanel(false);
-    else if (valid === "companion") void renderPrefsCompanionPanel();
-    else if (valid === "general") void renderPrefsGeneralPanel();
+    if (valid === "servers") return renderPrefsServersPanel();
+    if (valid === "capabilities") return renderPrefsCapabilitiesPanel();
+    if (valid === "engines") return renderPrefsEnginesPanel(false);
+    if (valid === "companion") return renderPrefsCompanionPanel();
+    return renderPrefsGeneralPanel();
   }
 
   async function initPreferencesView(initialTab) {
     showOnly(viewPreferences, "preferences");
     setPendingDeleteServerId(null);
-    if (initialTab && PREF_NAV_ITEMS.some((i) => i.id === initialTab)) {
-      activePrefTab = initialTab;
-    }
+    watchFolderAddOpen = false;
+    clearPrefsSearch();
+    if (initialTab && PREF_NAV_ITEMS.some((i) => i.id === initialTab)) activePrefTab = initialTab;
     buildPrefsNav();
 
     const verEl = document.getElementById("prefs-sidebar-ver");
     const cachedAppInfo = getAppInfo();
     if (cachedAppInfo && verEl) {
-      verEl.textContent = `FDBase v${cachedAppInfo.version}`;
+      verEl.textContent = `v${cachedAppInfo.version}`;
     } else if (shellApi && verEl) {
-      void shellApi
-        .getAppInfo()
-        .then((info) => {
-          setAppInfo(info);
-          if (info && info.platform && info.platform !== "darwin") {
-            document.body.classList.add("platform-nonmac");
-          }
-          verEl.textContent = info ? `FDBase v${info.version}` : "";
-        })
-        .catch(() => {});
+      void shellApi.getAppInfo().then((info) => {
+        setAppInfo(info);
+        if (info && info.platform && info.platform !== "darwin") document.body.classList.add("platform-nonmac");
+        syncSearchLocale();
+        verEl.textContent = info ? `v${info.version}` : "";
+      }).catch(() => {});
     }
 
-    switchPrefTab(activePrefTab);
+    await switchPrefTab(activePrefTab);
+  }
+
+  function handleEscape() {
+    if (hasActiveSearch()) {
+      clearPrefsSearch();
+      return true;
+    }
+    if (getPendingDeleteServerId()) {
+      setPendingDeleteServerId(null);
+      if (activePrefTab === "servers") void renderPrefsServersPanel();
+      return true;
+    }
+    const activePanel = document.getElementById(`prefs-panel-${activePrefTab}`);
+    const openDisclosures = activePanel
+      ? Array.from(activePanel.querySelectorAll("details")).filter(
+          (d) => d.getAttribute("open") !== null || /** @type {any} */ (d).open === true,
+        )
+      : [];
+    if (openDisclosures.length > 0) {
+      for (const d of openDisclosures) {
+        d.removeAttribute("open");
+        /** @type {any} */ (d).open = false;
+      }
+      return true;
+    }
+    if (activePrefTab === "servers" && editingServerId) {
+      editingServerId = null;
+      void renderPrefsServersPanel();
+      return true;
+    }
+    if (activePrefTab === "capabilities" && watchFolderAddOpen) {
+      watchFolderAddOpen = false;
+      void renderPrefsCapabilitiesPanel();
+      return true;
+    }
+    return false;
   }
 
   return {
@@ -1896,9 +1541,10 @@ export function createPrefsController(deps) {
     initPreferencesView,
     renderPrefsServersPanel,
     syncUpdateRowDom,
+    focusSearch,
+    clearPrefsSearch,
+    handleEscape,
     getActivePrefTab: () => activePrefTab,
-    setExpandedPrefServerId: (id) => {
-      expandedPrefServerId = id;
-    },
+    setExpandedPrefServerId: (id) => { expandedPrefServerId = id; },
   };
 }

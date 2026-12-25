@@ -111,7 +111,9 @@ export interface WatchFolderSyncResult { readonly folderId: string; readonly ok?
 export interface OidcLoginResult { readonly ok: boolean; readonly errorCode?: DesktopErrorCode; readonly rawDetail?: string; readonly error?: string; }
 export interface DesktopAppPreferences {
   readonly launchAtLogin: boolean; readonly minimizeToTray: boolean; readonly themeSource?: ThemeSourcePreference; readonly showTopChrome?: boolean;
-  readonly quickCaptureEnabled?: boolean; readonly notificationsEnabled?: boolean; readonly autoUpdateEnabled?: boolean; readonly offlineMode?: boolean; readonly customUpdateFeedUrl?: string;
+  readonly quickCaptureEnabled?: boolean; readonly notificationsEnabled?: boolean; readonly notifyOnlyWhenUnfocused?: boolean;
+  readonly notifyApprovals?: boolean; readonly notifyAgentEvents?: boolean; readonly notifyMeetings?: boolean; readonly notifyWatchFolder?: boolean;
+  readonly autoUpdateEnabled?: boolean; readonly offlineMode?: boolean; readonly customUpdateFeedUrl?: string;
 }
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
 

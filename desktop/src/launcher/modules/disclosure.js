@@ -176,9 +176,34 @@ export function createInstanceGlyph(status) {
   return wrap;
 }
 
-export function createL2Disclosure(summaryText, buildBody) {
+export function el(tag, opts, ...children) {
+  const node = document.createElement(tag);
+  if (opts) {
+    if (opts.className) node.className = opts.className;
+    if (opts.text !== undefined) node.textContent = String(opts.text);
+    if (opts.type) /** @type {any} */ (node).type = opts.type;
+    if (opts.title) node.title = opts.title;
+    if (opts.placeholder) /** @type {any} */ (node).placeholder = opts.placeholder;
+    if (opts.value !== undefined) /** @type {any} */ (node).value = opts.value;
+    if (opts.disabled) /** @type {any} */ (node).disabled = true;
+    if (opts.attrs) {
+      for (const [k, v] of Object.entries(opts.attrs)) {
+        if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      }
+    }
+    if (opts.onClick) node.addEventListener("click", opts.onClick);
+  }
+  for (const c of children) {
+    if (c === null || c === undefined || c === false) continue;
+    node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+  }
+  return node;
+}
+
+export function createL2Disclosure(summaryText, buildBody, opts) {
   const details = document.createElement("details");
-  details.className = "l2-disclosure";
+  details.className = opts && opts.sectionId ? "l2-disclosure pref-section" : "l2-disclosure";
+  if (opts && opts.sectionId) details.setAttribute("data-pref-section", opts.sectionId);
   const summary = document.createElement("summary");
   summary.appendChild(createSvgIcon("chevron-down", "sm"));
   summary.appendChild(document.createTextNode(summaryText));
@@ -300,11 +325,13 @@ export function createPaneHeader(titleText, descText, rightEl) {
   const h2 = document.createElement("h2");
   h2.className = "pane-title";
   h2.textContent = titleText;
-  const p = document.createElement("p");
-  p.className = "pane-desc";
-  p.textContent = descText;
   left.appendChild(h2);
-  left.appendChild(p);
+  if (descText) {
+    const p = document.createElement("p");
+    p.className = "pane-desc";
+    p.textContent = descText;
+    left.appendChild(p);
+  }
   hdr.appendChild(left);
   if (rightEl) hdr.appendChild(rightEl);
   return hdr;

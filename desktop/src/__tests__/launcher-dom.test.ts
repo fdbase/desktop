@@ -224,12 +224,23 @@ function populateLauncherDom(doc: FakeDocument): void {
     ["h1", "offline-title"], ["p", "offline-subtitle"], ["div", "offline-kv"], ["div", "offline-reason-wrap", "hidden"],
     ["span", "offline-dot"], ["span", "offline-text"], ["button", "offline-pause-btn"],
     ["div", "offline-extra-actions"], ["button", "offline-prefs-btn"], ["button", "offline-switch-btn"], ["button", "offline-retry-btn"],
-    ["nav", "prefs-nav"], ["div", "prefs-sidebar-ver"], ["div", "prefs-content"],
+    ["nav", "prefs-nav"], ["input", "prefs-search-input"], ["kbd", "prefs-search-kbd"],
+    ["button", "prefs-search-clear", "hidden"], ["div", "prefs-search-results", "hidden"],
+    ["div", "prefs-sidebar-ver"], ["div", "prefs-content"],
     ["div", "prefs-panel-servers"], ["div", "prefs-panel-capabilities", "hidden"],
     ["div", "prefs-panel-engines", "hidden"], ["div", "prefs-panel-companion", "hidden"], ["div", "prefs-panel-general", "hidden"],
     ["button", "prefs-add-server-btn"],
   ];
-  for (const [tag, id, cls] of ids) doc.body.appendChild(mk(tag, id, cls ?? ""));
+  const prefsChildIds = new Set([
+    "prefs-nav", "prefs-search-input", "prefs-search-kbd", "prefs-search-clear", "prefs-search-results",
+    "prefs-sidebar-ver", "prefs-content", "prefs-panel-servers", "prefs-panel-capabilities",
+    "prefs-panel-engines", "prefs-panel-companion", "prefs-panel-general",
+  ]);
+  for (const [tag, id, cls] of ids) {
+    const node = mk(tag, id, cls ?? "");
+    const prefsRoot = prefsChildIds.has(id) ? doc.getElementById("view-preferences") : null;
+    (prefsRoot ?? doc.body).appendChild(node);
+  }
 
   const stepsEl = doc.getElementById("ritual-steps")!;
   for (let i = 0; i < 3; i++) {
@@ -769,5 +780,249 @@ test("Launcher chrome.js & quick-capture.js DOM behavior: actions, silent idle p
     if (prevNav !== undefined) Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)["document"];
     else (globalThis as Record<string, unknown>)["document"] = prevDoc;
+  }
+});
+
+test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual theme cards, notification disclosure, calm health, watchFolders drawer & Esc/Cmd+, ergonomics", async () => {
+  const prevWin = (globalThis as Record<string, unknown>)["window"];
+  const prevNav = (globalThis as Record<string, unknown>)["navigator"];
+  const prevDoc = (globalThis as Record<string, unknown>)["document"];
+  const prevRaf = (globalThis as Record<string, unknown>)["requestAnimationFrame"];
+
+  const doc = new FakeDocument();
+  populateLauncherDom(doc);
+
+  const xssAlias = '<img src=x onerror=alert(9)>';
+  let serversState: Array<Record<string, any>> = [
+    { id: "srv-1", name: "Alpha Box", alias: xssAlias, url: "https://alpha.example.com", envColor: "prod", trustLevel: "standard", hasToken: true },
+    { id: "srv-2", name: "Beta Box", url: "https://beta.example.com", trustLevel: "trusted", hasToken: false },
+  ];
+  let activeId: string | null = "srv-1";
+  let prefsState: Record<string, any> = {
+    launchAtLogin: false,
+    minimizeToTray: true,
+    showTopChrome: true,
+    quickCaptureEnabled: true,
+    notificationsEnabled: true,
+    notifyOnlyWhenUnfocused: true,
+    notifyApprovals: true,
+    notifyAgentEvents: true,
+    notifyMeetings: true,
+    notifyWatchFolder: true,
+    themeSource: "light",
+    autoUpdateEnabled: true,
+    offlineMode: false,
+  };
+  let fileCacheState = { fileCount: 3, totalBytes: 2048, maxBytes: 1024 * 1024, cacheDir: "/tmp/cache" };
+  const calls: Array<{ fn: string; args: unknown[] }> = [];
+
+  const shellApi = {
+    getAppPreferences: async () => ({ ...prefsState }),
+    setAppPreferences: async (patch: Record<string, any>) => {
+      calls.push({ fn: "setAppPreferences", args: [patch] });
+      prefsState = { ...prefsState, ...patch };
+      return { ...prefsState };
+    },
+    getAppInfo: async () => ({ version: "0.3.0", platform: "darwin", arch: "arm64", hostname: "mac-studio", deviceId: "dev-123", edgeSidecarVersion: "0.3.0" }),
+    listServers: async () => [...serversState],
+    getActiveServer: async () => serversState.find((s) => s.id === activeId) ?? null,
+    detectLocalDevServers: async () => [],
+    getServersComputeSummary: async () => [{ serverId: "srv-1", bound: true, computeEnabled: true, wsState: "connected", activeSlots: 0 }],
+    probeServer: async (target: string, opts?: any) => {
+      calls.push({ fn: "probeServer", args: [target, opts] });
+      return { ok: true, reachable: true, healthy: true, url: "https://alpha.example.com", latencyMs: 4 };
+    },
+    updateServer: async (id: string, patch: any) => {
+      calls.push({ fn: "updateServer", args: [id, patch] });
+      serversState = serversState.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      return serversState.find((s) => s.id === id);
+    },
+    removeServer: async (id: string) => {
+      calls.push({ fn: "removeServer", args: [id] });
+      serversState = serversState.filter((s) => s.id !== id);
+      if (activeId === id) activeId = serversState[0]?.id ?? null;
+      return true;
+    },
+    switchServer: async (id: string) => { calls.push({ fn: "switchServer", args: [id] }); activeId = id; return serversState.find((s) => s.id === id); },
+    returnToServer: async () => { calls.push({ fn: "returnToServer", args: [] }); return true; },
+    getServerCapabilities: async (id: string) => ({
+      serverId: id, bound: true, wsState: "connected", computeEnabled: true, secureOrigin: true,
+      localCapabilities: { localFiles: true, browserAutomation: false, localCliAgents: false, localModelBridge: false },
+      allowedRoots: ["/srv/demo/docs"],
+    }),
+    setServerComputeEnabled: async (id: string, enabled: boolean) => ({ serverId: id, bound: true, wsState: "connected", computeEnabled: enabled, secureOrigin: true, localCapabilities: {}, allowedRoots: [] }),
+    setServerLocalCapabilities: async (_id: string, patch: any) => patch,
+    selectServerAllowedRoot: async () => ({ canceled: true, snapshot: { allowedRoots: [], count: 0, failClosed: true } }),
+    removeServerAllowedRoot: async () => ({ allowedRoots: [], count: 0, failClosed: true }),
+    listWatchFolders: async () => [],
+    addWatchFolder: async (input: any) => { calls.push({ fn: "addWatchFolder", args: [input] }); return { canceled: false, folders: [] }; },
+    removeWatchFolder: async () => true,
+    syncWatchFolderNow: async () => ({ folderId: "wf-1", ok: true, uploaded: 0, skipped: 0 }),
+    toggleWatchFolder: async () => ({}),
+    discoverLocalIntelligence: async () => ({ discovered_at: "2026-12-25T00:00:00Z", installed_agents: [], cli_agents: [], local_models: [] }),
+    getCompanionConfig: async () => ({ mode: "follow_active", lockedServerId: null, status: { activeServerUrl: null, activeServerName: null, targets: [] } }),
+    getUpdateState: async () => ({ status: "not_available", currentVersion: "0.3.0", feedSource: "default", autoUpdateEnabled: true, offlineMode: false, deferredByRecording: false }),
+    checkForUpdates: async () => ({ status: "not_available", currentVersion: "0.3.0", feedSource: "default", autoUpdateEnabled: true, offlineMode: false, deferredByRecording: false }),
+    getFileCacheStats: async () => ({ ...fileCacheState }),
+    clearFileCache: async () => {
+      calls.push({ fn: "clearFileCache", args: [] });
+      fileCacheState = { ...fileCacheState, fileCount: 0, totalBytes: 0 };
+      return { ok: true, clearedFiles: 3, freedBytes: 2048 };
+    },
+    sendTestNotification: async () => true,
+    getDiagnostics: async () => ({ generatedAt: "2026-12-25T00:00:00Z", appVersion: "0.3.0", sidecarVersion: "0.3.0", recentEvents: [] }),
+    exportDiagnostics: async () => ({ canceled: false, path: "/tmp/diag.json" }),
+    openDataDir: async () => true,
+    onShellRoute: () => () => {},
+    onUpdateState: () => () => {},
+  };
+
+  const storage = new Map<string, string>();
+  (globalThis as Record<string, unknown>)["window"] = {
+    fdbaseShell: shellApi,
+    location: { pathname: "/preferences" },
+    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    addEventListener: () => {},
+  };
+  (globalThis as Record<string, unknown>)["document"] = doc;
+  Object.defineProperty(globalThis, "navigator", { value: { language: "en-US", clipboard: { writeText: async () => {} } }, configurable: true });
+  (globalThis as Record<string, unknown>)["requestAnimationFrame"] = (cb: () => void) => { cb(); return 1; };
+
+  try {
+    await import(new URL(`../launcher/launcher.js?prefs=${Date.now()}`, import.meta.url).href);
+
+    const viewPrefs = doc.getElementById("view-preferences")!;
+    const serversPanel = doc.getElementById("prefs-panel-servers")!;
+    const generalPanel = doc.getElementById("prefs-panel-general")!;
+    const capPanel = doc.getElementById("prefs-panel-capabilities")!;
+    const searchInput = doc.getElementById("prefs-search-input")!;
+    const searchResults = doc.getElementById("prefs-search-results")!;
+    const prefsNav = doc.getElementById("prefs-nav")!;
+
+    // 1. Compact L0 Workspaces list: 2 crisp 1-line rows, ZERO editors expanded on first paint, XSS-safe
+    await waitUntil(() => serversPanel.querySelectorAll(".workspace-row").length === 2);
+    assert.equal(viewPrefs.classList.contains("hidden"), false);
+    assert.equal(doc.body.classList.contains("prefs-mode"), true);
+    assert.equal(serversPanel.querySelectorAll(".workspace-editor").length, 0, "Workspaces must default to compact L0 rows");
+    assert.equal(serversPanel.querySelector("img"), null, "Workspace alias XSS must stay inert");
+    assert.ok(serversPanel.textContent.includes(xssAlias));
+
+    // Expand-to-edit toggle opens L1 editor for srv-1; alias change persists; Esc collapses editor without exiting Settings
+    const editBtn = serversPanel.querySelector('.workspace-edit-btn[data-edit-server="srv-1"]')!;
+    editBtn.click();
+    await waitUntil(() => serversPanel.querySelectorAll(".workspace-editor").length === 1);
+    const aliasInput = serversPanel.querySelector("input")!;
+    aliasInput.value = "Primary HQ";
+    aliasInput.dispatchEvent({ type: "change" });
+    await waitUntil(() => calls.some((c) => c.fn === "updateServer" && c.args[0] === "srv-1"));
+
+    calls.length = 0;
+    doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    await waitUntil(() => serversPanel.querySelectorAll(".workspace-editor").length === 0);
+    assert.equal(calls.filter((c) => c.fn === "returnToServer").length, 0, "Esc must collapse expanded editor before exiting Settings");
+
+    // 2. Live cross-tab Settings search: Cmd+K focuses search, IME Enter ignored, normal Enter jumps to General > Appearance
+    doc.activeElement = doc.body;
+    doc.dispatchEvent({ type: "keydown", key: "k", metaKey: true });
+    assert.equal(doc.activeElement, searchInput, "Cmd+K inside Settings must focus #prefs-search-input");
+
+    searchInput.value = "theme";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.equal(searchResults.classList.contains("hidden"), false);
+    assert.equal(prefsNav.classList.contains("hidden"), true);
+    assert.ok(searchResults.querySelectorAll(".prefs-search-hit").length >= 1);
+
+    // IME Enter guard on search input (P1-11)
+    searchInput.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
+    searchInput.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 229 });
+    assert.equal(generalPanel.classList.contains("hidden"), true, "IME Enter must not trigger search jump");
+
+    // Esc clears active search without exiting Settings
+    doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(searchInput.value, "", "Esc must clear active search query first");
+    assert.equal(prefsNav.classList.contains("hidden"), false, "Clearing search must restore nav");
+
+    // Search again and press Enter to jump to General > Appearance
+    searchInput.value = "theme";
+    searchInput.dispatchEvent({ type: "input" });
+    searchInput.dispatchEvent({ type: "keydown", key: "Enter" });
+    await waitUntil(() => !generalPanel.classList.contains("hidden") && generalPanel.querySelectorAll(".theme-card").length === 3);
+
+    // 3. Visual Theme Preview Cards: 3 radio cards with scoped data-theme="light"/"dark" & click applies dark theme
+    const themeCards = generalPanel.querySelectorAll(".theme-card");
+    assert.equal(themeCards.length, 3);
+    assert.ok(generalPanel.querySelector('.theme-preview-window[data-theme="light"]'), "Light preview card must use scoped data-theme=light");
+    assert.ok(generalPanel.querySelector('.theme-preview-window[data-theme="dark"]'), "Dark preview card must use scoped data-theme=dark");
+    const darkCard = generalPanel.querySelector('.theme-card[data-theme-value="dark"]')!;
+    calls.length = 0;
+    darkCard.click();
+    await waitUntil(() => calls.some((c) => c.fn === "setAppPreferences" && (c.args[0] as any)?.themeSource === "dark"));
+    assert.equal(doc.documentElement.getAttribute("data-theme"), "dark");
+    assert.equal(darkCard.getAttribute("aria-checked"), "true");
+
+    // 4. Notification master-switch progressive disclosure collapses 5 child toggles when OFF
+    const notifSection = generalPanel.querySelector('.pref-section[data-pref-section="section-notifications"]')!;
+    const notifChildren = notifSection.querySelector(".notif-children")!;
+    assert.equal(notifChildren.classList.contains("hidden"), false, "Notification children start visible when enabled");
+    const masterNotifSwitch = notifSection.querySelector(".tone-switch")!;
+    masterNotifSwitch.click();
+    await waitUntil(() => notifChildren.classList.contains("hidden") && !masterNotifSwitch.disabled);
+    masterNotifSwitch.click();
+    await waitUntil(() => !notifChildren.classList.contains("hidden") && !masterNotifSwitch.disabled);
+
+    // 5. Zero version duplication & Calm Health Overview (zero permanent green banners)
+    const healthSection = generalPanel.querySelector('.pref-section[data-pref-section="section-health"]')!;
+    assert.equal(healthSection.querySelectorAll(".health-cell").length, 3, "Health summary must render 3 calm key-value cells");
+    assert.equal(healthSection.querySelector(".badge.ok"), null, "Calm health strip must not show permanent green online pills");
+    const versionMatches = (generalPanel.textContent.match(/Desktop Version/g) || []).length;
+    assert.equal(versionMatches, 2, "Version should appear once in Updates row and once in L2 Device Details (zero About duplication)");
+
+    // Clear cache updates health metric
+    calls.length = 0;
+    const clearCacheBtn = healthSection.querySelectorAll("button").find((b) => b.textContent.includes("Clear Cache"))!;
+    clearCacheBtn.click();
+    await waitUntil(() => calls.some((c) => c.fn === "clearFileCache"));
+
+    // 6. Borderless 2-col shortcuts drawer auto-opens via search jump
+    searchInput.value = "shortcuts";
+    searchInput.dispatchEvent({ type: "input" });
+    searchInput.dispatchEvent({ type: "keydown", key: "Enter" });
+    await waitUntil(() => {
+      const scDetails = generalPanel.querySelector('.pref-section[data-pref-section="section-shortcuts"]');
+      return Boolean(scDetails && scDetails.getAttribute("open") !== null);
+    });
+    assert.equal(generalPanel.querySelectorAll(".shortcut-item").length >= 9, true);
+
+    // 7. Capabilities tab: watchFolders form tucked behind toggle (0 bare inputs on first paint)
+    const capNavBtn = prefsNav.querySelector('.prefs-nav-btn[data-tab="capabilities"]')!;
+    capNavBtn.click();
+    await waitUntil(() => !capPanel.classList.contains("hidden") && capPanel.querySelector(".watch-folder-toggle-btn") !== null);
+    assert.equal(capPanel.querySelector(".watch-folder-drawer"), null, "watchFolders add form must be collapsed on first paint (P0-05)");
+    capPanel.querySelector(".watch-folder-toggle-btn")!.click();
+    await waitUntil(() => capPanel.querySelector(".watch-folder-drawer") !== null);
+    // Esc closes watchFolders drawer without exiting Settings
+    calls.length = 0;
+    doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    await waitUntil(() => capPanel.querySelector(".watch-folder-toggle-btn") !== null && capPanel.querySelector(".watch-folder-drawer") === null);
+    assert.equal(calls.filter((c) => c.fn === "returnToServer").length, 0);
+
+    // 8. Final Esc & Cmd+, toggle exit cleanly to active workspace
+    calls.length = 0;
+    doc.dispatchEvent({ type: "keydown", key: "Escape" });
+    await waitUntil(() => calls.some((c) => c.fn === "returnToServer"));
+
+    calls.length = 0;
+    doc.dispatchEvent({ type: "keydown", key: ",", metaKey: true });
+    await waitUntil(() => calls.some((c) => c.fn === "returnToServer"));
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>)["window"];
+    else (globalThis as Record<string, unknown>)["window"] = prevWin;
+    if (prevNav !== undefined) Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)["document"];
+    else (globalThis as Record<string, unknown>)["document"] = prevDoc;
+    if (prevRaf === undefined) delete (globalThis as Record<string, unknown>)["requestAnimationFrame"];
+    else (globalThis as Record<string, unknown>)["requestAnimationFrame"] = prevRaf;
   }
 });

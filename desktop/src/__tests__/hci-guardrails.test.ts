@@ -282,6 +282,23 @@ test("HCI guardrail: launcher ESM modules enforce L0 zero-jargon dictionary, err
   assert.ok(readLauncher("modules/prefs-view.js").includes("navGroupDaily") && readLauncher("modules/prefs-view.js").includes("navGroupAdvanced"));
 });
 
+test("HCI guardrail: Preferences v1.3 shell enforces seamless sidebar, 660px width, pure-token theme cards & zero #hex", () => {
+  const indexHtml = readLauncher("index.html");
+  const css = readLauncher("launcher.css");
+  const tokensCss = readLauncher("tone-tokens.css");
+  const overrideCss = readLauncher("tone-theme-override.css");
+
+  assert.ok(indexHtml.includes('id="prefs-search-input"'), "index.html must include live Settings search input");
+  assert.ok(indexHtml.includes('id="prefs-search-results"'), "index.html must include Settings search results container");
+  assert.ok(/main#shell-main\.prefs-mode\s*\{[^}]*top:\s*0/.test(css), "prefs-mode must extend seamlessly to top: 0 without double-topbar seam");
+  assert.ok(/\.prefs-pane\s*\{[^}]*max-width:\s*660px/.test(css), ".prefs-pane must constrain reading width to 660px");
+  assert.ok(css.includes(".theme-cards-grid") && css.includes(".theme-preview-window"), "launcher.css must define pure-CSS miniature theme preview cards");
+  assert.ok(css.includes(".health-strip") && css.includes(".shortcut-list"), "launcher.css must define calm health strip and borderless shortcut list");
+  assert.equal(css.includes(".shortcut-grid"), false, "launcher.css must replace heavy bordered .shortcut-grid with borderless .shortcut-list");
+  assert.ok(tokensCss.includes('[data-theme="light"]'), "tone-tokens.css must scope [data-theme=\"light\"] tokens for miniature theme cards");
+  assert.ok(overrideCss.includes('[data-theme="light"]'), "tone-theme-override.css must scope [data-theme=\"light\"] accent tokens");
+});
+
 test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled without wildcard ACAO, and all dist ESM imports resolve", async () => {
   const mainTs = fs.readFileSync(path.join(desktopRoot, "src/main.ts"), "utf8");
   assert.ok(

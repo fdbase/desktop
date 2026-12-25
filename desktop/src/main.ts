@@ -67,7 +67,7 @@ const sanitizeCapabilities = (raw: unknown): T.LocalCapabilitiesPatch => !isPlai
 const sanitizePreferencesPatch = (raw: unknown, allowLoopbackHttp: boolean): T.DesktopAppPreferencesPatch => {
   if (!isPlainObj(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
   if (typeof raw["themeSource"] === "string" && VALID_THEME_SOURCES.has(raw["themeSource"] as T.ThemeSourcePreference)) out["themeSource"] = raw["themeSource"];
   if (raw["customUpdateFeedUrl"] === "" || raw["customUpdateFeedUrl"] === null) out["customUpdateFeedUrl"] = undefined;
   else if (typeof raw["customUpdateFeedUrl"] === "string") { const norm = normalizeUpdateFeedUrl(raw["customUpdateFeedUrl"], { allowLoopbackHttp }); if (norm) out["customUpdateFeedUrl"] = norm; }

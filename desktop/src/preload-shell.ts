@@ -55,7 +55,7 @@ const pickCaps = (raw: unknown): T.LocalCapabilitiesPatch => !isObj(raw) ? {} : 
 const pickPrefs = (raw: unknown): T.DesktopAppPreferencesPatch => {
   if (!isObj(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
   if (typeof raw["themeSource"] === "string") out["themeSource"] = raw["themeSource"];
   if (raw["customUpdateFeedUrl"] === null || typeof raw["customUpdateFeedUrl"] === "string") out["customUpdateFeedUrl"] = raw["customUpdateFeedUrl"];
   return out as T.DesktopAppPreferencesPatch;
