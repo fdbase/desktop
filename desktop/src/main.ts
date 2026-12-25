@@ -840,7 +840,7 @@ export class FDBaseDesktopApp {
     }
     this.state.servers = [...this.state.servers.filter((s) => s.id !== id), srv];
     if (input.setActive || !this.state.activeServerId) this.state.activeServerId = id;
-    this.saveState(); this.trayController.update(this.buildTrayState()); return srv;
+    this.saveState(); this.attachPartitionTlsPinning(srv); this.trayController.update(this.buildTrayState()); return srv;
   }
 
   async updateServer(serverId: string, patch: T.UpdateServerInput): Promise<T.ServerSummary> {
@@ -901,6 +901,7 @@ export class FDBaseDesktopApp {
         method: "POST", redirect: "error",
         headers: { "Content-Type": "application/json", Accept: "application/json", Origin: srv.url },
         body: JSON.stringify({ code: p.code, device_name: os.hostname(), device_id: this.state.deviceId }),
+        signal: AbortSignal.timeout(10_000),
       });
       if (res.url && !isAllowedNavigation(res.url, srv.url)) throw ipcErr("ORIGIN_MISMATCH", "pair_redeem_redirect");
       if (!res.ok) throw ipcErr(`HTTP_${res.status}` as T.DesktopErrorCode, `pair_redeem_http_${res.status}`);

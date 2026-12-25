@@ -3010,6 +3010,11 @@ body.platform-nonmac .prefs-sidebar {
   box-shadow: 0 0 0 1px var(--primary);
 }
 
+.trust-option:focus-visible,
+.trust-option[aria-pressed="true"]:focus-visible {
+  box-shadow: var(--tone-shadow-focus);
+}
+
 .trust-option-title {
   font-size: 13px;
   font-weight: 600;
