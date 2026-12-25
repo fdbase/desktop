@@ -995,8 +995,7 @@ kbd {
 
 .tone-seg-floating {
   position: relative;
-  display: inline-grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 0;
@@ -1022,9 +1021,8 @@ kbd {
 .tone-seg-item {
   position: relative;
   z-index: 1;
-  width: 100%;
   height: 30px;
-  padding: 0 12px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--tone-radius-pill);
   background: transparent;
@@ -1081,9 +1079,10 @@ kbd {
 
 .connect-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   margin-bottom: 24px;
 }
 
@@ -1362,6 +1361,127 @@ kbd {
 
 .status-line.err-text {
   color: var(--tone-danger-ink);
+}
+
+/* Personal Local Track Panel (Calm Tone UI v1.3 Paper Surface) */
+.personal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.personal-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--tone-ink-secondary);
+}
+
+.personal-ready-card,
+.personal-env-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--tone-radius-lg);
+  corner-shape: var(--tone-corner-shape, superellipse(1.75));
+  border: 1px solid var(--tone-border);
+  background: var(--tone-bg-subtle);
+}
+
+.personal-env-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.personal-env-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tone-ink);
+  min-width: 0;
+}
+
+.personal-env-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.personal-hint-text,
+.personal-probe-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tone-ink-muted);
+}
+
+.personal-cmd-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.personal-cmd-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px 7px 12px;
+  border-radius: var(--tone-radius-md);
+  corner-shape: var(--tone-corner-shape, superellipse(1.75));
+  border: 1px solid var(--tone-border-strong);
+  background: var(--tone-bg-card);
+}
+
+.personal-cmd-code {
+  font-size: 13px;
+  color: var(--tone-ink);
+  user-select: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.personal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.personal-cloud-slot {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--tone-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  opacity: 0.72;
+}
+
+.personal-cloud-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.personal-cloud-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tone-ink-secondary);
+}
+
+.personal-cloud-desc {
+  font-size: 12px;
+  color: var(--tone-ink-muted);
 }
 
 /* Quiet Borderless Hairline Card Footer (zero nested boxes, locked 36px slot height) */

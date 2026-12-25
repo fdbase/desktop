@@ -67,6 +67,7 @@ export interface ComputeNodeSnapshot { readonly state: string; readonly enabled:
 export interface DiscoveredCliAgent { readonly id: string; readonly display_name: string; readonly binary: string; readonly available: boolean; readonly version?: string; readonly protocol: string; readonly auth_ready: boolean; readonly capabilities: readonly string[]; }
 export interface DiscoveredLocalModelServer { readonly engine: string; readonly base_url: string; readonly protocol: string; readonly status: string; readonly latency_ms?: number; readonly models: readonly string[]; }
 export interface LocalIntelligenceDiscoveryResult { readonly discovered_at: string; readonly installed_agents: readonly DiscoveredCliAgent[]; readonly cli_agents: readonly DiscoveredCliAgent[]; readonly local_models: readonly DiscoveredLocalModelServer[]; }
+export interface LocalRuntimeProbeResult { readonly containerRuntime: "orbstack" | "docker" | "podman" | null; readonly fdbaseCliFound: boolean; readonly localServers: readonly ServerProbeResult[]; }
 
 export interface BindNodeCredentialsInput { readonly slug: string; readonly nodeToken: string; }
 export interface NodeBindingStatus { readonly bound: boolean; readonly serverId: string | null; readonly nodeSlug?: string; readonly slug?: string; readonly wsState: WsStateKind; }

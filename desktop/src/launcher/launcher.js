@@ -4,6 +4,7 @@ import {
   createL2Disclosure,
   createSvgEl,
   createSvgIcon,
+  el,
 } from "./modules/disclosure.js";
 import { describeOfflineReason, formatProbeDiagnostic, humanizeError } from "./modules/error-humanizer.js";
 import {
@@ -64,7 +65,9 @@ const ritualStepsEl = document.getElementById("ritual-steps");
 const modeSegEl = document.getElementById("launcher-mode-seg");
 const modeThumbEl = document.getElementById("launcher-mode-thumb");
 const modeUrlBtn = document.getElementById("mode-url-btn");
+const modePersonalBtn = document.getElementById("mode-personal-btn");
 const modePairBtn = document.getElementById("mode-pair-btn");
+const personalPanelEl = document.getElementById("personal-panel");
 const connectFieldLabel = document.getElementById("connect-field-label");
 const connectInputShell = document.getElementById("connect-input-shell");
 const connectInputIcon = document.getElementById("connect-input-icon");
@@ -115,6 +118,11 @@ let offlineCountdownTimer = null;
 let offlineCountdownSec = 3;
 let offlinePaused = false;
 let offlineProbeInFlight = false;
+let personalPollTimer = null;
+let personalPollAttempts = 0;
+let personalEnvState = null;
+let personalEnvChecking = false;
+let personalProbeTimedOut = false;
 let toastTimer = null;
 
 function isImeActive(e) {
@@ -298,7 +306,16 @@ function updateTopbar() {
   }
 }
 
+function stopPersonalAutoPoll() {
+  if (personalPollTimer !== null) {
+    clearInterval(personalPollTimer);
+    personalPollTimer = null;
+  }
+  personalPollAttempts = 0;
+}
+
 function clearActiveTimers() {
+  stopPersonalAutoPoll();
   if (pairCountdownTimer !== null) {
     clearInterval(pairCountdownTimer);
     pairCountdownTimer = null;
@@ -381,7 +398,12 @@ function triggerShake(el) {
 
 function syncSegmentedThumb() {
   if (!modeThumbEl || !modeUrlBtn || !modePairBtn || !modeSegEl) return;
-  const activeBtn = launcherMode === "pair" ? modePairBtn : modeUrlBtn;
+  const activeBtn =
+    launcherMode === "pair"
+      ? modePairBtn
+      : launcherMode === "personal" && modePersonalBtn
+        ? modePersonalBtn
+        : modeUrlBtn;
   const w = activeBtn.offsetWidth;
   if (!w) return;
   const offset = activeBtn.offsetLeft;
@@ -497,13 +519,20 @@ function sleepMs(ms) {
 
 function setLauncherMode(mode, opts) {
   const t = tr();
-  launcherMode = mode === "pair" ? "pair" : "url";
+  launcherMode = mode === "pair" ? "pair" : mode === "personal" ? "personal" : "url";
   const isPair = launcherMode === "pair";
+  const isPersonal = launcherMode === "personal";
+
+  if (!isPersonal) stopPersonalAutoPoll();
 
   if (modeUrlBtn && modePairBtn) {
-    modeUrlBtn.setAttribute("aria-checked", String(!isPair));
+    modeUrlBtn.setAttribute("aria-checked", String(launcherMode === "url"));
+    if (modePersonalBtn) modePersonalBtn.setAttribute("aria-checked", String(isPersonal));
     modePairBtn.setAttribute("aria-checked", String(isPair));
   }
+  if (connectForm) connectForm.classList.toggle("hidden", isPersonal);
+  if (personalPanelEl) personalPanelEl.classList.toggle("hidden", !isPersonal);
+
   if (connectFieldLabel) connectFieldLabel.textContent = isPair ? t.fieldPairLink : t.fieldServerUrl;
   if (connectInputIcon) {
     connectInputIcon.textContent = "";
@@ -517,10 +546,17 @@ function setLauncherMode(mode, opts) {
     setConnectBtnStatus("idle", { shake: false });
   }
 
+  if (isPersonal) {
+    renderPersonalPanel();
+    if (!personalEnvState && !personalEnvChecking) {
+      void runPersonalEnvCheck();
+    }
+  }
+
   renderEmptyGuide();
   syncSegmentedThumb();
   requestAnimationFrame(syncSegmentedThumb);
-  if (opts && opts.focus) urlInput.focus();
+  if (opts && opts.focus && !isPersonal) urlInput.focus();
 }
 
 function setSegButtonLabel(btn, text) {
@@ -541,6 +577,7 @@ function applyStaticLocale() {
   document.getElementById("launcher-title").textContent = t.launcherTitle;
   if (modeSegEl) modeSegEl.setAttribute("aria-label", t.launcherModeAria);
   setSegButtonLabel(modeUrlBtn, t.launcherModeServer);
+  if (modePersonalBtn) setSegButtonLabel(modePersonalBtn, t.launcherModePersonal);
   setSegButtonLabel(modePairBtn, t.launcherModePair);
   if (urlClearBtn) urlClearBtn.setAttribute("aria-label", t.clearAddressAria);
   if (brandVersionBtn) {
@@ -570,6 +607,7 @@ function setLocalePreference(nextPref) {
   applyStaticLocale();
   if (currentView === "launcher") {
     renderServers(savedServers);
+    renderPersonalPanel();
     renderEmptyGuide();
   } else if (currentView === "pair") {
     void initPairView();
@@ -634,103 +672,50 @@ function renderHardBlockedCard(probe) {
   probeDiagnostic.textContent = "";
   probeDiagnostic.classList.remove("hidden");
 
-  const card = document.createElement("div");
-  card.className = "tone-inline-alert";
-  card.setAttribute("data-tone", "destructive");
-  card.setAttribute("role", "alert");
-
-  const main = document.createElement("div");
-  main.className = "tone-alert-main";
-  const lead = document.createElement("div");
-  lead.className = "tone-alert-lead";
-  const iconWrap = document.createElement("span");
-  iconWrap.className = "tone-alert-icon";
-  iconWrap.appendChild(createSvgIcon("alert-circle"));
-
-  const copy = document.createElement("div");
-  copy.className = "tone-alert-copy";
-  const title = document.createElement("div");
-  title.className = "tone-alert-title";
-  title.textContent = t.hardBlockedTitle;
-
-  const curVer = cachedAppInfo && cachedAppInfo.version ? `v${cachedAppInfo.version}` : "";
+  const curVer = cachedAppInfo?.version ? `v${cachedAppInfo.version}` : "";
   const reqVer = probe.hardBlockBelow || probe.minDesktopVersion || "";
-  const body = document.createElement("p");
-  body.className = "tone-alert-body";
-  body.textContent = `${t.hardBlockedDesc}${curVer || reqVer ? ` (${curVer ? `${curVer} → ` : ""}>= v${String(reqVer).replace(/^v/i, "")})` : ""}`;
-
-  copy.appendChild(title);
-  copy.appendChild(body);
-
   const st = cachedUpdateState;
-  if (st && st.status && st.status !== "idle") {
-    const statusP = document.createElement("p");
-    statusP.className = "tone-alert-body";
-    statusP.textContent = formatUpdateStatusText(st);
-    copy.appendChild(statusP);
-  }
+  const copy = el("div", { className: "tone-alert-copy" },
+    el("div", { className: "tone-alert-title", text: t.hardBlockedTitle }),
+    el("p", { className: "tone-alert-body", text: `${t.hardBlockedDesc}${curVer || reqVer ? ` (${curVer ? `${curVer} → ` : ""}>= v${String(reqVer).replace(/^v/i, "")})` : ""}` }),
+  );
+  if (st?.status && st.status !== "idle") copy.appendChild(el("p", { className: "tone-alert-body", text: formatUpdateStatusText(st) }));
 
-  lead.appendChild(iconWrap);
-  lead.appendChild(copy);
-  main.appendChild(lead);
-  card.appendChild(main);
-
-  const bar = document.createElement("div");
-  bar.className = "diag-actions";
-
+  const bar = el("div", { className: "diag-actions" });
   if (shellApi && typeof shellApi.checkForUpdates === "function") {
-    const ctaBtn = document.createElement("button");
-    ctaBtn.type = "button";
-    ctaBtn.className = "compact primary";
-    const ver = st && st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
-    if (st && st.status === "downloaded") {
+    const ver = st?.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
+    const ctaBtn = /** @type {HTMLButtonElement} */ (el("button", { type: "button", className: "compact primary" }));
+    if (st?.status === "downloaded") {
       ctaBtn.textContent = `${t.installUpdateCta}${ver}`;
       ctaBtn.addEventListener("click", () => void shellApi.installUpdate());
-    } else if (st && st.status === "deferred_recording") {
+    } else if (st?.status === "deferred_recording") {
       ctaBtn.textContent = `${t.installUpdateCta}${ver}`;
       ctaBtn.disabled = true;
-    } else if (st && st.status === "available") {
+    } else if (st?.status === "available") {
       ctaBtn.textContent = `${t.downloadUpdateCta}${ver}`;
       ctaBtn.addEventListener("click", () => void shellApi.downloadUpdate());
     } else if (st && (st.status === "checking" || st.status === "downloading" || st.status === "installing")) {
-      ctaBtn.textContent =
-        st.status === "downloading"
-          ? `${t.updateStatusDownloading} (${Math.round(st.progressPercent || 0)}%)…`
-          : t.updateStatusChecking;
+      ctaBtn.textContent = st.status === "downloading" ? `${t.updateStatusDownloading} (${Math.round(st.progressPercent || 0)}%)…` : t.updateStatusChecking;
       ctaBtn.disabled = true;
     } else {
       ctaBtn.textContent = t.updateNowCta;
       ctaBtn.addEventListener("click", async () => {
-        const next = await shellApi.checkForUpdates(
-          probe.desktopUpdateFeedUrl ? { feedUrl: probe.desktopUpdateFeedUrl } : undefined,
-        );
-        if (next && next.status === "available" && typeof shellApi.downloadUpdate === "function") {
-          await shellApi.downloadUpdate();
-        }
+        const next = await shellApi.checkForUpdates(probe.desktopUpdateFeedUrl ? { feedUrl: probe.desktopUpdateFeedUrl } : undefined);
+        if (next?.status === "available" && typeof shellApi.downloadUpdate === "function") await shellApi.downloadUpdate();
       });
     }
     bar.appendChild(ctaBtn);
   }
-
   if (shellApi && typeof shellApi.openExternal === "function") {
-    const dlBtn = document.createElement("button");
-    dlBtn.type = "button";
-    dlBtn.className = "compact";
-    dlBtn.textContent = t.openDownloadPage;
     const dlUrl = probe.desktopUpdateFeedUrl || "https://github.com/fdbase/desktop/releases";
-    dlBtn.addEventListener("click", () => void shellApi.openExternal(dlUrl));
-    bar.appendChild(dlBtn);
+    bar.appendChild(el("button", { type: "button", className: "compact", text: t.openDownloadPage, onClick: () => void shellApi.openExternal(dlUrl) }));
   }
+  bar.appendChild(el("button", { type: "button", className: "compact", text: t.dismissNotice, onClick: () => clearDiagnosticCard() }));
 
-  const clearBtn = document.createElement("button");
-  clearBtn.type = "button";
-  clearBtn.className = "compact";
-  clearBtn.textContent = t.dismissNotice;
-  clearBtn.addEventListener("click", () => clearDiagnosticCard());
-  bar.appendChild(clearBtn);
-
-  card.appendChild(bar);
-  probeDiagnostic.appendChild(card);
+  probeDiagnostic.appendChild(el("div", { className: "tone-inline-alert", attrs: { "data-tone": "destructive", role: "alert" } },
+    el("div", { className: "tone-alert-main" }, el("div", { className: "tone-alert-lead" }, el("span", { className: "tone-alert-icon" }, createSvgIcon("alert-circle")), copy)),
+    bar,
+  ));
   syncConnectBtnDemotion();
 }
 
@@ -739,63 +724,21 @@ function renderErrorDiagnosticCard(message, actions) {
   probeDiagnostic.classList.remove("hidden");
   urlInput.setAttribute("aria-invalid", "true");
 
-  const card = document.createElement("div");
-  card.className = "tone-inline-alert";
-  card.setAttribute("data-tone", "destructive");
-  card.setAttribute("role", "alert");
-
-  const main = document.createElement("div");
-  main.className = "tone-alert-main";
-  const lead = document.createElement("div");
-  lead.className = "tone-alert-lead";
-  const iconWrap = document.createElement("span");
-  iconWrap.className = "tone-alert-icon";
-  iconWrap.appendChild(createSvgIcon("alert-circle"));
-
-  const copy = document.createElement("div");
-  copy.className = "tone-alert-copy";
-  const title = document.createElement("div");
-  title.className = "tone-alert-title";
-  title.textContent = tr().unreachable;
-  const body = document.createElement("p");
-  body.className = "tone-alert-body";
-  body.textContent = message;
-
-  copy.appendChild(title);
-  copy.appendChild(body);
-  lead.appendChild(iconWrap);
-  lead.appendChild(copy);
-  main.appendChild(lead);
-
+  const mkBtn = (act) => el("button", { type: "button", className: act.primary ? "compact primary" : "compact", text: act.label, onClick: act.onClick });
+  const lead = el("div", { className: "tone-alert-lead" },
+    el("span", { className: "tone-alert-icon" }, createSvgIcon("alert-circle")),
+    el("div", { className: "tone-alert-copy" },
+      el("div", { className: "tone-alert-title", text: tr().unreachable }),
+      el("p", { className: "tone-alert-body", text: message }),
+    ),
+  );
+  const main = el("div", { className: "tone-alert-main" }, lead);
+  const card = el("div", { className: "tone-inline-alert", attrs: { "data-tone": "destructive", role: "alert" } }, main);
   if (actions && actions.length === 1) {
-    const inlineAct = document.createElement("div");
-    inlineAct.className = "tone-alert-inline-actions";
-    const act = actions[0];
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = act.primary ? "compact primary" : "compact";
-    btn.textContent = act.label;
-    btn.addEventListener("click", act.onClick);
-    inlineAct.appendChild(btn);
-    main.appendChild(inlineAct);
-    card.appendChild(main);
-  } else {
-    card.appendChild(main);
-    if (actions && actions.length > 1) {
-      const bar = document.createElement("div");
-      bar.className = "diag-actions";
-      for (const act of actions) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = act.primary ? "compact primary" : "compact";
-        btn.textContent = act.label;
-        btn.addEventListener("click", act.onClick);
-        bar.appendChild(btn);
-      }
-      card.appendChild(bar);
-    }
+    main.appendChild(el("div", { className: "tone-alert-inline-actions" }, mkBtn(actions[0])));
+  } else if (actions && actions.length > 1) {
+    card.appendChild(el("div", { className: "diag-actions" }, ...actions.map(mkBtn)));
   }
-
   probeDiagnostic.appendChild(card);
   syncConnectBtnDemotion();
 }
@@ -805,117 +748,39 @@ function renderCertTrustCard(origin, certInfo) {
   probeDiagnostic.textContent = "";
   probeDiagnostic.classList.remove("hidden");
 
-  const card = document.createElement("div");
-  card.className = "tone-inline-alert";
-  card.setAttribute("data-tone", "warning");
-  card.setAttribute("role", "alert");
-
-  const main = document.createElement("div");
-  main.className = "tone-alert-main";
-  const lead = document.createElement("div");
-  lead.className = "tone-alert-lead";
-  const iconWrap = document.createElement("span");
-  iconWrap.className = "tone-alert-icon";
-  iconWrap.appendChild(createSvgIcon("shield"));
-
-  const copy = document.createElement("div");
-  copy.className = "tone-alert-copy";
-  const title = document.createElement("div");
-  title.className = "tone-alert-title";
-  title.textContent = t.certCardTitle;
-  if (certInfo.selfSigned) {
-    title.appendChild(document.createTextNode(" "));
-    const tag = document.createElement("span");
-    tag.className = "badge warn";
-    tag.textContent = t.certSelfSignedTag;
-    title.appendChild(tag);
-  }
-
-  const desc = document.createElement("p");
-  desc.className = "tone-alert-body";
-  desc.textContent = certInfo.hostnameMatch === false ? t.certHostnameMismatch : t.certCardDesc;
-
-  copy.appendChild(title);
-  copy.appendChild(desc);
-  lead.appendChild(iconWrap);
-  lead.appendChild(copy);
-  main.appendChild(lead);
-  card.appendChild(main);
-
-  card.appendChild(
+  const title = el("div", { className: "tone-alert-title", text: t.certCardTitle });
+  if (certInfo.selfSigned) { title.appendChild(document.createTextNode(" ")); title.appendChild(el("span", { className: "badge warn", text: t.certSelfSignedTag })); }
+  const card = el("div", { className: "tone-inline-alert", attrs: { "data-tone": "warning", role: "alert" } },
+    el("div", { className: "tone-alert-main" },
+      el("div", { className: "tone-alert-lead" },
+        el("span", { className: "tone-alert-icon" }, createSvgIcon("shield")),
+        el("div", { className: "tone-alert-copy" }, title, el("p", { className: "tone-alert-body", text: certInfo.hostnameMatch === false ? t.certHostnameMismatch : t.certCardDesc })),
+      ),
+    ),
     createL2Disclosure(t.l2CertDetails, (body) => {
-      const kv = document.createElement("div");
-      kv.className = "diag-kv";
-      const addRow = (kText, vText) => {
-        if (!vText) return;
-        const r = document.createElement("div");
-        r.className = "diag-kv-row";
-        const k = document.createElement("span");
-        k.className = "diag-kv-key";
-        k.textContent = kText;
-        const v = document.createElement("span");
-        v.className = "diag-kv-val tabular";
-        v.textContent = vText;
-        r.appendChild(k);
-        r.appendChild(v);
-        kv.appendChild(r);
-      };
+      const kv = el("div", { className: "diag-kv" });
+      const addRow = (kText, vText) => { if (vText) kv.appendChild(el("div", { className: "diag-kv-row" }, el("span", { className: "diag-kv-key", text: kText }), el("span", { className: "diag-kv-val tabular", text: vText }))); };
       addRow(t.certHost, `${certInfo.hostname}:${certInfo.port}`);
       addRow(t.certSubject, certInfo.subject);
       addRow(t.certIssuer, certInfo.issuer);
-      if (certInfo.validFrom || certInfo.validTo) {
-        addRow(
-          t.certValidity,
-          `${formatDateWithYear(certInfo.validFrom)} – ${formatDateWithYear(certInfo.validTo)}`,
-        );
-      }
-      body.appendChild(kv);
-
-      const fpWrap = document.createElement("div");
-      fpWrap.className = "fp-block";
+      if (certInfo.validFrom || certInfo.validTo) addRow(t.certValidity, `${formatDateWithYear(certInfo.validFrom)} – ${formatDateWithYear(certInfo.validTo)}`);
+      const fpWrap = el("div", { className: "fp-block" },
+        el("span", { className: "fp-code", text: formatSpkiGroups(certInfo.spkiSha256) }),
+        el("button", { type: "button", className: "compact", onClick: () => void copyToClipboard(`sha256:${certInfo.spkiSha256}`) }, createSvgIcon("copy", "sm"), t.copy),
+      );
       fpWrap.style.marginTop = "8px";
-      const fpText = document.createElement("span");
-      fpText.className = "fp-code";
-      fpText.textContent = formatSpkiGroups(certInfo.spkiSha256);
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "compact";
-      copyBtn.appendChild(createSvgIcon("copy", "sm"));
-      copyBtn.appendChild(document.createTextNode(t.copy));
-      copyBtn.addEventListener("click", () => {
-        void copyToClipboard(`sha256:${certInfo.spkiSha256}`);
-      });
-      fpWrap.appendChild(fpText);
-      fpWrap.appendChild(copyBtn);
+      body.appendChild(kv);
       body.appendChild(fpWrap);
     }),
   );
 
-  const actions = document.createElement("div");
-  actions.className = "diag-actions";
-
-  const cancelBtn = document.createElement("button");
-  cancelBtn.type = "button";
-  cancelBtn.className = "compact";
-  cancelBtn.textContent = t.cancel;
-  cancelBtn.addEventListener("click", () => {
-    clearDiagnosticCard();
-    setProbeState("", "");
-  });
-
-  const trustBtn = document.createElement("button");
-  trustBtn.type = "button";
-  trustBtn.className = "compact primary";
-  trustBtn.textContent = t.trustAndPin;
+  const trustBtn = /** @type {HTMLButtonElement} */ (el("button", { type: "button", className: "compact primary", text: t.trustAndPin }));
   trustBtn.addEventListener("click", async () => {
     if (!shellApi) return;
     trustBtn.disabled = true;
     trustBtn.textContent = tr().trustingPin;
     try {
-      const pinnedProbe = await shellApi.probeServer(origin, {
-        pinnedCertSpkiSha256: certInfo.spkiSha256,
-        force: true,
-      });
+      const pinnedProbe = await shellApi.probeServer(origin, { pinnedCertSpkiSha256: certInfo.spkiSha256, force: true });
       if (!pinnedProbe || !pinnedProbe.reachable || !pinnedProbe.healthy) {
         trustBtn.disabled = false;
         trustBtn.textContent = tr().trustAndPin;
@@ -935,12 +800,8 @@ function renderCertTrustCard(origin, certInfo) {
         await shellApi.switchServer(existing.id);
       } else {
         await shellApi.addServer({
-          name: deriveName(pinnedProbe.url, pinnedProbe),
-          url: pinnedProbe.url,
-          pinnedCertSpkiSha256: certInfo.spkiSha256,
-          brandName: pinnedProbe.brandName,
-          serverVersion: pinnedProbe.version,
-          setActive: true,
+          name: deriveName(pinnedProbe.url, pinnedProbe), url: pinnedProbe.url, pinnedCertSpkiSha256: certInfo.spkiSha256,
+          brandName: pinnedProbe.brandName, serverVersion: pinnedProbe.version, setActive: true,
         });
       }
     } catch (err) {
@@ -949,60 +810,131 @@ function renderCertTrustCard(origin, certInfo) {
       setProbeState("err", humanizeError(err, tr().unreachable));
     }
   });
-
-  actions.appendChild(cancelBtn);
-  actions.appendChild(trustBtn);
-  card.appendChild(actions);
+  card.appendChild(el("div", { className: "diag-actions" },
+    el("button", { type: "button", className: "compact", text: t.cancel, onClick: () => { clearDiagnosticCard(); setProbeState("", ""); } }),
+    trustBtn,
+  ));
   probeDiagnostic.appendChild(card);
   syncConnectBtnDemotion();
+}
+
+async function runPersonalEnvCheck() {
+  if (!shellApi || personalEnvChecking) return;
+  personalEnvChecking = true;
+  personalProbeTimedOut = false;
+  renderPersonalPanel();
+  try {
+    personalEnvState = typeof shellApi.detectLocalRuntime === "function"
+      ? await shellApi.detectLocalRuntime()
+      : { containerRuntime: null, fdbaseCliFound: false, localServers: await shellApi.detectLocalDevServers().catch(() => []) };
+  } catch {
+    personalEnvState = { containerRuntime: null, fdbaseCliFound: false, localServers: [] };
+  } finally {
+    personalEnvChecking = false;
+    renderPersonalPanel();
+  }
+}
+
+async function pollLocalPersonalOnce() {
+  if (!shellApi || currentView !== "launcher" || launcherMode !== "personal") { stopPersonalAutoPoll(); return false; }
+  const found = await shellApi.detectLocalDevServers().catch(() => []);
+  if (!Array.isArray(found) || !found[0]) return false;
+  stopPersonalAutoPoll();
+  personalEnvState = { containerRuntime: personalEnvState?.containerRuntime || null, fdbaseCliFound: Boolean(personalEnvState?.fdbaseCliFound), localServers: found };
+  renderPersonalPanel();
+  const c = found[0];
+  void connectTarget(c.url, { reachable: true, healthy: true, url: c.url, brandName: c.brandName, version: c.version, latencyMs: c.latencyMs });
+  return true;
+}
+
+function startPersonalAutoPoll() {
+  if (personalPollTimer !== null) return;
+  personalProbeTimedOut = false;
+  personalPollAttempts = 0;
+  renderPersonalPanel();
+  void pollLocalPersonalOnce().then((matched) => {
+    if (matched) return;
+    personalPollTimer = setInterval(() => {
+      if (++personalPollAttempts >= 15) { stopPersonalAutoPoll(); personalProbeTimedOut = true; renderPersonalPanel(); return; }
+      void pollLocalPersonalOnce();
+    }, 2000);
+  });
+}
+
+function renderPersonalPanel() {
+  if (!personalPanelEl) return;
+  const t = tr();
+  personalPanelEl.textContent = "";
+  personalPanelEl.appendChild(el("p", { className: "personal-desc", text: t.personalPanelDesc }));
+
+  const running = personalEnvState?.localServers?.[0] || null;
+  if (running) {
+    personalPanelEl.appendChild(el("div", { className: "personal-ready-card" },
+      el("div", { className: "personal-env-row" }, el("span", { className: "personal-env-status" }, el("span", { className: "dot ok" }), t.personalRunningTitle)),
+      el("button", { type: "button", className: "primary tone-stateful-btn", text: t.personalConnectNow, onClick: () => void connectTarget(running.url, { reachable: true, healthy: true, url: running.url, brandName: running.brandName, version: running.version, latencyMs: running.latencyMs }) }),
+    ));
+  } else {
+    const rt = personalEnvState?.containerRuntime || null;
+    const rtLabel = rt === "orbstack" ? "OrbStack" : rt === "docker" ? "Docker" : rt === "podman" ? "Podman" : "";
+    const statusText = personalEnvChecking ? t.personalDetecting : rt ? `${t.personalEnvReady} (${rtLabel})` : t.personalEnvMissing;
+    const strip = el("div", { className: "personal-env-strip" },
+      el("div", { className: "personal-env-row" },
+        el("span", { className: "personal-env-status" }, el("span", { className: personalEnvChecking ? "dot" : rt ? "dot ok" : "dot warn" }), statusText),
+        el("button", { type: "button", className: "ghost", disabled: personalEnvChecking, text: t.personalDetectBtn, onClick: () => void runPersonalEnvCheck() }),
+      ),
+    );
+    if (!personalEnvChecking && personalEnvState) {
+      const meta = el("div", { className: "personal-env-meta" }, el("span", { className: personalEnvState.fdbaseCliFound ? "badge ok" : "badge", text: personalEnvState.fdbaseCliFound ? t.personalCliReady : t.personalCliMissing }));
+      if (!rt && shellApi && typeof shellApi.openExternal === "function") {
+        meta.appendChild(el("button", { type: "button", className: "ghost", text: t.personalOpenGuide, onClick: () => void shellApi.openExternal("https://fdbase.com/docs/personal") }));
+      }
+      strip.appendChild(meta);
+      if (!rt) strip.appendChild(el("p", { className: "personal-hint-text", text: t.personalEnvMissingHint }));
+    }
+    personalPanelEl.appendChild(strip);
+    personalPanelEl.appendChild(el("div", { className: "personal-cmd-wrap" },
+      el("div", { className: "field-label", text: t.personalCmdLabel }),
+      el("div", { className: "personal-cmd-box" },
+        el("code", { className: "personal-cmd-code mono", text: "fdbase local up" }),
+        el("button", { type: "button", className: "compact personal-copy-btn", onClick: () => void copyToClipboard("fdbase local up") }, createSvgIcon("copy", "sm"), t.personalCopyCmd),
+      ),
+    ));
+    if (personalProbeTimedOut) personalPanelEl.appendChild(el("div", { className: "personal-probe-note", text: t.personalProbeTimeout }));
+    const polling = personalPollTimer !== null;
+    const probeBtn = el("button", {
+      type: "button",
+      className: polling ? "tone-stateful-btn is-demoted" : "primary tone-stateful-btn",
+      attrs: { id: "personal-auto-probe-btn" },
+      onClick: () => { if (polling) { stopPersonalAutoPoll(); renderPersonalPanel(); } else startPersonalAutoPoll(); },
+    }, ...(polling ? [createSvgIcon("spinner", "sm"), t.personalAutoProbing] : [t.personalAutoProbeBtn, createSvgIcon("arrow-right", "sm")]));
+    personalPanelEl.appendChild(el("div", { className: "personal-actions" }, probeBtn));
+  }
+
+  personalPanelEl.appendChild(el("div", { className: "personal-cloud-slot", attrs: { "aria-disabled": "true" } },
+    el("div", { className: "personal-cloud-copy" },
+      el("span", { className: "personal-cloud-title", text: t.personalCloudTitle }),
+      el("span", { className: "personal-cloud-desc", text: t.personalCloudDesc }),
+    ),
+    el("span", { className: "badge", text: t.personalCloudBadge }),
+  ));
 }
 
 function renderEmptyGuide() {
   const t = tr();
   emptyGuideEl.textContent = "";
-
-  const hasLocal = !localSection.classList.contains("hidden");
-  if (savedServers.length > 0 || hasLocal) {
+  if (launcherMode === "personal" || savedServers.length > 0 || !localSection.classList.contains("hidden")) {
     emptyGuideEl.classList.add("hidden");
     return;
   }
-
   emptyGuideEl.classList.remove("hidden");
-
   if (launcherMode === "pair") {
-    const hint = document.createElement("p");
-    hint.className = "pair-foot-hint";
-    hint.appendChild(createSvgIcon("shield", "sm"));
-    const txt = document.createElement("span");
-    txt.textContent = t.pairFootHint;
-    hint.appendChild(txt);
-    emptyGuideEl.appendChild(hint);
+    emptyGuideEl.appendChild(el("p", { className: "pair-foot-hint" }, createSvgIcon("shield", "sm"), el("span", { text: t.pairFootHint })));
     return;
   }
-
-  const localBtn = document.createElement("button");
-  localBtn.type = "button";
-  localBtn.className = "quick-local-btn";
-
-  const left = document.createElement("span");
-  left.className = "quick-local-left";
-  left.appendChild(createSvgIcon("terminal", "sm"));
-  const label = document.createElement("span");
-  label.textContent = t.quickLocalLabel;
-  left.appendChild(label);
-
-  const right = document.createElement("span");
-  right.className = "quick-local-right";
-  right.appendChild(createSvgIcon("arrow-right", "sm quick-local-arrow"));
-
-  localBtn.appendChild(left);
-  localBtn.appendChild(right);
-  localBtn.addEventListener("click", () => {
-    setLauncherMode("url");
-    void connectTarget("http://127.0.0.1:8080");
-  });
-
-  emptyGuideEl.appendChild(localBtn);
+  emptyGuideEl.appendChild(el("button", { type: "button", className: "quick-local-btn", onClick: () => setLauncherMode("personal") },
+    el("span", { className: "quick-local-left" }, createSvgIcon("terminal", "sm"), el("span", { text: t.quickLocalLabel })),
+    el("span", { className: "quick-local-right" }, createSvgIcon("arrow-right", "sm quick-local-arrow")),
+  ));
 }
 
 function resolveLocalRunningCopy(index, total) {
@@ -1926,6 +1858,14 @@ if (modeUrlBtn) {
     clearDiagnosticCard();
     setProbeState("", "");
     setLauncherMode("url", { focus: true });
+  });
+}
+if (modePersonalBtn) {
+  modePersonalBtn.addEventListener("click", () => {
+    if (launcherMode === "personal") return;
+    clearDiagnosticCard();
+    setProbeState("", "");
+    setLauncherMode("personal");
   });
 }
 if (modePairBtn) {

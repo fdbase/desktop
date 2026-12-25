@@ -210,7 +210,8 @@ function populateLauncherDom(doc: FakeDocument): void {
     ["section", "view-preferences", "hidden"], ["h1", "launcher-title"],
     ["div", "connect-form-stage"], ["div", "connect-ritual", "hidden"], ["div", "ritual-title"], ["div", "ritual-host"],
     ["button", "ritual-cancel-btn"], ["ol", "ritual-steps"],
-    ["div", "launcher-mode-seg"], ["span", "launcher-mode-thumb"], ["button", "mode-url-btn"], ["button", "mode-pair-btn"],
+    ["div", "launcher-mode-seg"], ["span", "launcher-mode-thumb"], ["button", "mode-url-btn"], ["button", "mode-personal-btn"], ["button", "mode-pair-btn"],
+    ["div", "personal-panel", "hidden"],
     ["label", "connect-field-label"], ["div", "connect-input-shell"], ["span", "connect-input-icon"],
     ["input", "server-url"], ["button", "server-url-clear", "hidden"], ["form", "connect-form"],
     ["button", "connect-btn"], ["span", "connect-btn-icon"], ["span", "connect-btn-label"],
@@ -398,6 +399,7 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     listServers: async () => [...serversState],
     getActiveServer: async () => serversState.find((s) => s.id === activeId) ?? null,
     detectLocalDevServers: async () => localCandidates,
+    detectLocalRuntime: async () => ({ containerRuntime: "orbstack", fdbaseCliFound: true, localServers: [] }),
     getServersComputeSummary: async () => [{ serverId: "srv-1", bound: true, computeEnabled: true, wsState: "backoff", activeSlots: 0 }],
     probeServer: async (target: string, opts?: any) => { calls.push({ fn: "probeServer", args: [target, opts] }); return probeHandler(target, opts); },
     inspectServerCert: async (origin: string) => { calls.push({ fn: "inspectServerCert", args: [origin] }); return certInfoResp; },
@@ -569,6 +571,20 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     const confirmDelBtn = serversSection.querySelector(".danger")!;
     confirmDelBtn.click();
     await waitUntil(() => calls.some((c) => c.fn === "removeServer" && c.args[0] === "srv-1"));
+
+    // 8b. Personal local onboarding track: detect runtime, render fdbase local up & Personal Cloud slot, auto-probe & connect
+    const personalBtn = doc.getElementById("mode-personal-btn")!;
+    const personalPanel = doc.getElementById("personal-panel")!;
+    personalBtn.click();
+    await waitUntil(() => !personalPanel.classList.contains("hidden") && personalPanel.textContent.includes("fdbase local up"));
+    assert.equal(connectForm.classList.contains("hidden"), true, "Personal mode must hide remote URL form");
+    assert.ok(personalPanel.textContent.includes("OrbStack"), "Personal panel must surface detected container runtime");
+    assert.ok(personalPanel.textContent.includes("FDBase Personal Cloud"), "Personal panel must include reserved Personal Cloud slot");
+    assert.equal(personalPanel.querySelector("script"), null, "Personal panel must never inject raw HTML");
+    // Switch back to URL track cleanly
+    doc.getElementById("mode-url-btn")!.click();
+    assert.equal(connectForm.classList.contains("hidden"), false, "Switching back to URL mode must restore connect form");
+    assert.equal(personalPanel.classList.contains("hidden"), true, "Switching back to URL mode must hide personal panel");
 
     // 9. Pair view renders XSS-safe fields and handles confirmPair
     pendingPairResp = {
