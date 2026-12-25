@@ -1010,52 +1010,167 @@ async fn sync_replayer_handles_all_status_codes_tool_merging_and_http_transport(
         SyncOutcome::Synced
     );
 
-    // Real HttpRunSyncTransport against local axum mock server
-    let hit_count = Arc::new(AtomicUsize::new(0));
-    let hc = hit_count.clone();
-    let app = axum::Router::new().route(
-        "/api/v1/conversations/{conv}/runs/{run}/sync",
-        axum::routing::post(move || {
-            let hc = hc.clone();
-            async move {
-                hc.fetch_add(1, Ordering::SeqCst);
-                axum::http::StatusCode::OK
-            }
-        }),
-    );
+    // Real HttpRunSyncTransport against local axum mock server:
+    // 1. Primary Headless Agent Run sync endpoint (`/api/v1/agent/runs/{run_id}/sync`) — zero legacy hits.
+    let headless_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let hh = headless_hits.clone();
+    let lh = legacy_hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/agent/runs/{run}/sync",
+            axum::routing::post(move || {
+                let hh = hh.clone();
+                async move {
+                    hh.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/api/v1/conversations/{conv}/runs/{run}/sync",
+            axum::routing::post(move || {
+                let lh = lh.clone();
+                async move {
+                    lh.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
+    let sample_payload = ExternalRunSyncPayload {
+        lease_epoch: 1,
+        phase: "final".into(),
+        status: "completed".into(),
+        content_md: Some("ok".into()),
+        tool_meta: vec![],
+        token_usage: None,
+        external_message_id: "m1".into(),
+        external_session_id: None,
+        error: None,
+        billing_mode: Some("byok_api".into()),
+    };
     let http_client =
         edge_core::discovery::build_loopback_http_client(Duration::from_secs(5)).unwrap();
-    let http_transport =
-        HttpRunSyncTransport::new(http_client, format!("http://{addr}"), "tok-sync".into());
+    let http_transport = HttpRunSyncTransport::new(
+        http_client.clone(),
+        format!("http://{addr}"),
+        "tok-sync".into(),
+    );
     let status = http_transport
-        .post_sync(
-            "srv1",
-            "conv-1",
-            "run-http",
-            &ExternalRunSyncPayload {
-                lease_epoch: 1,
-                phase: "final".into(),
-                status: "completed".into(),
-                content_md: Some("ok".into()),
-                tool_meta: vec![],
-                token_usage: None,
-                external_message_id: "m1".into(),
-                external_session_id: None,
-                error: None,
-                billing_mode: Some("byok_api".into()),
-            },
-        )
+        .post_sync("srv1", "conv-1", "run-http", &sample_payload)
         .await
         .unwrap();
     assert_eq!(status, 200);
-    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    // Also works with empty conversation_id (Stage 3 headless run)
+    let status_no_conv = http_transport
+        .post_sync("srv1", "", "run-http-2", &sample_payload)
+        .await
+        .unwrap();
+    assert_eq!(status_no_conv, 200);
+    assert_eq!(headless_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
     srv.abort();
+
+    // 2. Transitional fallback detection: legacy server without `/api/v1/agent/runs/{run}/sync`
+    // falls back on first 404 and caches legacy mode to avoid repeated 404 probes, then self-heals
+    // if legacy is later removed in Stage 3.
+    let stage3_upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fb_headless_hits = Arc::new(AtomicUsize::new(0));
+    let fb_legacy_hits = Arc::new(AtomicUsize::new(0));
+    let u1 = stage3_upgraded.clone();
+    let u2 = stage3_upgraded.clone();
+    let fhh = fb_headless_hits.clone();
+    let flh = fb_legacy_hits.clone();
+    let fb_app = axum::Router::new()
+        .route(
+            "/api/v1/agent/runs/{run}/sync",
+            axum::routing::post(move || {
+                let u1 = u1.clone();
+                let fhh = fhh.clone();
+                async move {
+                    fhh.fetch_add(1, Ordering::SeqCst);
+                    if u1.load(Ordering::SeqCst) {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/conversations/{conv}/runs/{run}/sync",
+            axum::routing::post(move || {
+                let u2 = u2.clone();
+                let flh = flh.clone();
+                async move {
+                    flh.fetch_add(1, Ordering::SeqCst);
+                    if u2.load(Ordering::SeqCst) {
+                        axum::http::StatusCode::NOT_FOUND
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+    let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_addr = fb_listener.local_addr().unwrap();
+    let fb_srv = tokio::spawn(async move {
+        let _ = axum::serve(fb_listener, fb_app).await;
+    });
+
+    let fb_transport =
+        HttpRunSyncTransport::new(http_client, format!("http://{fb_addr}"), "tok-sync".into());
+    // First call probes headless (404) -> falls back to legacy (200)
+    assert_eq!(
+        fb_transport
+            .post_sync("srv1", "conv-1", "run-legacy-1", &sample_payload)
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(fb_headless_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fb_legacy_hits.load(Ordering::SeqCst), 1);
+
+    // Second call uses cached legacy fallback directly without redundant 404 probe
+    assert_eq!(
+        fb_transport
+            .post_sync("srv1", "conv-1", "run-legacy-2", &sample_payload)
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(fb_headless_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fb_legacy_hits.load(Ordering::SeqCst), 2);
+
+    // Server upgrades to Stage 3 (legacy removed -> 404, headless live -> 200): self-heals!
+    stage3_upgraded.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fb_transport
+            .post_sync("srv1", "conv-1", "run-stage3-1", &sample_payload)
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(fb_headless_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(fb_legacy_hits.load(Ordering::SeqCst), 3);
+
+    // Subsequent call stays on headless with zero legacy hits
+    assert_eq!(
+        fb_transport
+            .post_sync("srv1", "conv-1", "run-stage3-2", &sample_payload)
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(fb_headless_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(fb_legacy_hits.load(Ordering::SeqCst), 3);
+    fb_srv.abort();
 }
 
 #[cfg(unix)]

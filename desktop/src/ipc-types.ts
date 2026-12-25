@@ -18,7 +18,7 @@ export type DesktopErrorCode =
   | "NO_ACTIVE_SERVER" | "EDGE_UNAVAILABLE" | "AUDIO_UNAVAILABLE" | "SERVER_UNREACHABLE" | "SERVER_NOT_FOUND"
   | "INVALID_INPUT" | "INVALID_URL" | "PAIR_FAILED" | "UPLOAD_FAILED" | "DOWNLOAD_FAILED" | "ORIGIN_MISMATCH"
   | "OIDC_FAILED" | "OIDC_TIMEOUT" | "OIDC_CANCELLED" | "UPDATE_FAILED" | "CERT_SELF_SIGNED" | "CERT_INVALID"
-  | "ECONNREFUSED" | "ENOTFOUND" | "TIMEOUT" | "NOT_FDBASE" | "INSECURE_ORIGIN" | "NODE_UNBOUND" | "PERMISSION_DENIED" | "OFFLINE_MODE" | "CRASH_NOT_FOUND" | `HTTP_${number}`;
+  | "ECONNREFUSED" | "ENOTFOUND" | "TIMEOUT" | "NOT_FDBASE" | "INSECURE_ORIGIN" | "NODE_UNBOUND" | "PERMISSION_DENIED" | "OFFLINE_MODE" | "CRASH_NOT_FOUND" | "PLUGIN_NOT_INSTALLED" | `HTTP_${number}`;
 
 export interface DesktopAppInfo {
   readonly version: string; readonly platform: string; readonly arch: string; readonly shellMode?: string; readonly hostname?: string; readonly deviceId?: string;

@@ -51,6 +51,7 @@
       openedOk: "已在主窗口打开",
       noWorkspace: "请先连接工作台后再保存",
       invalidInput: "请先输入内容或粘贴截图",
+      pluginNotInstalled: "当前工作台未安装对应插件，请先在扩展中心安装",
       submitError: "保存失败，请稍后重试",
       inputAria: "快速速记内容",
       localDefaultName: "本机工作台",
@@ -87,6 +88,7 @@
       openedOk: "Opened in workspace",
       noWorkspace: "Connect a workspace before saving",
       invalidInput: "Enter text or paste a screenshot first",
+      pluginNotInstalled: "Required plugin is not installed on this workspace. Install it from Extensions.",
       submitError: "Could not save. Please try again.",
       inputAria: "Quick capture text",
       localDefaultName: "Local Workspace",
@@ -133,6 +135,7 @@
   const CAPTURE_ERROR_CODE_MAP = Object.freeze({
     NO_ACTIVE_SERVER: "noWorkspace",
     INVALID_INPUT: "invalidInput",
+    PLUGIN_NOT_INSTALLED: "pluginNotInstalled",
     SERVER_UNREACHABLE: "submitError",
     UPLOAD_FAILED: "submitError",
   });
@@ -151,6 +154,9 @@
   function humanizeCaptureError(raw) {
     const copy = t();
     const code = extractCaptureErrorCode(raw);
+    if (code === "PLUGIN_NOT_INSTALLED" && raw && typeof raw === "object" && typeof raw.message === "string" && raw.message.trim()) {
+      return raw.message.trim();
+    }
     if (code && CAPTURE_ERROR_CODE_MAP[code]) return copy[CAPTURE_ERROR_CODE_MAP[code]];
     return copy.submitError;
   }

@@ -122,7 +122,7 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
     stopNativeRecording: () => ipc.invoke(C.STOP_NATIVE_RECORDING) as Promise<T.NativeRecordingStopResult>,
     onRecordingLevel: (fn: (frame: T.RecordingLevelFrame) => void) => sub<T.RecordingLevelFrame>(C.EVENT_RECORDING_LEVEL, "rmsLinear", fn),
     listSpooledAudio: () => ipc.invoke(C.LIST_SPOOLED_AUDIO) as Promise<readonly T.SpooledAudioEntry[]>,
-    retrySpooledAudio: (id: string) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: T.DesktopErrorCode; readonly rawDetail?: string; readonly error?: string }>),
+    retrySpooledAudio: (id: string) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: T.DesktopErrorCode; readonly rawDetail?: string; readonly message?: string; readonly error?: string }>),
     deleteSpooledAudio: (id: string) => safe(() => ipc.invoke(C.DELETE_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<boolean>),
     openExternal: (u: string) => safe(() => ipc.invoke(C.OPEN_EXTERNAL, reqStr(u, "url")) as Promise<boolean>),
     notifyNative: (p: T.NotifyNativeInput) => safe(() => ipc.invoke(C.NOTIFY_NATIVE, {

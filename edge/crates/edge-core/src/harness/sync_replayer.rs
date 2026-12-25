@@ -1,15 +1,17 @@
 //! Durable run synchronizer & transient NDJSON spool replayer aligned with
-//! `desktop/src/harness/sync-replayer.ts`.
+//! the FDBase Headless Agent Run sync contract.
 //!
 //! Accumulates local harness events, posts idempotent `phase: "checkpoint"` and `phase: "final"`
-//! updates to `POST /api/v1/conversations/{conversation_id}/runs/{run_id}/sync`, deletes the
-//! transient spool ONLY upon `200 OK` (or terminal `409`/`404`/`400`/`422`), pauses cleanly on
-//! `401`/`403`, and replays unsynced spools on startup/reconnect.
+//! updates to `POST /api/v1/agent/runs/{run_id}/sync` (with transitional fallback detection to
+//! `POST /api/v1/conversations/{conversation_id}/runs/{run_id}/sync` for pre-Stage-2 servers),
+//! deletes the transient spool ONLY upon `200 OK` (or terminal `409`/`404`/`400`/`422`), pauses
+//! cleanly on `401`/`403`, and replays unsynced spools on startup/reconnect.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -72,11 +74,40 @@ pub trait RunSyncTransport: Send + Sync {
     ) -> SyncTransportFuture<'a>;
 }
 
+const SYNC_ENDPOINT_UNKNOWN: u8 = 0;
+const SYNC_ENDPOINT_HEADLESS: u8 = 1;
+const SYNC_ENDPOINT_LEGACY_FALLBACK: u8 = 2;
+
+/// Validates a path segment (`run_id` / `conversation_id`) against traversal and injection.
+fn validate_sync_path_segment<'a>(raw: &'a str, field: &str) -> EdgeResult<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+    {
+        return Err(crate::error::EdgeError::Harness {
+            code: "INVALID_INPUT",
+            message: format!("invalid {field} path segment for run sync"),
+        });
+    }
+    Ok(trimmed)
+}
+
 /// Default HTTP transport using pooled `reqwest::Client` + Scoped Bearer Token.
+///
+/// Targets the stable Host Headless Agent Run sync endpoint
+/// (`POST /api/v1/agent/runs/{run_id}/sync`) by default and transparently detects
+/// older servers that only expose `POST /api/v1/conversations/{conversation_id}/runs/{run_id}/sync`.
 pub struct HttpRunSyncTransport {
     client: reqwest::Client,
     server_origin: String,
     bearer_token: String,
+    endpoint_mode: AtomicU8,
 }
 
 impl HttpRunSyncTransport {
@@ -85,7 +116,20 @@ impl HttpRunSyncTransport {
             client,
             server_origin: server_origin.trim_end_matches('/').to_string(),
             bearer_token,
+            endpoint_mode: AtomicU8::new(SYNC_ENDPOINT_UNKNOWN),
         }
+    }
+
+    async fn post_json(&self, url: &str, payload: &ExternalRunSyncPayload) -> EdgeResult<u16> {
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&self.bearer_token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| crate::error::EdgeError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(resp.status().as_u16())
     }
 }
 
@@ -98,19 +142,58 @@ impl RunSyncTransport for HttpRunSyncTransport {
         payload: &'a ExternalRunSyncPayload,
     ) -> SyncTransportFuture<'a> {
         Box::pin(async move {
-            let url = format!(
-                "{}/api/v1/conversations/{conversation_id}/runs/{run_id}/sync",
+            let safe_run_id = validate_sync_path_segment(run_id, "run_id")?;
+            let safe_conv_id = if conversation_id.trim().is_empty() {
+                None
+            } else {
+                Some(validate_sync_path_segment(
+                    conversation_id,
+                    "conversation_id",
+                )?)
+            };
+            let headless_url = format!(
+                "{}/api/v1/agent/runs/{safe_run_id}/sync",
                 self.server_origin
             );
-            let resp = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.bearer_token)
-                .json(payload)
-                .send()
-                .await
-                .map_err(|e| crate::error::EdgeError::Io(std::io::Error::other(e.to_string())))?;
-            Ok(resp.status().as_u16())
+            let legacy_url = safe_conv_id.map(|cid| {
+                format!(
+                    "{}/api/v1/conversations/{cid}/runs/{safe_run_id}/sync",
+                    self.server_origin
+                )
+            });
+
+            let mode = self.endpoint_mode.load(Ordering::Acquire);
+            if mode == SYNC_ENDPOINT_LEGACY_FALLBACK
+                && let Some(ref legacy) = legacy_url
+            {
+                let legacy_status = self.post_json(legacy, payload).await?;
+                if !matches!(legacy_status, 404 | 405) {
+                    return Ok(legacy_status);
+                }
+                // Server may have upgraded and removed built-in conversations; self-heal to headless.
+                self.endpoint_mode
+                    .store(SYNC_ENDPOINT_UNKNOWN, Ordering::Release);
+            }
+
+            let primary_status = self.post_json(&headless_url, payload).await?;
+            if !matches!(primary_status, 404 | 405) {
+                self.endpoint_mode
+                    .store(SYNC_ENDPOINT_HEADLESS, Ordering::Release);
+                return Ok(primary_status);
+            }
+
+            if let Some(ref legacy) = legacy_url {
+                let fallback_status = self.post_json(legacy, payload).await?;
+                if !matches!(fallback_status, 404 | 405) {
+                    if mode == SYNC_ENDPOINT_UNKNOWN {
+                        self.endpoint_mode
+                            .store(SYNC_ENDPOINT_LEGACY_FALLBACK, Ordering::Release);
+                    }
+                    return Ok(fallback_status);
+                }
+            }
+
+            Ok(primary_status)
         })
     }
 }
@@ -283,17 +366,15 @@ impl SyncReplayer {
     }
 
     pub async fn flush_final(&self, server_id: &str, run_id: &str) -> EdgeResult<SyncOutcome> {
-        let acc = {
+        let (conv_id, payload) = {
             let guard = self.runs.lock().await;
             let Some(acc) = guard.get(&Self::key(server_id, run_id)) else {
                 return Ok(SyncOutcome::Synced);
             };
-            (acc.conversation_id.clone(), acc.build_payload("final"))
-        };
-        let (Some(conv_id), payload) = acc else {
-            let _ = self.spool.acknowledge(server_id, run_id).await;
-            self.runs.lock().await.remove(&Self::key(server_id, run_id));
-            return Ok(SyncOutcome::Synced);
+            (
+                acc.conversation_id.clone().unwrap_or_default(),
+                acc.build_payload("final"),
+            )
         };
 
         let status = self
@@ -463,5 +544,68 @@ mod tests {
         let sent = transport.sent.lock().await;
         assert_eq!(sent.last().unwrap().status, "aborted");
         assert_eq!(sent.last().unwrap().lease_epoch, 3);
+    }
+
+    #[tokio::test]
+    async fn replays_headless_run_without_conversation_id() {
+        let dir = tempdir().unwrap();
+        let spool = TransientRunSpool::new(dir.path(), None).unwrap();
+        spool
+            .write_header(
+                "srv1",
+                "run-headless-1",
+                SpoolRunMetadata {
+                    conversation_id: None,
+                    lease_epoch: Some(2),
+                    external_message_id: Some("msg-h1".into()),
+                    billing_mode: Some("byok".into()),
+                },
+            )
+            .await
+            .unwrap();
+        spool
+            .append_batch(
+                "srv1",
+                "run-headless-1",
+                &[LocalHarnessEvent::new(
+                    "run-headless-1",
+                    Some("srv1".into()),
+                    None,
+                    1,
+                    LocalHarnessEventPayload::Done {
+                        stop_reason: Some("end_turn".into()),
+                        external_session_id: None,
+                        content: Some("headless done".into()),
+                        usage: None,
+                        billing_mode: Some("byok".into()),
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+
+        let transport = Arc::new(MockTransport {
+            status: AtomicU16::new(200),
+            sent: Mutex::new(Vec::new()),
+        });
+        let replayer = SyncReplayer::new(spool.clone(), transport.clone());
+
+        assert_eq!(replayer.replay_pending(Some("srv1")).await.unwrap(), 1);
+        assert!(spool.list_pending(Some("srv1")).await.unwrap().is_empty());
+        let sent = transport.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].content_md.as_deref(), Some("headless done"));
+        assert_eq!(sent[0].status, "completed");
+    }
+
+    #[test]
+    fn validates_sync_path_segments_against_traversal() {
+        assert!(validate_sync_path_segment("run-123_abc", "run_id").is_ok());
+        for bad in ["", " ", "..", "../etc", "a/b", "a?x=1", "a#frag", "a%2fb"] {
+            assert!(
+                validate_sync_path_segment(bad, "run_id").is_err(),
+                "expected invalid path segment for {bad:?}"
+            );
+        }
     }
 }

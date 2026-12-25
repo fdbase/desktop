@@ -1,7 +1,7 @@
 import type { MenuItemConstructorOptions, NativeImage, Tray } from "electron";
 import type { ComputeNodeSnapshot, DesktopUpdateState, ServerSummary } from "./ipc-types.js";
 
-export interface TrayMenuState { readonly brandName: string; readonly servers: readonly ServerSummary[]; readonly activeServerId: string | null; readonly computeNode: ComputeNodeSnapshot; readonly updateState?: DesktopUpdateState; readonly locale?: string; }
+export interface TrayMenuState { readonly brandName: string; readonly servers: readonly ServerSummary[]; readonly activeServerId: string | null; readonly computeNode: ComputeNodeSnapshot; readonly updateState?: DesktopUpdateState; readonly locale?: string; readonly meetingsAvailable?: boolean; }
 export interface TrayMenuActions {
   readonly onOpenWorkbench: () => void; readonly onOpenQuickCapture?: () => void; readonly onStartMeetingRecording?: () => void;
   readonly onOpenServerLauncher?: () => void; readonly onOpenPreferences?: () => void; readonly onOpenFeedback?: () => void; readonly onCheckForUpdates?: () => void;
@@ -44,7 +44,7 @@ export function buildTrayMenuTemplate(state: TrayMenuState, actions: TrayMenuAct
     { type: "separator" },
     { id: "open-workbench", label: t("打开工作台", "Open Workbench"), click: () => actions.onOpenWorkbench() },
     ...(actions.onOpenQuickCapture ? [{ id: "quick-capture", label: t("快速速记 (⌥Space)", "Quick Capture (⌥Space)"), click: () => actions.onOpenQuickCapture?.() }] : []),
-    ...(actions.onStartMeetingRecording ? [{ id: "start-meeting-recording", label: t("开始会议录音", "Start Meeting Recording"), click: () => actions.onStartMeetingRecording?.() }] : []),
+    ...(actions.onStartMeetingRecording && state.meetingsAvailable !== false ? [{ id: "start-meeting-recording", label: t("开始会议录音", "Start Meeting Recording"), click: () => actions.onStartMeetingRecording?.() }] : []),
     { id: "switch-server", label: t("切换工作台", "Switch Workspace"), type: "submenu", submenu: serverSubmenu },
     ...(actions.onOpenServerLauncher ? [{ id: "connect-server", label: t("连接新工作台…", "Connect New Workspace…"), click: () => actions.onOpenServerLauncher?.() }] : []),
     { type: "separator" },
