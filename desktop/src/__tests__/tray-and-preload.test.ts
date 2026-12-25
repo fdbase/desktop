@@ -51,15 +51,19 @@ test("buildTrayMenuTemplate & DesktopTrayController handle server switch, comput
   ];
 
   const menu = buildTrayMenuTemplate(
-    { brandName: "FDBase", servers, activeServerId: "corp", computeNode: makeComputeSnapshot(false) },
+    { brandName: "FDBase", servers, activeServerId: "corp", computeNode: makeComputeSnapshot(false), locale: "en-US" },
     {
       onOpenWorkbench: () => calls.push("open"),
+      onOpenQuickCapture: () => calls.push("quick-capture"),
       onSwitchServer: (id) => calls.push(`switch:${id}`),
       onToggleComputeNode: (e) => calls.push(`compute:${e}`),
       onQuit: () => calls.push("quit"),
     },
   );
+  const qcItem = menu.find((i) => i.id === "quick-capture");
+  assert.ok(qcItem && qcItem.label?.includes("Quick Capture"), "EN tray menu must expose Quick Capture item");
   menu.find((i) => i.id === "open-workbench")?.click?.({} as never, undefined, {} as never);
+  qcItem.click?.({} as never, undefined, {} as never);
   (menu.find((i) => i.id === "switch-server")?.submenu as MenuItemConstructorOptions[])?.[0]?.click?.(
     {} as never,
     undefined,
@@ -67,7 +71,22 @@ test("buildTrayMenuTemplate & DesktopTrayController handle server switch, comput
   );
   menu.find((i) => i.id === "compute-toggle")?.click?.({} as never, undefined, {} as never);
   menu.find((i) => i.id === "quit")?.click?.({} as never, undefined, {} as never);
-  assert.deepEqual(calls, ["open", "switch:local", "compute:true", "quit"]);
+  assert.deepEqual(calls, ["open", "quick-capture", "switch:local", "compute:true", "quit"]);
+
+  const zhMenu = buildTrayMenuTemplate(
+    { brandName: "FDBase", servers, activeServerId: "corp", computeNode: makeComputeSnapshot(false), locale: "zh-CN" },
+    {
+      onOpenWorkbench: () => {},
+      onOpenQuickCapture: () => calls.push("quick-capture-zh"),
+      onSwitchServer: () => {},
+      onToggleComputeNode: () => {},
+      onQuit: () => {},
+    },
+  );
+  const zhQcItem = zhMenu.find((i) => i.id === "quick-capture");
+  assert.ok(zhQcItem && zhQcItem.label?.includes("快速速记"), "ZH tray menu must expose 快速速记 item");
+  zhQcItem.click?.({} as never, undefined, {} as never);
+  assert.equal(calls[calls.length - 1], "quick-capture-zh");
 
   const darwinEvents: string[] = [];
   let tooltip = "";
@@ -135,6 +154,7 @@ test("preload-remote, preload-shell, and preload-quick-capture enforce least pri
 
   const shell = createShellPreloadBridge(mockIpc);
   await shell.listServers();
+  await shell.sendChromeAction({ action: "open-quick-capture" });
   const qc = createQuickCapturePreloadBridge(mockIpc);
   await qc.submit({ mode: "note", text: "Hello" });
   await assert.rejects(() => qc.submit({ mode: "note", text: "   " }));
@@ -142,7 +162,9 @@ test("preload-remote, preload-shell, and preload-quick-capture enforce least pri
   assert.equal(invoked[0]?.channel, REMOTE_IPC_CHANNELS.START_NATIVE_RECORDING);
   assert.equal(invoked[1]?.channel, REMOTE_IPC_CHANNELS.STOP_NATIVE_RECORDING);
   assert.equal(invoked[2]?.channel, SHELL_IPC_CHANNELS.LIST_SERVERS);
-  assert.equal(invoked[3]?.channel, QUICK_CAPTURE_IPC_CHANNELS.SUBMIT);
+  assert.equal(invoked[3]?.channel, SHELL_IPC_CHANNELS.CHROME_ACTION);
+  assert.deepEqual(invoked[3]?.args, [{ action: "open-quick-capture" }]);
+  assert.equal(invoked[4]?.channel, QUICK_CAPTURE_IPC_CHANNELS.SUBMIT);
 });
 
 test("FDBaseDesktopApp enforces multi-server partition isolation, SPKI pinning, web-ticket login, and updater shutdown order", async () => {

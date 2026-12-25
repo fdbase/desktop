@@ -1189,3 +1189,208 @@ test("Issue #11 E2E regressions: ADD_SERVER with setActive activates server view
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test("Issues #14, #15, #16: Electron 35 navigationHistory, guarded setLoginItemSettings, and Quick Capture menu/tray/IPC triggers", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-issues-14-16-"));
+  const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
+  const loginItemCalls: Array<{ openAtLogin: boolean }> = [];
+  const navHistoryCalls: string[] = [];
+  const legacyFallbackCalls: string[] = [];
+  let appMenuTemplate: MenuItemConstructorOptions[] = [];
+  let trayMenuTemplate: MenuItemConstructorOptions[] = [];
+  let readyResolve!: () => void;
+  let nextWcId = 900;
+  let useModernNavHistory = true;
+  let qcVisible = false;
+  let qcFocusCount = 0;
+  let qcOpenEvents = 0;
+  let qcBgColor = "";
+
+  try {
+    class MockWebContentsView {
+      readonly webContents: any;
+      constructor(opts?: { webPreferences?: WebPreferences }) {
+        const id = ++nextWcId;
+        const isServer = opts?.webPreferences?.partition !== "fdbase-shell";
+        const modern = isServer && useModernNavHistory;
+        this.webContents = {
+          id,
+          loadURL: async () => {},
+          getURL: () => (isServer ? "http://127.0.0.1:8080/" : `${SHELL_APP_ORIGIN}/`),
+          send: () => {},
+          setWindowOpenHandler: () => {},
+          on: () => this.webContents,
+          isDestroyed: () => false,
+          close: () => {},
+          isLoading: () => false,
+          ...(modern
+            ? {
+                navigationHistory: {
+                  canGoBack: () => { navHistoryCalls.push("canGoBack"); return true; },
+                  canGoForward: () => { navHistoryCalls.push("canGoForward"); return true; },
+                  goBack: () => { navHistoryCalls.push("goBack"); },
+                  goForward: () => { navHistoryCalls.push("goForward"); },
+                },
+                canGoBack: () => { throw new Error("Deprecated webContents.canGoBack() must NOT be called when navigationHistory exists"); },
+                canGoForward: () => { throw new Error("Deprecated webContents.canGoForward() must NOT be called when navigationHistory exists"); },
+                goBack: () => { throw new Error("Deprecated webContents.goBack() must NOT be called when navigationHistory exists"); },
+                goForward: () => { throw new Error("Deprecated webContents.goForward() must NOT be called when navigationHistory exists"); },
+              }
+            : {
+                canGoBack: () => { legacyFallbackCalls.push("canGoBack"); return true; },
+                canGoForward: () => { legacyFallbackCalls.push("canGoForward"); return false; },
+                goBack: () => { legacyFallbackCalls.push("goBack"); },
+                goForward: () => { legacyFallbackCalls.push("goForward"); },
+              }),
+        };
+      }
+      setBounds() {}
+    }
+
+    class MockBrowserWindow {
+      readonly webContents = {
+        loadURL: async (_u: string) => {},
+        getURL: () => `${SHELL_APP_ORIGIN}/quick-capture.html`,
+        send: (ch: string) => { if (ch === QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN) qcOpenEvents += 1; },
+        setWindowOpenHandler: () => {},
+        on: () => {},
+        isDestroyed: () => false,
+      };
+      constructor(opts?: { backgroundColor?: string }) { qcBgColor = opts?.backgroundColor ?? ""; }
+      loadURL(u: string) { return this.webContents.loadURL(u); }
+      setBackgroundColor(c: string) { qcBgColor = c; }
+      isMinimized() { return false; }
+      restore() {}
+      show() { qcVisible = true; }
+      hide() { qcVisible = false; }
+      focus() { qcFocusCount += 1; }
+      destroy() { qcVisible = false; }
+      isVisible() { return qcVisible; }
+      isDestroyed() { return false; }
+      on() { return this; }
+    }
+
+    const mockRuntime: ElectronRuntimeLike = {
+      app: {
+        requestSingleInstanceLock: () => true,
+        setAsDefaultProtocolClient: () => true,
+        whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
+        getPath: () => userDataDir,
+        getVersion: () => "0.3.0",
+        getLocale: () => "zh-CN",
+        setName: () => {},
+        setLoginItemSettings: (s) => { loginItemCalls.push(s); },
+        quit: () => {},
+        on: () => {},
+      },
+      BrowserWindow: MockBrowserWindow as never,
+      BaseWindow: class {
+        readonly contentView = { addChildView() {}, removeChildView() {} };
+        getContentBounds() { return { x: 0, y: 0, width: 1280, height: 800 }; }
+        show() {} hide() {} focus() {} restore() {} isMinimized() { return false; } isDestroyed() { return false; }
+        setTitle() {} setBackgroundColor() {} on() { return this; }
+      } as never,
+      WebContentsView: MockWebContentsView as never,
+      session: {
+        fromPartition: () => ({
+          protocol: { handle: () => {} },
+          setCertificateVerifyProc: () => {},
+          setPermissionRequestHandler: () => {},
+          setPermissionCheckHandler: () => {},
+        }),
+      },
+      Menu: {
+        buildFromTemplate: (items) => ({ items }),
+        setApplicationMenu: (menu: any) => { appMenuTemplate = menu?.items ?? []; },
+      },
+      Tray: class {
+        setToolTip() {}
+        setContextMenu(menu: any) { trayMenuTemplate = menu?.items ?? []; }
+        on() { return this; }
+        destroy() {}
+      } as never,
+      nativeImage: { createEmpty: () => ({ isEmpty: () => true }) },
+      nativeTheme: { shouldUseDarkColors: false, themeSource: "system", on: () => {} },
+      globalShortcut: { register: () => true, unregister: () => {} },
+      shell: { openExternal: async () => {} },
+      ipcMain: { handle: (ch, fn) => { handlers.set(ch, fn); } },
+    };
+
+    const app = new FDBaseDesktopApp(mockRuntime, {
+      userDataDir,
+      disableEdgeSidecar: true,
+      seedDefaultLocalServer: true,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    readyResolve();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: `${SHELL_APP_ORIGIN}/` } };
+
+    // Issue #14: Electron 35 navigationHistory used exclusively (zero deprecated calls)
+    navHistoryCalls.length = 0;
+    const chromeState = handlers.get(SHELL_IPC_CHANNELS.GET_CHROME_STATE)!(shellEv) as { canGoBack: boolean; canGoForward: boolean };
+    assert.equal(chromeState.canGoBack, true);
+    assert.equal(chromeState.canGoForward, true);
+    await handlers.get(SHELL_IPC_CHANNELS.CHROME_ACTION)!(shellEv, { action: "back" });
+    await handlers.get(SHELL_IPC_CHANNELS.CHROME_ACTION)!(shellEv, { action: "forward" });
+    assert.deepEqual(navHistoryCalls, ["canGoBack", "canGoForward", "goBack", "goForward"]);
+
+    // Issue #14 fallback: legacy mocked WebContents without navigationHistory still works cleanly
+    useModernNavHistory = false;
+    const legacySrv = await app.addServer({ id: "legacy-srv", name: "Legacy", url: "https://legacy.example.com" });
+    await app.switchServer(legacySrv.id);
+    legacyFallbackCalls.length = 0;
+    const legacyState = handlers.get(SHELL_IPC_CHANNELS.GET_CHROME_STATE)!(shellEv) as { canGoBack: boolean; canGoForward: boolean };
+    assert.equal(legacyState.canGoBack, true);
+    assert.equal(legacyState.canGoForward, false);
+    await handlers.get(SHELL_IPC_CHANNELS.CHROME_ACTION)!(shellEv, { action: "back" });
+    await handlers.get(SHELL_IPC_CHANNELS.CHROME_ACTION)!(shellEv, { action: "forward" });
+    assert.deepEqual(legacyFallbackCalls, ["canGoBack", "canGoForward", "goBack", "goForward"]);
+
+    // Issue #15: setLoginItemSettings MUST NOT fire on unrelated preference updates
+    const setPrefs = handlers.get(SHELL_IPC_CHANNELS.SET_APP_PREFERENCES)!;
+    setPrefs(shellEv, { themeSource: "dark" });
+    setPrefs(shellEv, { notificationsEnabled: false });
+    setPrefs(shellEv, { showTopChrome: false });
+    setPrefs(shellEv, { offlineMode: true });
+    setPrefs(shellEv, { quickCaptureEnabled: false });
+    assert.equal(loginItemCalls.length, 0, "Unrelated preference updates must not call app.setLoginItemSettings");
+
+    setPrefs(shellEv, { launchAtLogin: true });
+    setPrefs(shellEv, { launchAtLogin: false });
+    assert.deepEqual(loginItemCalls, [{ openAtLogin: true }, { openAtLogin: false }]);
+
+    // Issue #16: Quick Capture accessible via macOS/app File menu, Tray menu, and CHROME_ACTION IPC
+    const fileMenu = appMenuTemplate.find((m) => m.label === "文件" || m.label === "File");
+    assert.ok(fileMenu && Array.isArray(fileMenu.submenu), "Application menu must include localized File menu");
+    const appMenuQc = (fileMenu.submenu as MenuItemConstructorOptions[]).find((i) => i.id === "quick-capture");
+    assert.ok(appMenuQc && appMenuQc.label === "快速速记", "File menu must include 快速速记 item");
+    assert.equal(appMenuQc.registerAccelerator, false, "Menu item must not steal global Alt+Space accelerator");
+    appMenuQc.click?.({} as never, undefined, {} as never);
+    assert.equal(qcVisible, true);
+    assert.equal(qcFocusCount, 1);
+    assert.equal(qcOpenEvents, 1);
+    assert.ok(qcBgColor.length > 0);
+
+    // Calling open-quick-capture via CHROME_ACTION while already visible focuses cleanly
+    await handlers.get(SHELL_IPC_CHANNELS.CHROME_ACTION)!(shellEv, { action: "open-quick-capture" });
+    assert.equal(qcVisible, true);
+    assert.equal(qcFocusCount, 2);
+    assert.equal(qcOpenEvents, 2);
+
+    // Hide cleanly via Quick Capture HIDE IPC (Esc path), then re-open via Tray menu item
+    handlers.get(QUICK_CAPTURE_IPC_CHANNELS.HIDE)!(shellEv);
+    assert.equal(qcVisible, false);
+    const trayQc = trayMenuTemplate.find((i) => i.id === "quick-capture");
+    assert.ok(trayQc && trayQc.label?.includes("快速速记"), "Tray menu must include 快速速记 item");
+    trayQc.click?.({} as never, undefined, {} as never);
+    assert.equal(qcVisible, true);
+    assert.equal(qcFocusCount, 3);
+
+    await app.quitCleanly();
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

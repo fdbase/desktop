@@ -259,14 +259,16 @@ async function copyToClipboard(text) {
 function updateTopbar() {
   const t = tr();
   const hasActive = Boolean(activeServerId);
+  const mod = !cachedAppInfo || !cachedAppInfo.platform || cachedAppInfo.platform === "darwin" ? "⌘" : "Ctrl+";
 
+  topbarTitle.textContent = "";
+  topbarTitle.classList.add("hidden");
   topbarReturnBtn.classList.add("hidden");
   topbarPrefsBtn.classList.add("hidden");
   topbarLauncherBtn.classList.add("hidden");
   topbarDoneBtn.classList.add("hidden");
 
   if (currentView === "launcher") {
-    topbarTitle.textContent = t.topbarLauncher;
     if (hasActive) {
       topbarReturnBtn.textContent = "";
       topbarReturnBtn.appendChild(document.createTextNode(t.returnToWorkspace));
@@ -278,11 +280,10 @@ function updateTopbar() {
     topbarPrefsBtn.textContent = "";
     topbarPrefsBtn.appendChild(document.createTextNode(t.preferences));
     const k2 = document.createElement("kbd");
-    k2.textContent = "⌘,";
+    k2.textContent = `${mod},`;
     topbarPrefsBtn.appendChild(k2);
     topbarPrefsBtn.classList.remove("hidden");
   } else if (currentView === "preferences") {
-    topbarTitle.textContent = "";
     topbarDoneBtn.textContent = "";
     if (hasActive) {
       topbarDoneBtn.appendChild(document.createTextNode(t.returnToWorkspace));
@@ -293,10 +294,6 @@ function updateTopbar() {
       topbarDoneBtn.textContent = t.done;
     }
     topbarDoneBtn.classList.remove("hidden");
-  } else if (currentView === "pair") {
-    topbarTitle.textContent = t.topbarPair;
-  } else if (currentView === "offline") {
-    topbarTitle.textContent = t.topbarOffline;
   }
 }
 
@@ -1142,8 +1139,9 @@ function renderServers(servers) {
     actions.className = "row-actions";
 
     if (idx < 9) {
+      const mod = !cachedAppInfo || !cachedAppInfo.platform || cachedAppInfo.platform === "darwin" ? "⌘" : "Ctrl+";
       const k = document.createElement("kbd");
-      k.textContent = `⌘${idx + 1}`;
+      k.textContent = `${mod}${idx + 1}`;
       actions.appendChild(k);
     }
 
@@ -1628,7 +1626,7 @@ async function initPairView() {
         const diffSec = Math.floor((expMs - Date.now()) / 1000);
         if (diffSec <= 0) {
           expiresValEl.textContent = "00:00";
-          expiresValEl.style.color = "var(--err)";
+          expiresValEl.style.color = "var(--tone-danger-ink)";
           confirmBtn.disabled = true;
           statusEl.classList.remove("hidden");
           dotEl.className = "dot err";
@@ -1642,7 +1640,7 @@ async function initPairView() {
         const mins = String(Math.floor(diffSec / 60)).padStart(2, "0");
         const secs = String(diffSec % 60).padStart(2, "0");
         expiresValEl.textContent = `${tr().pairRemaining} ${mins}:${secs}`;
-        expiresValEl.style.color = diffSec < 60 ? "var(--warn)" : "";
+        expiresValEl.style.color = diffSec < 60 ? "var(--tone-warning-ink)" : "";
       };
       updateCountdown();
       pairCountdownTimer = setInterval(updateCountdown, 1000);
@@ -1906,7 +1904,9 @@ const prefsContentEl = document.getElementById("prefs-content");
 if (prefsContentEl) {
   prefsContentEl.addEventListener("scroll", () => {
     if (currentView === "preferences") {
-      document.body.classList.toggle("prefs-scrolled", prefsContentEl.scrollTop > 8);
+      const scrolled = prefsContentEl.scrollTop > 4;
+      document.body.classList.toggle("prefs-scrolled", scrolled);
+      document.body.classList.toggle("has-scroll", scrolled);
     }
   });
 }

@@ -457,8 +457,10 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     const probeDiag = doc.getElementById("probe-diagnostic")!;
     const connectBtn = doc.getElementById("connect-btn")!;
 
-    // 1. Initial render: saved servers rendered safely (XSS inert), local candidates deduplicated!
+    // 1. Initial render: saved servers rendered safely (XSS inert), local candidates deduplicated, topbar-title clean!
     await waitUntil(() => serversSection.querySelectorAll(".server-item").length === 2);
+    assert.equal(doc.getElementById("topbar-title")!.textContent, "", "Split-stage launcher view must keep #topbar-title empty");
+    assert.equal(doc.getElementById("topbar-title")!.classList.contains("hidden"), true);
     assert.equal(localCandidatesEl.querySelectorAll(".local-instance-card").length, 1, "Duplicate 127.0.0.1:8080 must be deduplicated");
     assert.equal(serversSection.querySelector("script"), null, "XSS <script> must never be injected into DOM");
     assert.equal(serversSection.querySelector("img"), null, "XSS <img> must never be injected into DOM");
@@ -575,6 +577,8 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     };
     hooks.routeCb?.({ path: "/confirm-pair" });
     await waitUntil(() => doc.getElementById("pair-kv")!.childNodes.length > 0);
+    assert.equal(doc.getElementById("topbar-title")!.textContent, "", "Split-stage pair view must keep #topbar-title empty (Issue #17)");
+    assert.equal(doc.getElementById("topbar-title")!.classList.contains("hidden"), true);
     const pairKv = doc.getElementById("pair-kv")!;
     assert.equal(pairKv.querySelector("script"), null);
     assert.ok(pairKv.textContent.includes(xssName));
@@ -589,6 +593,8 @@ test("Launcher DOM E2E: probe states, cert trust & pin, server dedup/switch/dele
     };
     hooks.routeCb?.({ path: "/offline" });
     await waitUntil(() => doc.getElementById("offline-extra-actions")!.querySelectorAll("button").length > 0);
+    assert.equal(doc.getElementById("topbar-title")!.textContent, "", "Split-stage offline view must keep #topbar-title empty (Issue #17)");
+    assert.equal(doc.getElementById("topbar-title")!.classList.contains("hidden"), true);
     assert.equal(doc.getElementById("offline-kv")!.querySelector("script"), null);
 
     // Pause and resume countdown
@@ -774,6 +780,15 @@ test("Launcher chrome.js & quick-capture.js DOM behavior: actions, silent idle p
     await waitUntil(() => submitted.length === 1);
     assert.deepEqual(submitted[0], { mode: "agent", text: "Clipped text", includeImage: true });
     assert.equal(hideCalls, 1);
+
+    // Tablist ArrowRight navigation & Esc dismissal (Issue #16/#17)
+    const notePill = modes.querySelectorAll(".qc-mode-pill")[0]!;
+    notePill.click();
+    assert.equal(notePill.getAttribute("aria-selected"), "true");
+    notePill.dispatchEvent({ type: "keydown", key: "ArrowRight" });
+    assert.equal(modes.querySelectorAll(".qc-mode-pill")[1]!.getAttribute("aria-selected"), "true", "ArrowRight must advance tablist selection");
+    qcDoc.getElementById("qc-input")!.dispatchEvent({ type: "keydown", key: "Escape" });
+    assert.equal(hideCalls, 2, "Esc in Quick Capture input must hide window cleanly");
   } finally {
     if (prevWin === undefined) delete (globalThis as Record<string, unknown>)["window"];
     else (globalThis as Record<string, unknown>)["window"] = prevWin;
@@ -813,6 +828,7 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     autoUpdateEnabled: true,
     offlineMode: false,
   };
+  let capResponseOverride: Record<string, any> | null = null;
   let fileCacheState = { fileCount: 3, totalBytes: 2048, maxBytes: 1024 * 1024, cacheDir: "/tmp/cache" };
   let failNextSetPrefs = false;
   let routeCb: ((r: { path: string; tab?: string; toggle?: boolean }) => void) | null = null;
@@ -855,6 +871,7 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
       serverId: id, bound: true, wsState: "connected", computeEnabled: true, secureOrigin: true,
       localCapabilities: { localFiles: true, browserAutomation: false, localCliAgents: false, localModelBridge: false },
       allowedRoots: ["/srv/demo/docs"],
+      ...(capResponseOverride ?? {}),
     }),
     setServerComputeEnabled: async (id: string, enabled: boolean) => ({ serverId: id, bound: true, wsState: "connected", computeEnabled: enabled, secureOrigin: true, localCapabilities: {}, allowedRoots: [] }),
     setServerLocalCapabilities: async (_id: string, patch: any) => patch,
@@ -1019,10 +1036,18 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     });
     assert.equal(generalPanel.querySelectorAll(".shortcut-item").length >= 9, true);
 
-    // 7. Capabilities tab: watchFolders form tucked behind toggle (0 bare inputs on first paint)
+    // 7. Capabilities tab: multi-server shows target selector, watchFolders tucked behind toggle; single-server omits selector & NODE_UNBOUND offers Sign in CTA (Issue #17)
+    const prefsContent = doc.getElementById("prefs-content")!;
+    prefsContent.scrollTop = 40;
+    prefsContent.dispatchEvent({ type: "scroll" });
+    assert.equal(doc.body.classList.contains("prefs-scrolled"), true, "Scrolling prefs-content must set prefs-scrolled");
+    assert.equal(doc.body.classList.contains("has-scroll"), true, "Scrolling prefs-content must set has-scroll hairline class");
+
     const capNavBtn = prefsNav.querySelector('.prefs-nav-btn[data-tab="capabilities"]')!;
     capNavBtn.click();
     await waitUntil(() => !capPanel.classList.contains("hidden") && capPanel.querySelector(".watch-folder-toggle-btn") !== null);
+    assert.equal(doc.body.classList.contains("has-scroll"), false, "Switching tabs must reset has-scroll");
+    assert.equal(capPanel.querySelectorAll("select").length, 1, "Multi-server Capabilities tab must show target workspace selector");
     assert.equal(capPanel.querySelector(".watch-folder-drawer"), null, "watchFolders add form must be collapsed on first paint (P0-05)");
     capPanel.querySelector(".watch-folder-toggle-btn")!.click();
     await waitUntil(() => capPanel.querySelector(".watch-folder-drawer") !== null);
@@ -1031,6 +1056,19 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     doc.dispatchEvent({ type: "keydown", key: "Escape" });
     await waitUntil(() => capPanel.querySelector(".watch-folder-toggle-btn") !== null && capPanel.querySelector(".watch-folder-drawer") === null);
     assert.equal(calls.filter((c) => c.fn === "returnToServer").length, 0);
+
+    // Single-server declutter + actionable NODE_UNBOUND Sign in CTA
+    serversState = [serversState[0]!];
+    capResponseOverride = { bound: false, wsState: "disconnected", computeEnabled: false, computeError: "NODE_UNBOUND" };
+    capNavBtn.click();
+    await waitUntil(() => capPanel.querySelector(".notice-action-btn") !== null);
+    assert.equal(capPanel.querySelectorAll("select").length, 0, "Single-server Capabilities tab must omit redundant target workspace selector (Issue #17)");
+    const signInBtn = capPanel.querySelector(".notice-action-btn")!;
+    assert.equal(signInBtn.textContent, "Sign in");
+    calls.length = 0;
+    signInBtn.click();
+    await waitUntil(() => calls.some((c) => c.fn === "switchServer" && c.args[0] === "srv-1"));
+    capResponseOverride = null;
 
     // 8. Final Esc, renderer Cmd+, and native macOS menu shell-route toggle exit cleanly to active workspace
     calls.length = 0;
