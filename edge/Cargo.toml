@@ -13,6 +13,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/fdbase/desktop"
+homepage = "https://fdbase.com"
 authors = ["FDBase Contributors"]
 
 [workspace.dependencies]
