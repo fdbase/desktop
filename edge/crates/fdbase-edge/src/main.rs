@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::{Path as AxumPath, State};
@@ -27,6 +28,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
+use edge_audio::meeting_detector::MeetingPresenceTracker;
 use edge_audio::{AudioEngine, StartCaptureRequest};
 use edge_core::compute_node::LocalCapabilities;
 use edge_core::credentials::HybridCredentialStore;
@@ -75,8 +77,13 @@ fn build_audio_router(audio: Arc<AudioEngine>) -> Router {
         .route("/status", get(handle_audio_status))
         .route("/start", post(handle_audio_start))
         .route("/stop", post(handle_audio_stop))
+        .route("/meeting-sessions", get(handle_meeting_sessions))
         .route("/spool/{server_id}", get(handle_audio_spool_list))
         .route("/spool/{server_id}/{id}", delete(handle_audio_spool_delete))
+        .route(
+            "/spool/{server_id}/{id}/segments",
+            post(handle_audio_spool_segments),
+        )
         .with_state(audio)
 }
 
@@ -163,6 +170,58 @@ async fn handle_audio_spool_delete(
     }
 }
 
+async fn handle_meeting_sessions(State(audio): State<Arc<AudioEngine>>) -> Response {
+    match tokio::task::spawn_blocking(move || audio.detect_meeting_sessions()).await {
+        Ok(Ok(sessions)) => Json(serde_json::json!({
+            "sessions": sessions,
+            "autoRecordStarted": false,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("meeting session scan failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_audio_spool_segments(
+    State(audio): State<Arc<AudioEngine>>,
+    AxumPath((server_id, id)): AxumPath<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let target_ms = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("targetMs").and_then(|x| x.as_u64()));
+    let max_ms = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("maxMs").and_then(|x| x.as_u64()));
+    match tokio::task::spawn_blocking(move || {
+        audio.chunk_spooled_recording(&server_id, &id, target_ms, max_ms)
+    })
+    .await
+    {
+        Ok(Ok(segments)) => Json(serde_json::json!({ "segments": segments })).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                serde_json::json!({ "error": format!("audio spool chunking task failed: {err}") }),
+            ),
+        )
+            .into_response(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     ensure_ring_crypto_provider();
@@ -220,9 +279,10 @@ async fn main() -> Result<()> {
     let audio_engine = AudioEngine::new(data_dir.join("recordings"))?;
     let (events_tx, _) = broadcast::channel::<EdgeEvent>(256);
 
-    // 3. Bridge real-time edge-audio RMS/VAD/TCC-silence frames into /v1/events SSE stream
+    // 3. Bridge real-time edge-audio RMS/VAD/TCC-silence frames and streaming FLAC segments into /v1/events SSE
     {
         let mut level_rx = audio_engine.subscribe_levels();
+        let mut seg_rx = audio_engine.subscribe_segments();
         let ev_tx = events_tx.clone();
         let tok = shutdown.token();
         tokio::spawn(async move {
@@ -238,6 +298,50 @@ async fn main() -> Result<()> {
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    seg = seg_rx.recv() => {
+                        match seg {
+                            Ok(chunk) => {
+                                if let Ok(val) = serde_json::to_value(&chunk) {
+                                    let _ = ev_tx.send(EdgeEvent::new("audio_segment_ready", val));
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 4. Non-intrusive Tencent Meeting audio session detector (notification prompt ONLY; ZERO silent recording)
+    {
+        let audio_for_detect = audio_engine.clone();
+        let ev_tx = events_tx.clone();
+        let tok = shutdown.token();
+        tokio::spawn(async move {
+            let mut tracker = MeetingPresenceTracker::default();
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if audio_for_detect.status().await.active {
+                            continue;
+                        }
+                        let engine_ref = audio_for_detect.clone();
+                        let sessions = match tokio::task::spawn_blocking(move || engine_ref.detect_meeting_sessions()).await {
+                            Ok(Ok(list)) => list,
+                            _ => continue,
+                        };
+                        let newly_detected = tracker.observe(&sessions, Instant::now());
+                        for sess in newly_detected {
+                            if let Ok(val) = serde_json::to_value(&sess) {
+                                let _ = ev_tx.send(EdgeEvent::new("meeting_detected", val));
+                            }
                         }
                     }
                 }
@@ -563,5 +667,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn audio_router_enforces_pipl_consent_voiceprint_and_chunks_spooled_wav() {
+        let dir = tempdir().unwrap();
+        let token = "c".repeat(64);
+        let (app, audio) = build_test_app(dir.path(), &token);
+
+        // 1. consentMode="none" MUST be rejected for audio capture
+        let bad_consent = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/start")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"title":"Meet","consentMode":"none"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(bad_consent.status().is_client_error());
+
+        // 2. enableCrossMeetingVoiceprint=true MUST be hard-rejected (PIPL redline)
+        let bad_vp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/start")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"title":"Meet","consentMode":"announced_notice","enableCrossMeetingVoiceprint":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_vp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. GET /v1/audio/meeting-sessions returns sessions array with autoRecordStarted=false
+        let mtg_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audio/meeting-sessions")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mtg_resp.status(), StatusCode::OK);
+        let mtg_json: serde_json::Value =
+            serde_json::from_slice(&mtg_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(mtg_json["sessions"].is_array());
+        assert_eq!(mtg_json["autoRecordStarted"], false);
+
+        // 4. POST /v1/audio/spool/{srv}/{id}/segments streams a real WAV through StreamingAudioChunker
+        let wav_tmp = dir.path().join("sample.wav");
+        let mut writer =
+            edge_audio::recorder::CrashSafeWavWriter::create(&wav_tmp, 16_000, 1).unwrap();
+        let tone: Vec<i16> = (0..16_000)
+            .map(|i| (((i as f32) * 0.08).sin() * 8000.0) as i16)
+            .collect();
+        writer.write_i16_samples(&tone).unwrap();
+        let _ = writer.finalize().unwrap();
+        let wav_bytes = std::fs::read(&wav_tmp).unwrap();
+
+        let saved = audio
+            .spool()
+            .save_bytes(SaveSpooledAudioParams {
+                server_id: "srv-chunk",
+                title: "Chunk Test",
+                space_slug: Some("personal".into()),
+                mime_type: "audio/wav",
+                bytes: &wav_bytes,
+                duration_ms: Some(1_000),
+                capture_mode: CaptureMode::Mic,
+            })
+            .unwrap();
+
+        let seg_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/audio/spool/srv-chunk/{}/segments", saved.id))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(r#"{"targetMs":400,"maxMs":600}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seg_resp.status(), StatusCode::OK);
+        let seg_json: serde_json::Value =
+            serde_json::from_slice(&seg_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let segs = seg_json["segments"].as_array().unwrap();
+        assert!(
+            segs.len() >= 2,
+            "expected >=2 FLAC segments, got {}",
+            segs.len()
+        );
+        assert_eq!(segs[0]["mimeType"], "audio/flac");
     }
 }

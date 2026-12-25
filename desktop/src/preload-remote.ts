@@ -7,6 +7,8 @@ import type { ParsedFDBDeepLink } from "./security.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const VALID_DECISIONS = new Set<string>(["allow", "allow_once", "allow_always", "deny"]);
+const VALID_AUDIO_CONSENT_MODES = new Set<string>(["explicit_banner", "announced_notice", "local_private"]);
+const BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
 const reqStr = (v: unknown, n: string): string => {
   if (typeof v !== "string" || !v.trim()) throw new Error(`[INVALID_INPUT] ${n}`);
   return v.trim();
@@ -40,11 +42,13 @@ export const REMOTE_IPC_CHANNELS = Object.freeze({
   CACHE_AND_OPEN_FILE: "fdbase:file-cache:open", GET_FILE_CACHE_STATS: "fdbase:file-cache:stats", CLEAR_FILE_CACHE: "fdbase:file-cache:clear",
   GET_AUDIO_DEVICES: "fdbase:audio:devices", START_NATIVE_RECORDING: "fdbase:audio:start", STOP_NATIVE_RECORDING: "fdbase:audio:stop",
   LIST_SPOOLED_AUDIO: "fdbase:audio:spool-list", RETRY_SPOOLED_AUDIO: "fdbase:audio:spool-retry", DELETE_SPOOLED_AUDIO: "fdbase:audio:spool-delete",
+  LIST_MEETING_SESSIONS: "fdbase:audio:meeting-sessions", COPY_COMPLIANCE_NOTICE: "fdbase:audio:copy-compliance-notice",
   OPEN_EXTERNAL: "fdbase:shell:open-external", NOTIFY_NATIVE: "fdbase:notify:native",
   UPDATE_CHECK: "fdbase:update:check", UPDATE_DOWNLOAD: "fdbase:update:download", UPDATE_INSTALL: "fdbase:update:install", GET_UPDATE_STATE: "fdbase:update:state",
   EVENT_DEEP_LINK: "fdbase:event:deep-link", EVENT_COMPUTE_STATE: "fdbase:event:compute-state",
   EVENT_LOCAL_RUN_EVENT: "fdbase:event:local-run", EVENT_LOCAL_RUN_SYNC_STATUS: "fdbase:event:local-run-sync",
-  EVENT_RECORDING_LEVEL: "fdbase:event:recording-level", EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state", EVENT_UPDATE_STATE: "fdbase:event:update-state",
+  EVENT_RECORDING_LEVEL: "fdbase:event:recording-level", EVENT_AUDIO_SEGMENT_READY: "fdbase:event:audio-segment-ready",
+  EVENT_MEETING_DETECTED: "fdbase:event:meeting-detected", EVENT_TOP_CHROME_STATE: "fdbase:event:top-chrome-state", EVENT_UPDATE_STATE: "fdbase:event:update-state",
 } as const);
 
 export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
@@ -112,15 +116,27 @@ export function createRemotePreloadBridge(ipc: T.IpcRendererLike) {
     getFileCacheStats: () => ipc.invoke(C.GET_FILE_CACHE_STATS) as Promise<T.FileCacheStats>,
     clearFileCache: () => ipc.invoke(C.CLEAR_FILE_CACHE) as Promise<{ readonly ok: boolean; readonly clearedFiles: number; readonly freedBytes: number }>,
     getAudioDevices: () => ipc.invoke(C.GET_AUDIO_DEVICES) as Promise<readonly T.AudioDeviceInfo[]>,
-    startNativeRecording: (i?: T.NativeRecordingStartInput) => ipc.invoke(C.START_NATIVE_RECORDING, {
-      ...(i?.title?.trim() ? { title: i.title.trim() } : {}),
-      ...(i?.spaceSlug?.trim() ? { spaceSlug: i.spaceSlug.trim() } : {}),
-      ...(i?.deviceName?.trim() ? { deviceName: i.deviceName.trim() } : {}),
-      ...(i?.captureMode === "mic" || i?.captureMode === "system_and_mic" ? { captureMode: i.captureMode } : {}),
-      ...(i?.encodeFlac !== undefined ? { encodeFlac: Boolean(i.encodeFlac) } : {}),
-    }) as Promise<T.NativeRecordingStatus>,
+    startNativeRecording: (i?: T.NativeRecordingStartInput) => safe(() => {
+      if (i?.consentMode !== undefined && (typeof i.consentMode !== "string" || !VALID_AUDIO_CONSENT_MODES.has(i.consentMode))) throw new Error("[INVALID_INPUT] consentMode");
+      if ((i as Record<string, unknown> | undefined)?.["enableCrossMeetingVoiceprint"] === true) throw new Error("[INVALID_INPUT] enableCrossMeetingVoiceprint");
+      const targetBundle = typeof i?.targetProcessBundleId === "string" && i.targetProcessBundleId.trim() ? i.targetProcessBundleId.trim() : undefined;
+      if (targetBundle && !BUNDLE_ID_RE.test(targetBundle)) throw new Error("[INVALID_INPUT] targetProcessBundleId");
+      return ipc.invoke(C.START_NATIVE_RECORDING, {
+        ...(i?.title?.trim() ? { title: i.title.trim() } : {}),
+        ...(i?.spaceSlug?.trim() ? { spaceSlug: i.spaceSlug.trim() } : {}),
+        ...(i?.deviceName?.trim() ? { deviceName: i.deviceName.trim() } : {}),
+        ...(i?.captureMode === "mic" || i?.captureMode === "system_and_mic" ? { captureMode: i.captureMode } : {}),
+        ...(i?.encodeFlac !== undefined ? { encodeFlac: Boolean(i.encodeFlac) } : {}),
+        ...(i?.consentMode ? { consentMode: i.consentMode } : {}),
+        ...(targetBundle ? { targetProcessBundleId: targetBundle } : {}),
+      }) as Promise<T.NativeRecordingStatus>;
+    }),
     stopNativeRecording: () => ipc.invoke(C.STOP_NATIVE_RECORDING) as Promise<T.NativeRecordingStopResult>,
+    listMeetingSessions: () => ipc.invoke(C.LIST_MEETING_SESSIONS) as Promise<{ readonly sessions: readonly T.DetectedMeetingSession[]; readonly autoRecordStarted: false }>,
+    copyComplianceNotice: (locale?: string) => ipc.invoke(C.COPY_COMPLIANCE_NOTICE, typeof locale === "string" && locale.trim() ? locale.trim() : undefined) as Promise<T.ComplianceNoticeResult>,
     onRecordingLevel: (fn: (frame: T.RecordingLevelFrame) => void) => sub<T.RecordingLevelFrame>(C.EVENT_RECORDING_LEVEL, "rmsLinear", fn),
+    onAudioSegmentReady: (fn: (seg: T.AudioSegmentChunk) => void) => sub<T.AudioSegmentChunk>(C.EVENT_AUDIO_SEGMENT_READY, "segmentSeq", fn),
+    onMeetingDetected: (fn: (sess: T.DetectedMeetingSession) => void) => sub<T.DetectedMeetingSession>(C.EVENT_MEETING_DETECTED, "appId", fn),
     listSpooledAudio: () => ipc.invoke(C.LIST_SPOOLED_AUDIO) as Promise<readonly T.SpooledAudioEntry[]>,
     retrySpooledAudio: (id: string) => safe(() => ipc.invoke(C.RETRY_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<{ readonly ok: boolean; readonly id: string; readonly meeting?: unknown; readonly errorCode?: T.DesktopErrorCode; readonly rawDetail?: string; readonly message?: string; readonly error?: string }>),
     deleteSpooledAudio: (id: string) => safe(() => ipc.invoke(C.DELETE_SPOOLED_AUDIO, reqStr(id, "id")) as Promise<boolean>),

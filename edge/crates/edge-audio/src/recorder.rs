@@ -391,6 +391,9 @@ pub fn transcode_wav_to_flac(wav_path: impl AsRef<Path>) -> AudioResult<Vec<u8>>
     Ok(cursor.into_inner())
 }
 
+pub const DEFAULT_STREAMING_CHUNK_TARGET_MS: u64 = 30_000;
+pub const DEFAULT_STREAMING_CHUNK_MAX_MS: u64 = 60_000;
+
 /// Relative speech activity interval inside an audio segment chunk (milliseconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -598,6 +601,81 @@ impl StreamingAudioChunker {
     }
 }
 
+/// Streams an existing 16-bit PCM WAV file in bounded blocks through `StreamingAudioChunker`
+/// (O(block) RAM — never reads the whole file into memory) to produce `< 5 MiB` FLAC segments
+/// suitable for resumable segmented upload without hitting single-request size caps.
+pub fn chunk_wav_file_streaming(
+    wav_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    session_id: impl Into<String>,
+    target_duration_ms: u64,
+    max_duration_ms: u64,
+) -> AudioResult<Vec<AudioSegmentChunk>> {
+    let mut reader = WavReader::open(wav_path.as_ref())
+        .map_err(|e| AudioError::Encode(format!("failed opening WAV for chunking: {e}")))?;
+    let spec = reader.spec();
+    if spec.sample_format != SampleFormat::Int || spec.bits_per_sample != 16 {
+        return Err(AudioError::Encode(format!(
+            "unsupported WAV format for streaming chunking: {:?} {}-bit",
+            spec.sample_format, spec.bits_per_sample
+        )));
+    }
+    let layout = match spec.channels {
+        1 => ChannelLayout::Mono,
+        2 => ChannelLayout::DualTrackLr,
+        other => {
+            return Err(AudioError::Encode(format!(
+                "unsupported WAV channel count for streaming chunking: {other}"
+            )));
+        }
+    };
+    let mut chunker = StreamingAudioChunker::new(
+        output_dir,
+        session_id,
+        spec.sample_rate,
+        layout,
+        target_duration_ms,
+        max_duration_ms,
+    )?;
+
+    // Stream ~100ms per block (~1600 frames at 16 kHz) to keep peak heap tiny and detect silence cuts.
+    let block_frames = ((spec.sample_rate as usize) / 10).max(320);
+    let block_samples = block_frames * (spec.channels as usize);
+    let mut buf = Vec::with_capacity(block_samples);
+    let mut samples_iter = reader.samples::<i16>();
+
+    loop {
+        buf.clear();
+        for _ in 0..block_samples {
+            match samples_iter.next() {
+                Some(Ok(s)) => buf.push(s),
+                Some(Err(e)) => {
+                    return Err(AudioError::Encode(format!(
+                        "failed reading WAV sample during streaming chunking: {e}"
+                    )));
+                }
+                None => break,
+            }
+        }
+        if buf.is_empty() {
+            break;
+        }
+        // Simple RMS energy heuristic (~-42 dBFS threshold) to prefer cutting at silence gaps.
+        let sum_sq: f64 = buf
+            .iter()
+            .map(|&s| {
+                let f = (s as f64) / 32768.0;
+                f * f
+            })
+            .sum();
+        let rms = (sum_sq / (buf.len() as f64)).sqrt();
+        let speech_detected = rms >= 0.008;
+        let _ = chunker.push_interleaved_i16(&buf, speech_detected)?;
+    }
+
+    chunker.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +801,44 @@ mod tests {
             header[26..42].iter().any(|&b| b != 0),
             "STREAMINFO MD5 digest must be populated"
         );
+    }
+
+    #[test]
+    fn chunk_wav_file_streaming_produces_bounded_flac_segments_with_monotonic_timestamps() {
+        let dir = tempdir().unwrap();
+        let wav_path = dir.path().join("meeting-stream.wav");
+        let mut writer = CrashSafeWavWriter::create(&wav_path, 16_000, 2).unwrap();
+        let mut speech_block = Vec::with_capacity(16_000 * 2);
+        for i in 0..16_000 {
+            let s = (((i as f32) * 0.06).sin() * 10_000.0) as i16;
+            speech_block.push(s);
+            speech_block.push(s / 2);
+        }
+        let silence_block = vec![0i16; 8_000 * 2]; // 500ms silence
+        writer.write_i16_samples(&speech_block).unwrap();
+        writer.write_i16_samples(&silence_block).unwrap();
+        writer.write_i16_samples(&speech_block).unwrap();
+        let _ = writer.finalize().unwrap();
+
+        let segs = chunk_wav_file_streaming(
+            &wav_path,
+            dir.path().join("chunks"),
+            "rec-stream-test",
+            800,
+            1_600,
+        )
+        .unwrap();
+        assert!(segs.len() >= 2, "expected >=2 segments, got {}", segs.len());
+        let mut prev_end = 0u64;
+        for (idx, seg) in segs.iter().enumerate() {
+            assert_eq!(seg.segment_seq, idx as u32);
+            assert_eq!(seg.mime_type, "audio/flac");
+            assert_eq!(seg.channel_layout, ChannelLayout::DualTrackLr);
+            assert_eq!(seg.start_ms, prev_end);
+            assert!(seg.end_ms > seg.start_ms);
+            assert!(std::fs::read(&seg.path).unwrap().starts_with(b"fLaC"));
+            prev_end = seg.end_ms;
+        }
+        assert_eq!(prev_end, 2_500);
     }
 }

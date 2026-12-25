@@ -244,6 +244,41 @@ pub enum CaptureMode {
     SystemAndMic,
 }
 
+/// Indicates whether system-audio tapping targets a specific application bundle
+/// (e.g. `com.tencent.meeting` on macOS 14.2+) or captures global system audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapScope {
+    TargetedProcess,
+    GlobalSystem,
+}
+
+impl TapScope {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetedProcess => "targeted_process",
+            Self::GlobalSystem => "global_system",
+        }
+    }
+}
+
+/// Case-insensitive bundle identifier matcher for targeted CoreAudio Process Tap filtering
+/// (matches exact bundle ID or dot-delimited helper sub-bundles such as `com.tencent.meeting.*`).
+pub fn bundle_id_matches_target(candidate: &str, target: &str) -> bool {
+    let c = candidate.trim();
+    let t = target.trim();
+    if c.is_empty() || t.is_empty() {
+        return false;
+    }
+    if c.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    c.len() > t.len()
+        && c.as_bytes()[..t.len()].eq_ignore_ascii_case(t.as_bytes())
+        && c.as_bytes()[t.len()] == b'.'
+}
+
 /// Output PCM channel layout for recorded meeting audio.
 /// - `Mono`: single-channel microphone recording (`1ch`, 16 kHz)
 /// - `DualTrackLr`: true 2-channel stereo separation (`L = Mic [local_user]`,
@@ -596,7 +631,7 @@ pub mod macos_process_tap {
     use cidre::ns;
     use cidre::os;
 
-    use crate::capture::PcmRingProducer;
+    use crate::capture::{PcmRingProducer, TapScope, bundle_id_matches_target};
     use crate::{AudioError, AudioResult};
 
     unsafe extern "C-unwind" {
@@ -636,6 +671,62 @@ pub mod macos_process_tap {
                 "AudioHardwareCreateProcessTap failed (OSStatus {status:?}); check macOS 14.2+ and Audio Capture TCC permission"
             ))
         })
+    }
+
+    /// Creates an optional single-process targeted CoreAudio Process Tap for `target_bundle_id`
+    /// (e.g. `"com.tencent.meeting"`), falling back cleanly to `create_self_excluding_system_tap`
+    /// whenever no target process is active or targeted tap creation fails.
+    pub fn create_targeted_or_global_system_tap(
+        stereo: bool,
+        target_bundle_id: Option<&str>,
+    ) -> AudioResult<(TapGuard, TapScope)> {
+        if let Some(target) = target_bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let self_pid = std::process::id() as i32;
+            let mut included_nums = Vec::new();
+            if let Ok(procs) = Process::list() {
+                for proc_obj in procs {
+                    let Ok(pid) = proc_obj.pid() else {
+                        continue;
+                    };
+                    if pid == self_pid {
+                        continue;
+                    }
+                    if let Ok(cf_bid) = proc_obj.bundle_id() {
+                        let bid = cf_bid.to_string();
+                        if bundle_id_matches_target(&bid, target) {
+                            included_nums.push(ns::Number::with_u32(proc_obj.0.0));
+                        }
+                    }
+                }
+            }
+            if !included_nums.is_empty() {
+                let included = ns::Array::from_slice_retained(&included_nums);
+                let mut desc = if stereo {
+                    TapDesc::with_stereo_mixdown_of_processes(&included)
+                } else {
+                    TapDesc::with_mono_mixdown_of_processes(&included)
+                };
+                desc.set_mute_behavior(TapMuteBehavior::Unmuted);
+                desc.set_private(true);
+                match desc.create_process_tap() {
+                    Ok(tap) => return Ok((tap, TapScope::TargetedProcess)),
+                    Err(status) => {
+                        tracing::warn!(
+                            target_bundle = %target,
+                            ?status,
+                            "Targeted CoreAudio Process Tap failed; falling back to global system tap"
+                        );
+                    }
+                }
+            } else {
+                tracing::info!(
+                    target_bundle = %target,
+                    "No active CoreAudio process matched target bundle; falling back to global system tap"
+                );
+            }
+        }
+        let tap = create_self_excluding_system_tap(stereo)?;
+        Ok((tap, TapScope::GlobalSystem))
     }
 
     struct TapIoContext {
@@ -797,6 +888,7 @@ pub mod macos_process_tap {
         pub sample_rate: u32,
         /// Samples pushed into `producer` are already mono-downmixed inside the RT callback (`1`).
         pub channels: u16,
+        pub tap_scope: TapScope,
     }
 
     // SAFETY: `MacosSystemTapStream` owns its CoreAudio handles and `TapIoContext` allocation
@@ -806,7 +898,14 @@ pub mod macos_process_tap {
 
     impl MacosSystemTapStream {
         pub fn start_ringbuf(producer: PcmRingProducer) -> AudioResult<Self> {
-            let tap = create_self_excluding_system_tap(true)?;
+            Self::start_ringbuf_targeted(producer, None)
+        }
+
+        pub fn start_ringbuf_targeted(
+            producer: PcmRingProducer,
+            target_bundle_id: Option<&str>,
+        ) -> AudioResult<Self> {
+            let (tap, tap_scope) = create_targeted_or_global_system_tap(true, target_bundle_id)?;
             let tap_uid = tap.uid().map_err(|status| {
                 AudioError::Capture(format!(
                     "failed reading CoreAudio tap UID (OSStatus {status:?})"
@@ -906,6 +1005,7 @@ pub mod macos_process_tap {
                 _tap: tap,
                 sample_rate,
                 channels: 1,
+                tap_scope,
             })
         }
 
@@ -1210,5 +1310,25 @@ mod tests {
         assert_eq!(dst, vec![0.25, -0.5]);
         assert!(!cons.wait_and_pop(&mut dst, 64).await);
         prod_task.await.unwrap();
+    }
+
+    #[test]
+    fn bundle_id_matcher_filters_single_process_tap_safely() {
+        assert!(bundle_id_matches_target(
+            "com.tencent.meeting",
+            "com.tencent.meeting"
+        ));
+        assert!(bundle_id_matches_target(
+            "COM.TENCENT.MEETING.helper",
+            "com.tencent.meeting"
+        ));
+        assert!(!bundle_id_matches_target(
+            "com.tencent.meetingevil",
+            "com.tencent.meeting"
+        ));
+        assert!(!bundle_id_matches_target("", "com.tencent.meeting"));
+        assert!(!bundle_id_matches_target("com.tencent.meeting", ""));
+        assert_eq!(TapScope::TargetedProcess.as_str(), "targeted_process");
+        assert_eq!(TapScope::GlobalSystem.as_str(), "global_system");
     }
 }

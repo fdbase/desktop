@@ -58,7 +58,7 @@ use crate::task_executor::{LocalTaskExecutor, LocalTaskRequest};
 use crate::tls::{build_http_client, inspect_server_tls_certificate};
 use crate::watch_folder::{
     AddWatchFolderInput, BoxFuture, SpaceVfsUploader, StreamingUploadMeta, UploadPayload,
-    WatchFolderManager, WatchUploader,
+    WatchFolderManager, WatchUploader, tencent_meeting_watch_preset,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -534,6 +534,10 @@ pub fn build_ipc_router(state: Arc<IpcAppState>, audio_router: Option<Router>) -
         .route(
             "/watch/folders/{id}/toggle",
             post(handle_toggle_watch_folder),
+        )
+        .route(
+            "/watch/presets/tencent-meeting",
+            get(handle_tencent_meeting_watch_preset),
         )
         .route("/companion/status", get(handle_companion_status))
         .route("/companion/sync", post(handle_companion_sync))
@@ -1161,6 +1165,22 @@ async fn handle_toggle_watch_folder(
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_tencent_meeting_watch_preset() -> Response {
+    match tokio::task::spawn_blocking(tencent_meeting_watch_preset).await {
+        Ok(Some(preset)) => Json(preset).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "user home directory unavailable for Tencent Meeting preset" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("preset lookup failed: {err}") })),
         )
             .into_response(),
     }

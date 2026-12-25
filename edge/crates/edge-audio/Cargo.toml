@@ -34,6 +34,12 @@ cidre = { version = "0.30", default-features = false, features = ["cat", "core_a
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "0.16"
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

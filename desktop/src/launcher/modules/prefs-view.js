@@ -879,13 +879,45 @@ export function createPrefsController(deps) {
             }
           },
         }, createSvgIcon("plus", "sm"), t.watchFolderChooseAdd);
+        const presetTmBtn = typeof shellApi.getTencentMeetingWatchPreset === "function" ? el("button", {
+          type: "button",
+          className: "compact",
+          onClick: async () => {
+            presetTmBtn.disabled = true;
+            try {
+              const preset = await shellApi.getTencentMeetingWatchPreset();
+              const spaceSlug = spaceInput.value.trim() || "personal";
+              if (preset && preset.exists) {
+                const res = await shellApi.addWatchFolder({
+                  serverId: selectedCapServerId,
+                  spaceSlug,
+                  remotePrefix: prefixInput.value.trim() || preset.defaultRemotePrefix,
+                  localDir: preset.localDir,
+                  syncMode: "audio_import",
+                  stabilityWindowMs: preset.stabilityWindowMs,
+                });
+                if (res && !res.canceled) {
+                  watchFolderAddOpen = false;
+                  showToast(tr().saved, { kind: "ok" });
+                  await renderPrefsCapabilitiesPanel();
+                }
+              } else {
+                showToast(tr().tencentMeetingPresetMissing, { kind: "warn" });
+              }
+            } catch (err) {
+              showToast(humanizeError(err), { kind: "err" });
+            } finally {
+              presetTmBtn.disabled = false;
+            }
+          },
+        }, t.tencentMeetingWatchPreset) : null;
         wfGrp.appendChild(
           el(
             "div",
             { className: "watch-folder-drawer" },
             el("div", { className: "row-sub", text: t.watchFoldersDesc }),
             el("div", { className: "watch-folder-inputs" }, spaceInput, prefixInput),
-            el("div", { className: "watch-folder-drawer-foot" }, el("button", { type: "button", className: "compact", text: t.cancel, onClick: () => { watchFolderAddOpen = false; void renderPrefsCapabilitiesPanel(); } }), confirmWfBtn),
+            el("div", { className: "watch-folder-drawer-foot" }, el("button", { type: "button", className: "compact", text: t.cancel, onClick: () => { watchFolderAddOpen = false; void renderPrefsCapabilitiesPanel(); } }), ...(presetTmBtn ? [presetTmBtn] : []), confirmWfBtn),
           ),
         );
       }
@@ -960,6 +992,35 @@ export function createPrefsController(deps) {
         }
       }
       panel.appendChild(wfGrp);
+    }
+
+    if (typeof shellApi.copyComplianceNotice === "function") {
+      const copyNoticeBtn = el("button", {
+        type: "button",
+        className: "compact",
+        text: t.copyComplianceNoticeBtn,
+        onClick: async () => {
+          try {
+            await shellApi.copyComplianceNotice(getCurrentLocale());
+            showToast(tr().complianceNoticeCopied, { kind: "ok" });
+          } catch (err) {
+            showToast(humanizeError(err), { kind: "err" });
+          }
+        },
+      });
+      panel.appendChild(el("div", { className: "group-title" }, el("span", { text: t.complianceNoticeSection })));
+      panel.appendChild(
+        el(
+          "div",
+          { className: "settings-group pref-section", attrs: { "data-pref-section": "section-meeting-compliance" } },
+          el(
+            "div",
+            { className: "settings-row" },
+            el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.copyComplianceNoticeBtn }), el("div", { className: "row-sub", text: t.complianceNoticeDesc })),
+            el("div", { className: "row-actions" }, copyNoticeBtn),
+          ),
+        ),
+      );
     }
   }
 
