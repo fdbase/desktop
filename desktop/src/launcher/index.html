@@ -232,6 +232,18 @@
                       </span>
                     </button>
                     <button
+                      id="mode-personal-btn"
+                      type="button"
+                      class="tone-seg-item"
+                      role="radio"
+                      aria-checked="false"
+                    >
+                      <span class="seg-label-grid">
+                        <span class="seg-label-sizer" aria-hidden="true">本机个人</span>
+                        <span class="seg-label-text">本机个人</span>
+                      </span>
+                    </button>
+                    <button
                       id="mode-pair-btn"
                       type="button"
                       class="tone-seg-item"
@@ -320,6 +332,9 @@
                     <span id="connect-btn-icon" class="stateful-icon" aria-hidden="true"></span>
                   </button>
                 </form>
+
+                <!-- Personal Local Track (One-click environment check, fdbase local up guidance & auto-pairing) -->
+                <div id="personal-panel" class="personal-panel hidden" aria-live="polite"></div>
 
                 <div id="empty-guide" class="connect-card-foot hidden"></div>
               </div>

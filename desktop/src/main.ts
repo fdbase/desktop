@@ -846,6 +846,7 @@ export class FDBaseDesktopApp {
     sh(S.SET_SERVER_COMPUTE_ENABLED, (sid, e) => this.setServerComputeEnabled(reqCleanStr(sid, 128, "serverId"), Boolean(e)));
     sh(S.GET_SERVERS_COMPUTE_SUMMARY, () => this.getServersComputeSummary());
     sh(S.DETECT_LOCAL_DEV_SERVERS, () => this.detectLocalDevServers());
+    sh(S.DETECT_LOCAL_RUNTIME, () => this.detectLocalRuntime());
     sh(S.DISCOVER_LOCAL_INTELLIGENCE, () => this.discoverLocalIntelligence());
     sh(S.LIST_WATCH_FOLDERS, (sid) => this.listWatchFoldersSafe(sid));
     sh(S.ADD_WATCH_FOLDER, async (raw): Promise<T.AddWatchFolderShellResult> => {
@@ -1200,6 +1201,16 @@ export class FDBaseDesktopApp {
   private async setServerComputeEnabled(serverId: string, enabled: boolean): Promise<T.ServerCapabilitiesIPC> { await this.setComputeNodeEnabled(enabled, serverId).catch(() => {}); return this.getServerCapabilities(serverId); }
   private getServersComputeSummary(): Promise<T.ServerComputeSummaryIPC[]> { return Promise.all(this.state.servers.map(async (s) => { const c = await this.getServerCapabilities(s.id); return { serverId: s.id, bound: c.bound, computeEnabled: c.computeEnabled, wsState: c.wsState, activeSlots: this.computeSnapshot.activeSlots }; })); }
   private async detectLocalDevServers(): Promise<T.ServerProbeResult[]> { return (await Promise.all(["http://127.0.0.1:8080", "http://127.0.0.1:18080"].map((u) => this.probeServer(u, { timeoutMs: 800 })))).filter((r) => r.ok); }
+  private hasBinOnHost(bin: string): boolean {
+    const isWin = process.platform === "win32", exts = isWin ? [".exe", ".cmd", ".bat", ""] : [""], home = os.homedir();
+    const dirs = [...(process.env["PATH"] || "").split(path.delimiter), ...(!isWin ? ["/opt/homebrew/bin", "/usr/local/bin", path.join(home, ".orbstack/bin"), path.join(home, ".local/bin")] : [])].filter(Boolean);
+    for (const d of dirs) for (const ext of exts) { try { fs.accessSync(path.join(d, bin + ext), isWin ? fs.constants.F_OK : fs.constants.X_OK); return true; } catch { /* next */ } }
+    return false;
+  }
+  private async detectLocalRuntime(): Promise<T.LocalRuntimeProbeResult> {
+    const containerRuntime = this.hasBinOnHost("orbctl") ? "orbstack" : this.hasBinOnHost("docker") ? "docker" : this.hasBinOnHost("podman") ? "podman" : null;
+    return { containerRuntime, fdbaseCliFound: this.hasBinOnHost("fdbase"), localServers: await this.detectLocalDevServers() };
+  }
   private async getCompanionConfig(serverId?: string): Promise<T.CompanionConfigIPC> {
     const mode: T.CompanionPolicyMode = this.state.companionMode === "locked" ? "locked" : "follow_active";
     const targetId = serverId ?? (mode === "locked" ? this.state.companionLockedServerId : this.state.activeServerId) ?? undefined;
