@@ -15,6 +15,114 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Path Filter & Lane Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_edge: ${{ steps.filter.outputs.run_edge }}
+      run_desktop: ${{ steps.filter.outputs.run_desktop }}
+      need_edge_e2e: ${{ steps.filter.outputs.need_edge_e2e }}
+      edge_profile: ${{ steps.filter.outputs.edge_profile }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths and select CI lane
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          RUN_EDGE="false"
+          RUN_DESKTOP="false"
+          NEED_EDGE_E2E="false"
+          EDGE_PROFILE="release"
+          REASON=""
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            EDGE_PROFILE="debug"
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RUN_EDGE="true"
+            RUN_DESKTOP="true"
+            NEED_EDGE_E2E="true"
+            REASON="workflow_dispatch (full verification)"
+          else
+            CHANGED_FILES=""
+            DIFF_OK="false"
+
+            if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+              if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+                if CHANGED_FILES="$(git diff --name-only "${PR_BASE_SHA}...HEAD" 2>/dev/null || git diff --name-only "${PR_BASE_SHA}" HEAD 2>/dev/null)"; then
+                  DIFF_OK="true"
+                fi
+              fi
+            elif [[ "${EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA}" && "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+              if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+                if CHANGED_FILES="$(git diff --name-only "${PUSH_BEFORE_SHA}" "${GITHUB_SHA}" 2>/dev/null)"; then
+                  DIFF_OK="true"
+                fi
+              fi
+            fi
+
+            if [[ "${DIFF_OK}" != "true" ]]; then
+              RUN_EDGE="true"
+              RUN_DESKTOP="true"
+              NEED_EDGE_E2E="true"
+              REASON="fallback full run (base commit unavailable)"
+            else
+              while IFS= read -r file; do
+                [[ -z "${file}" ]] && continue
+                case "${file}" in
+                  .github/workflows/ci.yml|VERSION)
+                    RUN_EDGE="true"
+                    RUN_DESKTOP="true"
+                    NEED_EDGE_E2E="true"
+                    ;;
+                  edge/*)
+                    RUN_EDGE="true"
+                    RUN_DESKTOP="true"
+                    NEED_EDGE_E2E="true"
+                    ;;
+                  desktop/src/edge-supervisor.ts|desktop/src/__tests__/edge-supervisor*.test.ts)
+                    RUN_DESKTOP="true"
+                    NEED_EDGE_E2E="true"
+                    ;;
+                  desktop/*)
+                    RUN_DESKTOP="true"
+                    ;;
+                  AGENTS.md|README.md|LICENSE|NOTICE|.gitignore|docs/*|scripts/*|.github/workflows/cache-warm.yml|.github/workflows/release.yml|.github/workflows/wire-parity.yml)
+                    ;;
+                  *)
+                    RUN_EDGE="true"
+                    RUN_DESKTOP="true"
+                    NEED_EDGE_E2E="true"
+                    ;;
+                esac
+              done <<< "${CHANGED_FILES}"
+              REASON="path-filtered (${EVENT_NAME})"
+            fi
+          fi
+
+          echo "Plan (${REASON}): run_edge=${RUN_EDGE}, run_desktop=${RUN_DESKTOP}, need_edge_e2e=${NEED_EDGE_E2E}, edge_profile=${EDGE_PROFILE}"
+          if [[ -n "${CHANGED_FILES:-}" ]]; then
+            echo "Changed files:"
+            echo "${CHANGED_FILES}" | sed 's/^/  - /'
+          fi
+
+          {
+            echo "run_edge=${RUN_EDGE}"
+            echo "run_desktop=${RUN_DESKTOP}"
+            echo "need_edge_e2e=${NEED_EDGE_E2E}"
+            echo "edge_profile=${EDGE_PROFILE}"
+          } >> "${GITHUB_OUTPUT}"
+
   hygiene:
     name: Repo Hygiene & Architecture Gates
     runs-on: ubuntu-latest
@@ -34,7 +142,9 @@ jobs:
           done
 
   edge:
-    name: Rust Edge Sidecar
+    name: Rust Edge Sidecar (${{ needs.plan.outputs.edge_profile }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.run_edge == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -49,7 +159,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: edge -> target
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux audio dev headers (ALSA / pkg-config)
         run: |
@@ -58,28 +168,52 @@ jobs:
             sudo apt-get install -y -qq libasound2-dev pkg-config
           fi
 
-      - name: Cargo fmt, clippy, test & build release fdbase-edge
+      - name: Cargo fmt, clippy, test & build fdbase-edge (${{ needs.plan.outputs.edge_profile }})
         working-directory: edge
         env:
           CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
+          EDGE_PROFILE: ${{ needs.plan.outputs.edge_profile }}
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-          cargo build --release --bin fdbase-edge
+          if [[ "${EDGE_PROFILE}" == "release" ]]; then
+            cargo build --release --bin fdbase-edge
+          else
+            cargo build --bin fdbase-edge
+          fi
 
-      - name: Upload fdbase-edge release binary for Desktop E2E tests
+      - name: Check cached fdbase-edge release binary
+        id: check-edge-bin-cache
+        if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.edge_profile == 'release' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edge/target/release/fdbase-edge
+          key: fdbase-edge-bin-${{ runner.os }}-${{ hashFiles('edge/Cargo.lock', 'edge/Cargo.toml', 'edge/crates/**') }}
+          lookup-only: true
+
+      - name: Save fdbase-edge release binary cache for desktop-only runs
+        if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.edge_profile == 'release' && steps.check-edge-bin-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edge/target/release/fdbase-edge
+          key: fdbase-edge-bin-${{ runner.os }}-${{ hashFiles('edge/Cargo.lock', 'edge/Cargo.toml', 'edge/crates/**') }}
+
+      - name: Upload fdbase-edge binary for Desktop E2E tests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fdbase-edge-release
-          path: edge/target/release/fdbase-edge
+          name: fdbase-edge-${{ needs.plan.outputs.edge_profile }}
+          path: edge/target/${{ needs.plan.outputs.edge_profile }}/fdbase-edge
           retention-days: 1
 
   desktop:
     name: Desktop Thin Client
-    needs: [edge]
+    needs: [plan, edge]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_desktop == 'true' && (needs.plan.outputs.run_edge != 'true' || needs.edge.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -88,13 +222,52 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download built fdbase-edge sidecar
+        if: ${{ needs.plan.outputs.run_edge == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fdbase-edge-release
-          path: edge/target/release
+          name: fdbase-edge-${{ needs.plan.outputs.edge_profile }}
+          path: edge/target/${{ needs.plan.outputs.edge_profile }}
 
-      - name: Ensure fdbase-edge binary is executable
+      - name: Ensure downloaded fdbase-edge binary is executable
+        if: ${{ needs.plan.outputs.run_edge == 'true' }}
+        run: chmod +x "edge/target/${{ needs.plan.outputs.edge_profile }}/fdbase-edge"
+
+      - name: Restore cached fdbase-edge sidecar (desktop-only fast path)
+        id: restore-edge-bin
+        if: ${{ needs.plan.outputs.run_edge != 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edge/target/release/fdbase-edge
+          key: fdbase-edge-bin-${{ runner.os }}-${{ hashFiles('edge/Cargo.lock', 'edge/Cargo.toml', 'edge/crates/**') }}
+
+      - name: Ensure cached fdbase-edge binary is executable
+        if: ${{ needs.plan.outputs.run_edge != 'true' && steps.restore-edge-bin.outputs.cache-hit == 'true' }}
         run: chmod +x edge/target/release/fdbase-edge
+
+      - name: Setup Rust toolchain (cold-cache fallback for edge-supervisor changes)
+        if: ${{ needs.plan.outputs.run_edge != 'true' && steps.restore-edge-bin.outputs.cache-hit != 'true' && needs.plan.outputs.need_edge_e2e == 'true' }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust workspace build (cold-cache fallback)
+        if: ${{ needs.plan.outputs.run_edge != 'true' && steps.restore-edge-bin.outputs.cache-hit != 'true' && needs.plan.outputs.need_edge_e2e == 'true' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: edge -> target
+          save-if: "false"
+
+      - name: Build debug fdbase-edge fallback (cold-cache edge-supervisor E2E)
+        if: ${{ needs.plan.outputs.run_edge != 'true' && steps.restore-edge-bin.outputs.cache-hit != 'true' && needs.plan.outputs.need_edge_e2e == 'true' }}
+        working-directory: edge
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          if ! pkg-config --exists alsa 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libasound2-dev pkg-config
+          fi
+          cargo build --bin fdbase-edge
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -106,10 +279,53 @@ jobs:
           cache: pnpm
           cache-dependency-path: desktop/pnpm-lock.yaml
 
-      - name: Desktop typecheck & full unit/E2E tests
+      - name: Desktop typecheck & tests
         working-directory: desktop
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --prefer-offline
           pnpm run typecheck
-          pnpm test
+          if [[ -x "../edge/target/release/fdbase-edge" || -x "../edge/target/debug/fdbase-edge" ]]; then
+            echo "==> fdbase-edge binary present; running full unit + live sidecar E2E suite"
+            pnpm test
+          else
+            echo "::notice::Cached fdbase-edge binary unavailable and edge/ unchanged; running Desktop unit suite."
+            pnpm run test:unit
+          fi
+
+  ci-gate:
+    name: CI Gate
+    needs: [plan, hygiene, edge, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          EDGE_RESULT: ${{ needs.edge.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+          RUN_EDGE: ${{ needs.plan.outputs.run_edge }}
+          RUN_DESKTOP: ${{ needs.plan.outputs.run_desktop }}
+        run: |
+          set -euo pipefail
+          echo "plan=${PLAN_RESULT} hygiene=${HYGIENE_RESULT} edge=${EDGE_RESULT}(run=${RUN_EDGE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP})"
+
+          if [[ "${PLAN_RESULT}" != "success" ]]; then
+            echo "ERROR: plan job did not succeed (${PLAN_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "${HYGIENE_RESULT}" != "success" ]]; then
+            echo "ERROR: hygiene job did not succeed (${HYGIENE_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "${RUN_EDGE}" == "true" && "${EDGE_RESULT}" != "success" ]]; then
+            echo "ERROR: edge job was required but finished with '${EDGE_RESULT}'" >&2
+            exit 1
+          fi
+          if [[ "${RUN_DESKTOP}" == "true" && "${DESKTOP_RESULT}" != "success" ]]; then
+            echo "ERROR: desktop job was required but finished with '${DESKTOP_RESULT}'" >&2
+            exit 1
+          fi
+          echo "PASS: CI Gate satisfied."

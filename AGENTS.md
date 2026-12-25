@@ -30,7 +30,7 @@
 - `desktop/` — Hardened Electron thin client (`src/*.ts`, Tone UI v1.3 launcher, `electron-builder.yml`).
 - `edge/` — Rust workspace (`edge-core`, `edge-audio`, `fdbase-edge` sidecar, `fdbase-node` headless CLI).
 - `scripts/` — Stdlib-only repo hygiene (`check-repo-hygiene.py`) and wire-parity (`check-wire-parity.sh`) tooling.
-- `.github/workflows/` — `ci.yml` (hygiene + Rust + Desktop E2E), `cache-warm.yml`, `release.yml` (6-target packaging + `SHA256SUMS.txt`), `wire-parity.yml` (weekly/manual).
+- `.github/workflows/` — GitHub-hosted (`ubuntu-latest`) deterministic CI only (zero self-hosted runners, zero always-on AI review gates): `ci.yml` (path-filtered `plan` + parallel `hygiene`, PR debug `edge` vs `main` release `edge`, cached sidecar fast-path `desktop`, `CI Gate`), `cache-warm.yml` (lockfile-only + weekly Monday cron), `release.yml` (6-target packaging + `SHA256SUMS.txt`), `wire-parity.yml` (weekly/manual).
 
 ## 3. Required Local Gates Before Commit / PR
 
@@ -50,7 +50,7 @@ python3 scripts/check-repo-hygiene.py
 (cd desktop && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm test)
 ```
 
-> `desktop/src/__tests__/edge-supervisor.test.ts` executes live E2E tests against `edge/target/release/fdbase-edge`, so build `fdbase-edge` before running `pnpm test`.
+> `desktop/src/__tests__/edge-supervisor*.test.ts` execute live E2E tests against `edge/target/{release,debug}/fdbase-edge` (or `FDBASE_EDGE_BIN`), so build `fdbase-edge` before running `pnpm test` (`pnpm run test:unit` runs all non-sidecar unit tests without a Rust build).
 
 ## 4. Packaging & Release Discipline
 

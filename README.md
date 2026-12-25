@@ -77,7 +77,7 @@ pnpm run typecheck
 pnpm test
 ```
 
-> `desktop/src/__tests__/edge-supervisor.test.ts` runs live E2E tests against `edge/target/release/fdbase-edge` (or `FDBASE_EDGE_BIN`). Build `fdbase-edge` first before running `pnpm test`.
+> `desktop/src/__tests__/edge-supervisor*.test.ts` run live E2E tests against `edge/target/{release,debug}/fdbase-edge` (or `FDBASE_EDGE_BIN`). Build `fdbase-edge` first before running `pnpm test`, or run `pnpm run test:unit` for fast pure-desktop unit tests without compiling Rust.
 
 ### 4. Upstream Wire Protocol Drift Check (Manual / Weekly)
 

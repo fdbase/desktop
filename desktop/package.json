@@ -13,6 +13,8 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.launcher.json --noEmit",
     "test": "pnpm run build && node --test dist/__tests__/*.test.js",
+    "test:unit": "pnpm run build && node scripts/run-tests.mjs unit",
+    "test:e2e": "pnpm run build && node scripts/run-tests.mjs e2e",
     "clean": "rm -rf dist",
     "icons": "node scripts/gen-icons.mjs",
     "package": "electron-builder --config electron-builder.yml",

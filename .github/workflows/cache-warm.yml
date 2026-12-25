@@ -3,6 +3,13 @@ name: Cache Warm (Main Base Caches)
 on:
   push:
     branches: [main]
+    paths:
+      - "edge/Cargo.lock"
+      - "desktop/pnpm-lock.yaml"
+      - ".github/workflows/cache-warm.yml"
+  schedule:
+    # Weekly Monday 04:00 UTC keep-alive before GitHub Actions 7-day cache TTL eviction
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +21,7 @@ permissions:
 
 jobs:
   warm-rust:
-    name: Warm Rust Edge Workspace Cache
+    name: Warm Rust Edge Workspace & Sidecar Binary Cache
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -42,12 +49,29 @@ jobs:
         working-directory: edge
         env:
           CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           set -euo pipefail
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --no-run
           cargo build --release --bin fdbase-edge
+
+      - name: Check cached fdbase-edge release binary
+        id: check-edge-bin-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edge/target/release/fdbase-edge
+          key: fdbase-edge-bin-${{ runner.os }}-${{ hashFiles('edge/Cargo.lock', 'edge/Cargo.toml', 'edge/crates/**') }}
+          lookup-only: true
+
+      - name: Save fdbase-edge release binary cache for desktop-only runs
+        if: ${{ steps.check-edge-bin-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edge/target/release/fdbase-edge
+          key: fdbase-edge-bin-${{ runner.os }}-${{ hashFiles('edge/Cargo.lock', 'edge/Cargo.toml', 'edge/crates/**') }}
 
   warm-desktop:
     name: Warm Desktop pnpm Store Cache
@@ -70,4 +94,4 @@ jobs:
 
       - name: Populate pnpm store
         working-directory: desktop
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --prefer-offline
