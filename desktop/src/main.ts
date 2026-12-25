@@ -40,6 +40,47 @@ const SHELL_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self
 const CLEAR_UPDATE_ERR = { errorCode: undefined, rawDetail: undefined, error: undefined } as const;
 const RE_ENGINE_ID = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
 
+interface UiManifestSlotLike { readonly slot?: string; readonly extension?: string; readonly path?: string; readonly nav_key?: string; readonly capability?: string; }
+interface UiManifestExtensionLike { readonly slug?: string; readonly enabled?: boolean; readonly capabilities?: readonly string[]; }
+interface UiManifestLike { readonly capabilities?: Readonly<Record<string, boolean>>; readonly extensions?: readonly UiManifestExtensionLike[]; readonly slots?: readonly UiManifestSlotLike[]; }
+const safeRelativeRoute = (raw: unknown): string | null => typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") && !CONTROL_CHAR_RE.test(raw) ? raw : null;
+const appendRouteQuery = (route: string, key: string, value: string): string => `${route}${route.includes("?") ? "&" : "?"}${key}=${encodeURIComponent(value)}`;
+function resolveUiManifestTarget(m: UiManifestLike | null, kind: "meetings" | "agent" | "task"): { readonly route: string | null; readonly provider: "plugin" | "builtin" | "none" } {
+  if (!m) return { route: null, provider: "none" };
+  const exts = Array.isArray(m.extensions) ? m.extensions : [], slots = Array.isArray(m.slots) ? m.slots : [], caps = isPlainObj(m.capabilities) ? m.capabilities : {};
+  const has = (slugs: readonly string[], capTokens: readonly string[] = []): boolean =>
+    slugs.some((s) => caps[s] === true) || capTokens.some((c) => caps[c] === true) ||
+    exts.some((e) => e.enabled !== false && ((typeof e.slug === "string" && slugs.includes(e.slug)) || (Array.isArray(e.capabilities) && e.capabilities.some((c: string) => capTokens.includes(c)))));
+  const slotPath = (slugs: readonly string[], capTokens: readonly string[] = [], fallbackPath?: string): string | null => {
+    for (const s of slots) {
+      if (s.slot && s.slot !== "view.route" && s.slot !== "nav.workspace") continue;
+      const p = safeRelativeRoute(s.path);
+      if (!p) continue;
+      if ((s.extension && slugs.includes(s.extension)) || (s.nav_key && slugs.includes(s.nav_key)) || (s.capability && capTokens.includes(s.capability)) || (fallbackPath && p === fallbackPath)) return p;
+    }
+    return null;
+  };
+  if (kind === "meetings") {
+    const p = slotPath(["workspace-meetings"], ["cap.workspace.meetings/v1"]);
+    if (p || has(["workspace-meetings"], ["cap.workspace.meetings/v1"])) return { route: p ?? "/workspace/meetings", provider: "plugin" };
+    const b = slotPath(["ext-meetings", "meetings"], [], "/meetings");
+    if (b || has(["ext-meetings", "meetings"])) return { route: b ?? "/meetings", provider: "builtin" };
+    return { route: null, provider: "none" };
+  }
+  if (kind === "agent") {
+    const p = slotPath(["workspace-hub-chat"], ["cap.workspace.hub-chat/v1"]);
+    if (p || has(["workspace-hub-chat"], ["cap.workspace.hub-chat/v1"])) return { route: p ?? "/workspace/hub-chat", provider: "plugin" };
+    const b = slotPath(["ext-conversations", "conversations"], [], "/hub");
+    if (b || has(["ext-conversations", "conversations"])) return { route: b ?? "/hub", provider: "builtin" };
+    return { route: null, provider: "none" };
+  }
+  const p = slotPath(["workspace-projects", "ext-pm"], ["cap.workspace.projects/v1"]);
+  if (p || has(["workspace-projects", "ext-pm"], ["cap.workspace.projects/v1"])) return { route: p ?? (has(["workspace-projects"], ["cap.workspace.projects/v1"]) ? "/workspace/projects" : "/spaces"), provider: "plugin" };
+  const b = slotPath(["ext-projects", "projects"], [], "/projects");
+  if (b || has(["ext-projects", "projects"])) return { route: b ?? "/projects", provider: "builtin" };
+  return { route: null, provider: "none" };
+}
+
 export const resolveWindowBackgroundColor = (dark = false): string => (dark ? TONE_WINDOW_BG_DARK : TONE_WINDOW_BG_LIGHT);
 export const serverPartitionForId = (serverId: string): string => `persist:fdbase-srv-${serverId}`;
 const moduleDir = () => path.dirname(fileURLToPath(import.meta.url));
@@ -232,7 +273,7 @@ export class FDBaseDesktopApp {
       createIcon: () => { const p = path.resolve(moduleDir(), "..", "build", "trayTemplate.png"); if (fs.existsSync(p) && electron.nativeImage.createFromPath) { const img = electron.nativeImage.createFromPath(p); img.setTemplateImage?.(true); return img; } return electron.nativeImage.createEmpty(); },
     }, {
       onOpenWorkbench: () => this.showMainWindow(), onOpenQuickCapture: () => void this.openQuickCapture(),
-      onStartMeetingRecording: () => { this.showMainWindow(); void this.navigateActiveServer("/meetings"); },
+      onStartMeetingRecording: () => void this.openMeetingsFromTray(),
       onOpenServerLauncher: () => this.openShellRoute("/"), onOpenPreferences: () => this.openShellRoute("/preferences"),
       onOpenFeedback: () => this.openFeedbackModal(),
       onCheckForUpdates: () => { this.showMainWindow(); this.openShellRoute("/preferences", "general"); void this.checkForUpdates(); },
@@ -640,6 +681,32 @@ export class FDBaseDesktopApp {
     if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed() && this.quickCaptureWindow.isVisible()) { this.quickCaptureWindow.hide(); return false; }
     return this.openQuickCapture();
   }
+  private missingPluginMessage(slug: string, labelEn: string, labelZh: string): string {
+    return this.isZhLocale()
+      ? `当前服务器未安装${labelZh}插件（${slug}），请先在插件市场安装后重试。`
+      : `${labelEn} plugin (${slug}) is not installed on this server. Install it to use this feature.`;
+  }
+  private async fetchUiManifest(srv: T.ServerSummary): Promise<{ readonly status: number; readonly manifest: UiManifestLike | null }> {
+    try {
+      const res = await this.partitionFetch(srv.id)(`${srv.url}/api/v1/extensions/ui-manifest`, { headers: { Accept: "application/json", Origin: srv.url }, signal: AbortSignal.timeout(4_000) });
+      if (res.url && !isAllowedNavigation(res.url, srv.url)) return { status: 0, manifest: null };
+      if (!res.ok) return { status: res.status, manifest: null };
+      const body = (await res.json().catch(() => null)) as unknown;
+      return { status: res.status, manifest: isPlainObj(body) ? (body as UiManifestLike) : null };
+    } catch { return { status: 0, manifest: null }; }
+  }
+  private async openMeetingsFromTray(): Promise<void> {
+    this.showMainWindow();
+    const active = this.getActiveServer();
+    if (!active) return;
+    const { manifest } = await this.fetchUiManifest(active);
+    const target = resolveUiManifestTarget(manifest, "meetings");
+    if (target.route) { await this.navigateActiveServer(target.route); return; }
+    if (this.electron.Notification && this.state.preferences.notificationsEnabled !== false) {
+      new this.electron.Notification({ title: this.isZhLocale() ? "未安装会议插件" : "Meetings Plugin Not Installed", body: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") }).show();
+    }
+    await this.navigateActiveServer("/spaces");
+  }
   private async handleQuickCaptureSubmit(input: T.QuickCaptureSubmitInput): Promise<T.QuickCaptureSubmitResult> {
     const active = this.getActiveServer();
     if (!active) return { ok: false, errorCode: "NO_ACTIVE_SERVER" };
@@ -652,9 +719,15 @@ export class FDBaseDesktopApp {
         if (res.ok) { this.quickCaptureWindow?.hide(); return { ok: true, code: "SAVED" }; }
       } catch { /* fall through */ }
     }
-    const route = input.mode === "agent" ? `/hub?prompt=${encodeURIComponent(input.text)}` : input.mode === "task" ? `/projects?quickTask=${encodeURIComponent(input.text)}` : "/spaces";
+    let route = "/spaces", message: string | undefined;
+    if (input.mode === "agent" || input.mode === "task") {
+      const { manifest } = await this.fetchUiManifest(active);
+      const target = resolveUiManifestTarget(manifest, input.mode);
+      if (target.route) route = appendRouteQuery(target.route, input.mode === "agent" ? "prompt" : "quickTask", input.text);
+      else message = input.mode === "agent" ? this.missingPluginMessage("workspace-hub-chat", "Workspace Hub Chat", "协作对话") : this.missingPluginMessage("workspace-projects", "Workspace Projects", "项目管理");
+    }
     this.quickCaptureWindow?.hide(); this.showMainWindow(); await this.navigateActiveServer(route);
-    return { ok: true, code: "OPENED" };
+    return { ok: true, code: "OPENED", ...(message ? { message } : {}) };
   }
 
   private registerShellProtocol(): void {
@@ -1162,7 +1235,7 @@ export class FDBaseDesktopApp {
     return { ok: true, localPath, fromCache, sizeBytes: fs.statSync(localPath).size };
   }
 
-  private async retrySpooledAudio(srv: T.ServerSummary, rawId: string): Promise<{ ok: boolean; id: string; meeting?: unknown; errorCode?: T.DesktopErrorCode; rawDetail?: string }> {
+  private async retrySpooledAudio(srv: T.ServerSummary, rawId: string): Promise<{ ok: boolean; id: string; meeting?: unknown; errorCode?: T.DesktopErrorCode; rawDetail?: string; message?: string }> {
     const id = rawId.trim();
     if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return { ok: false, id, errorCode: "INVALID_INPUT" };
     const edge = this.runningEdge;
@@ -1173,15 +1246,54 @@ export class FDBaseDesktopApp {
       const spoolRoot = path.resolve(edge.dataDir || path.join(this.userDataDir, "edge"), "recordings", "spool");
       const safeSrvDir = path.basename(entry.serverId || srv.id), safeFile = path.basename(entry.filename), audioPath = path.resolve(spoolRoot, safeSrvDir, safeFile);
       if (safeSrvDir !== (entry.serverId || srv.id) || safeSrvDir === "." || safeSrvDir === ".." || safeFile !== entry.filename || !isPathWithinRoot(audioPath, spoolRoot) || !fs.existsSync(audioPath) || !fs.statSync(audioPath).isFile()) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "spooled_audio_missing" };
-      const mime = entry.mimeType || "audio/wav", form = new FormData();
-      form.append("file", new Blob([fs.readFileSync(audioPath)], { type: mime }), safeFile);
-      for (const [k, v] of [["title", entry.title?.trim() || safeFile], ["filename", safeFile], ["mime_type", mime], ["source", "audio_ingest"], ["consent_ack", "true"], ["retention_policy", "keep"], ["auto_enhance", "true"], ["async", "true"]] as const) form.append(k, v);
-      const res = await this.partitionFetch(srv.id)(`${srv.url}/api/v1/spaces/${encodeURIComponent(entry.spaceSlug?.trim() || "personal")}/meetings/transcribe`, { method: "POST", headers: { Origin: srv.url, Referer: `${srv.url}/` }, body: form });
-      if (res.url && !isAllowedNavigation(res.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
-      if (!res.ok) return { ok: false, id, errorCode: `HTTP_${res.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${res.status}` };
-      const meeting = await res.json().catch(() => undefined);
-      await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
-      return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
+      const slug = entry.spaceSlug?.trim() || "personal", title = entry.title?.trim() || safeFile, mime = entry.mimeType || "audio/wav", audioBuf = fs.readFileSync(audioPath);
+      const pFetch = this.partitionFetch(srv.id), { status: mStatus, manifest } = await this.fetchUiManifest(srv), mtg = resolveUiManifestTarget(manifest, "meetings");
+      if (mtg.provider === "plugin") {
+        const hdrs = { "Content-Type": "application/json", Accept: "application/json", Origin: srv.url, Referer: `${srv.url}/` };
+        const createRes = await pFetch(`${srv.url}/api/v1/ext/routes/workspace-meetings/meetings`, { method: "POST", headers: hdrs, body: JSON.stringify({ space_slug: slug, title, source: "audio_ingest", audio_filename: safeFile, audio_mime_type: mime, audio_size_bytes: audioBuf.byteLength }) });
+        if (createRes.url && !isAllowedNavigation(createRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        if (createRes.status === 404) return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
+        if (!createRes.ok) return { ok: false, id, errorCode: `HTTP_${createRes.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${createRes.status}` };
+        const meeting = await createRes.json().catch(() => undefined);
+        const meetingId = isPlainObj(meeting) && typeof meeting["id"] === "string" ? meeting["id"].trim() : "";
+        if (!meetingId) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "missing_meeting_id" };
+        let streamUrl = "";
+        const ticketRes = await pFetch(`${srv.url}/api/v1/ext/routes/workspace-meetings/meetings/${encodeURIComponent(meetingId)}/audio/ticket`, { method: "POST", headers: hdrs, body: JSON.stringify({ operation: "audio_upload", mime_type: mime }) });
+        if (ticketRes.url && !isAllowedNavigation(ticketRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        if (ticketRes.ok) {
+          const td = await ticketRes.json().catch(() => null);
+          if (isPlainObj(td)) streamUrl = (typeof td["stream_url"] === "string" && td["stream_url"]) || (isPlainObj(td["attachment"]) && typeof td["attachment"]["stream_url"] === "string" && td["attachment"]["stream_url"]) || (typeof td["ticket"] === "string" && td["ticket"] ? `/api/v1/ext/vfs-stream/${encodeURIComponent(td["ticket"])}` : "");
+        }
+        if (!streamUrl) {
+          const hostTicketRes = await pFetch(`${srv.url}/api/v1/spaces/${encodeURIComponent(slug)}/files/scoped-ticket`, { method: "POST", headers: hdrs, body: JSON.stringify({ rel_path: `meetings/${meetingId}/${safeFile}`, plugin_id: "workspace-meetings", mode: "write" }) });
+          if (hostTicketRes.url && !isAllowedNavigation(hostTicketRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+          if (!hostTicketRes.ok) return { ok: false, id, errorCode: `HTTP_${hostTicketRes.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${hostTicketRes.status}` };
+          const hd = await hostTicketRes.json().catch(() => null);
+          if (isPlainObj(hd)) streamUrl = (typeof hd["stream_url"] === "string" && hd["stream_url"]) || (typeof hd["ticket"] === "string" && hd["ticket"] ? `/api/v1/ext/vfs-stream/${encodeURIComponent(hd["ticket"])}` : "");
+        }
+        if (!streamUrl) return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: "scoped_ticket_missing_stream_url" };
+        const uploadUrl = new URL(streamUrl, srv.url).toString();
+        if (!isAllowedNavigation(uploadUrl, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        const putRes = await pFetch(uploadUrl, { method: "PUT", headers: { "Content-Type": mime, Origin: srv.url, Referer: `${srv.url}/` }, body: new Blob([audioBuf], { type: mime }) });
+        if (putRes.url && !isAllowedNavigation(putRes.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        if (!putRes.ok) return { ok: false, id, errorCode: `HTTP_${putRes.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${putRes.status}` };
+        await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
+        return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
+      }
+      if (mtg.provider === "builtin" || mStatus === 404 || mStatus === 501) {
+        const form = new FormData();
+        form.append("file", new Blob([audioBuf], { type: mime }), safeFile);
+        for (const [k, v] of [["title", title], ["filename", safeFile], ["mime_type", mime], ["source", "audio_ingest"], ["consent_ack", "true"], ["retention_policy", "keep"], ["auto_enhance", "true"], ["async", "true"]] as const) form.append(k, v);
+        const res = await pFetch(`${srv.url}/api/v1/spaces/${encodeURIComponent(slug)}/meetings/transcribe`, { method: "POST", headers: { Origin: srv.url, Referer: `${srv.url}/` }, body: form });
+        if (res.url && !isAllowedNavigation(res.url, srv.url)) return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        if (res.status === 404) return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
+        if (!res.ok) return { ok: false, id, errorCode: `HTTP_${res.status}` as T.DesktopErrorCode, rawDetail: `HTTP ${res.status}` };
+        const meeting = await res.json().catch(() => undefined);
+        await edge.deleteSpooledAudio(srv.id, id).catch(() => {});
+        return { ok: true, id, ...(meeting !== undefined ? { meeting } : {}) };
+      }
+      if (mStatus >= 500 || mStatus === 0) return { ok: false, id, errorCode: (mStatus > 0 ? `HTTP_${mStatus}` : "UPLOAD_FAILED") as T.DesktopErrorCode, rawDetail: mStatus > 0 ? `HTTP ${mStatus}` : "ui_manifest_unreachable" };
+      return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", rawDetail: "workspace_meetings_not_installed", message: this.missingPluginMessage("workspace-meetings", "Meetings", "会议") };
     } catch (err) { return { ok: false, id, errorCode: "UPLOAD_FAILED", rawDetail: err instanceof Error ? err.message : String(err) }; }
   }
 
