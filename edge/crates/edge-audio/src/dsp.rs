@@ -4,12 +4,14 @@
 //! - `SilenceDetector` (all-zero PCM silence detection triggering macOS TCC permission warning)
 //! - RMS linear / dBFS / peak metering
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use earshot::{VoiceActivityDetector, VoiceActivityProfile};
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
 use serde::{Deserialize, Serialize};
 
+use crate::capture::ChannelLayout;
 use crate::{AudioError, AudioResult};
 
 /// Target sample rate for VAD & ASR pipelines (16 kHz mono).
@@ -367,6 +369,212 @@ impl VadProcessor {
         self.vad.reset();
         self.pending_16k.clear();
         self.last_speech = false;
+    }
+}
+
+/// Maximum buffered 16 kHz system-audio drift before dropping oldest samples (~200 ms).
+const MAX_SYSTEM_DRIFT_SAMPLES_16K: usize = (TARGET_ASR_SAMPLE_RATE as usize) / 5;
+
+/// Output of one processed chunk through `DualTrackMixPipeline`.
+#[derive(Debug, Clone)]
+pub struct DualTrackFrameOutput {
+    /// Interleaved 16 kHz `i16` PCM ready to write directly to `CrashSafeWavWriter` / `StreamingAudioChunker`:
+    /// - `ChannelLayout::Mono`: `[M0, M1, ...]`
+    /// - `ChannelLayout::DualTrackLr`: `[L0 (Mic), R0 (System), L1, R1, ...]` (strictly separated, zero downmix!)
+    pub pcm_i16: Vec<i16>,
+    /// Envelope samples (mono `f32`) for UI RMS/peak metering only (never written to audio file).
+    pub meter_samples: Vec<f32>,
+    /// True if speech was detected on either Mic (L) or System (R).
+    pub speech_detected: bool,
+    /// Longest consecutive all-zero duration observed across active capture streams.
+    pub consecutive_silent_ms: u64,
+    /// True when microphone delivered sustained all-zero PCM (TCC Microphone denial).
+    pub mic_tcc_suspected: bool,
+    /// True when system loopback/tap delivered sustained all-zero PCM (TCC System Audio denial).
+    pub system_tcc_suspected: bool,
+    /// Combined TCC warning flag (`mic_tcc_suspected || system_tcc_suspected`).
+    pub tcc_permission_suspected: bool,
+}
+
+/// Cross-platform single-track (`Mono`) or true 2-channel (`DualTrackLr`: L = Mic, R = System)
+/// resampling, VAD, and TCC silence detection pipeline.
+///
+/// Both macOS CoreAudio Process Tap and Windows WASAPI Loopback feed into this pipeline so
+/// microphone and system output are resampled independently to 16 kHz and packed as strictly
+/// separated stereo L/R channels without ever summing them into mono.
+pub struct DualTrackMixPipeline {
+    layout: ChannelLayout,
+    mic_rate: u32,
+    mic_channels: usize,
+    sys_rate: Option<u32>,
+    sys_channels: usize,
+    mic_resampler: MonoResampler,
+    sys_resampler: Option<MonoResampler>,
+    mic_vad: VadProcessor,
+    sys_vad: Option<VadProcessor>,
+    mic_silence: SilenceDetector,
+    sys_silence: Option<SilenceDetector>,
+    sys_16k_queue: VecDeque<i16>,
+    mic_mono_scratch: Vec<f32>,
+    sys_mono_scratch: Vec<f32>,
+    mic_i16_scratch: Vec<i16>,
+    sys_i16_scratch: Vec<i16>,
+    sys_aligned_i16: Vec<i16>,
+}
+
+impl DualTrackMixPipeline {
+    pub fn new(
+        mic_rate: u32,
+        mic_channels: usize,
+        sys_rate: Option<u32>,
+        sys_channels: usize,
+        tcc_threshold_ms: u64,
+    ) -> AudioResult<Self> {
+        let mic_resampler = MonoResampler::new(mic_rate, TARGET_ASR_SAMPLE_RATE)?;
+        let (layout, sys_resampler, sys_vad, sys_silence) = match sys_rate {
+            Some(sr) => (
+                ChannelLayout::DualTrackLr,
+                Some(MonoResampler::new(sr, TARGET_ASR_SAMPLE_RATE)?),
+                Some(VadProcessor::new()),
+                Some(SilenceDetector::new(tcc_threshold_ms)),
+            ),
+            None => (ChannelLayout::Mono, None, None, None),
+        };
+        Ok(Self {
+            layout,
+            mic_rate,
+            mic_channels: mic_channels.max(1),
+            sys_rate,
+            sys_channels: sys_channels.max(1),
+            mic_resampler,
+            sys_resampler,
+            mic_vad: VadProcessor::new(),
+            sys_vad,
+            mic_silence: SilenceDetector::new(tcc_threshold_ms),
+            sys_silence,
+            sys_16k_queue: VecDeque::with_capacity(4096),
+            mic_mono_scratch: Vec::with_capacity(4096),
+            sys_mono_scratch: Vec::with_capacity(4096),
+            mic_i16_scratch: Vec::with_capacity(2048),
+            sys_i16_scratch: Vec::with_capacity(2048),
+            sys_aligned_i16: Vec::with_capacity(2048),
+        })
+    }
+
+    pub fn channel_layout(&self) -> ChannelLayout {
+        self.layout
+    }
+
+    pub fn is_tcc_suspected(&self) -> bool {
+        self.mic_silence.is_tcc_suspected()
+            || self
+                .sys_silence
+                .as_ref()
+                .is_some_and(SilenceDetector::is_tcc_suspected)
+    }
+
+    pub fn is_mic_tcc_suspected(&self) -> bool {
+        self.mic_silence.is_tcc_suspected()
+    }
+
+    pub fn is_system_tcc_suspected(&self) -> bool {
+        self.sys_silence
+            .as_ref()
+            .is_some_and(SilenceDetector::is_tcc_suspected)
+    }
+
+    /// Processes a microphone PCM chunk and an optional system-audio PCM chunk.
+    pub fn process_chunk(
+        &mut self,
+        mic_raw: &[f32],
+        sys_raw: Option<&[f32]>,
+    ) -> AudioResult<DualTrackFrameOutput> {
+        downmix_interleaved_to_mono_into(mic_raw, self.mic_channels, &mut self.mic_mono_scratch);
+        let (mic_silent_ms, mic_tcc) = self
+            .mic_silence
+            .observe(&self.mic_mono_scratch, self.mic_rate);
+
+        let mic_16k = self.mic_resampler.process(&self.mic_mono_scratch)?;
+        f32_to_i16_into(&mic_16k, &mut self.mic_i16_scratch);
+        let mic_speech = self.mic_vad.process_16k_i16(&self.mic_i16_scratch);
+
+        if self.layout == ChannelLayout::Mono {
+            return Ok(DualTrackFrameOutput {
+                pcm_i16: self.mic_i16_scratch.clone(),
+                meter_samples: self.mic_mono_scratch.clone(),
+                speech_detected: mic_speech,
+                consecutive_silent_ms: mic_silent_ms,
+                mic_tcc_suspected: mic_tcc,
+                system_tcc_suspected: false,
+                tcc_permission_suspected: mic_tcc,
+            });
+        }
+
+        // Dual-track L/R mode: independently resample system audio into the right-channel queue.
+        let mut sys_silent_ms = 0u64;
+        let mut sys_tcc = self.is_system_tcc_suspected();
+        if let (Some(raw_sys), Some(sys_rate), Some(sys_resampler), Some(sys_silence)) = (
+            sys_raw.filter(|s| !s.is_empty()),
+            self.sys_rate,
+            self.sys_resampler.as_mut(),
+            self.sys_silence.as_mut(),
+        ) {
+            downmix_interleaved_to_mono_into(
+                raw_sys,
+                self.sys_channels,
+                &mut self.sys_mono_scratch,
+            );
+            let (sms, stcc) = sys_silence.observe(&self.sys_mono_scratch, sys_rate);
+            sys_silent_ms = sms;
+            sys_tcc = stcc;
+            let sys_16k = sys_resampler.process(&self.sys_mono_scratch)?;
+            f32_to_i16_into(&sys_16k, &mut self.sys_i16_scratch);
+            self.sys_16k_queue
+                .extend(self.sys_i16_scratch.iter().copied());
+            if self.sys_16k_queue.len() > MAX_SYSTEM_DRIFT_SAMPLES_16K {
+                let excess = self.sys_16k_queue.len() - MAX_SYSTEM_DRIFT_SAMPLES_16K;
+                self.sys_16k_queue.drain(..excess);
+            }
+        }
+
+        // Pack strictly separated 2-channel stereo frames: [L0 = Mic, R0 = System, L1, R1, ...].
+        let frame_count = self.mic_i16_scratch.len();
+        self.sys_aligned_i16.clear();
+        self.sys_aligned_i16.reserve(frame_count);
+        let mut interleaved = Vec::with_capacity(frame_count * 2);
+        for &l_sample in &self.mic_i16_scratch {
+            let r_sample = self.sys_16k_queue.pop_front().unwrap_or(0);
+            self.sys_aligned_i16.push(r_sample);
+            interleaved.push(l_sample);
+            interleaved.push(r_sample);
+        }
+
+        let sys_speech = self
+            .sys_vad
+            .as_mut()
+            .is_some_and(|v| v.process_16k_i16(&self.sys_aligned_i16));
+
+        // Metering envelope reflects peak activity across L and R without altering recorded PCM.
+        let mut meter_samples = Vec::with_capacity(frame_count.max(self.mic_mono_scratch.len()));
+        if frame_count > 0 {
+            for (&l, &r) in self.mic_i16_scratch.iter().zip(&self.sys_aligned_i16) {
+                let lf = l as f32 / 32768.0;
+                let rf = r as f32 / 32768.0;
+                meter_samples.push(if lf.abs() >= rf.abs() { lf } else { rf });
+            }
+        } else {
+            meter_samples.extend_from_slice(&self.mic_mono_scratch);
+        }
+
+        Ok(DualTrackFrameOutput {
+            pcm_i16: interleaved,
+            meter_samples,
+            speech_detected: mic_speech || sys_speech,
+            consecutive_silent_ms: mic_silent_ms.max(sys_silent_ms),
+            mic_tcc_suspected: mic_tcc,
+            system_tcc_suspected: sys_tcc,
+            tcc_permission_suspected: mic_tcc || sys_tcc,
+        })
     }
 }
 

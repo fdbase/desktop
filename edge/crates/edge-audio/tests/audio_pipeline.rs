@@ -6,16 +6,17 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use edge_audio::AudioEngine;
-use edge_audio::capture::{CaptureMode, PcmRingBuffer};
+use edge_audio::capture::{CaptureMode, ChannelLayout, PcmRingBuffer};
 use edge_audio::dsp::{
-    MonoResampler, SilenceDetector, TARGET_ASR_SAMPLE_RATE, VadProcessor,
+    DualTrackMixPipeline, MonoResampler, SilenceDetector, TARGET_ASR_SAMPLE_RATE, VadProcessor,
     compute_rms_dbfs_and_peak, downmix_interleaved_to_mono, f32_to_i16,
 };
 use edge_audio::recorder::{
-    CrashSafeWavWriter, encode_pcm_i16_to_flac, recover_unfinalized_wav, transcode_wav_to_flac_file,
+    CrashSafeWavWriter, StreamingAudioChunker, encode_pcm_i16_to_flac, recover_unfinalized_wav,
+    transcode_wav_to_flac_file,
 };
 use edge_audio::spool::{MeetingAudioSpool, SaveSpooledAudioParams};
+use edge_audio::{AudioEngine, AudioSyncJobState};
 use tempfile::tempdir;
 
 #[test]
@@ -566,4 +567,211 @@ fn audio_spool_symlink_attacks_corrupt_metadata_and_concurrent_quota() {
             assert_eq!(mmode, 0o600);
         }
     }
+}
+
+#[test]
+fn dual_track_pipeline_separates_left_mic_and_right_system_without_downmix() {
+    let dir = tempdir().unwrap();
+
+    // 1. Mic = 48 kHz stereo (440 Hz tone), System = 44.1 kHz stereo (silence first, then 880 Hz tone)
+    let mut pipe = DualTrackMixPipeline::new(48_000, 2, Some(44_100), 2, 1_000).unwrap();
+    assert_eq!(pipe.channel_layout(), ChannelLayout::DualTrackLr);
+    assert_eq!(pipe.channel_layout().as_str(), "dual_track_lr");
+    assert_eq!(pipe.channel_layout().channels(), 2);
+
+    // Phase A: Mic active (440 Hz), System strictly silent -> R channel must stay zero (zero crosstalk)
+    let mut mic_phase_a = Vec::with_capacity(4800 * 2);
+    for i in 0..4800 {
+        let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin() * 0.5;
+        mic_phase_a.push(s);
+        mic_phase_a.push(s);
+    }
+    let sys_silence = vec![0.0_f32; 4410 * 2];
+    let out_a = pipe
+        .process_chunk(&mic_phase_a, Some(&sys_silence))
+        .unwrap();
+    assert!(!out_a.pcm_i16.is_empty());
+    assert_eq!(out_a.pcm_i16.len() % 2, 0);
+
+    let mut l_energy_a = 0.0_f64;
+    let mut r_max_a = 0i32;
+    for &[l, r] in out_a.pcm_i16.as_chunks::<2>().0 {
+        l_energy_a += (l as f64) * (l as f64);
+        r_max_a = r_max_a.max((r as i32).abs());
+    }
+    assert!(l_energy_a > 1e8, "L (Mic) must carry strong mic energy");
+    assert_eq!(r_max_a, 0, "R (System) must have ZERO crosstalk from Mic");
+
+    // Phase B: Mic silent, System active (880 Hz) -> L channel must stay zero, R must carry System audio
+    let mut pipe_b = DualTrackMixPipeline::new(48_000, 1, Some(48_000), 2, 1_000).unwrap();
+    let mic_silence = vec![0.0_f32; 4800];
+    let mut sys_tone = Vec::with_capacity(4800 * 2);
+    for i in 0..4800 {
+        let s = (2.0 * std::f32::consts::PI * 880.0 * (i as f32 / 48_000.0)).sin() * 0.6;
+        sys_tone.push(s);
+        sys_tone.push(s);
+    }
+    let out_b = pipe_b.process_chunk(&mic_silence, Some(&sys_tone)).unwrap();
+    assert!(!out_b.pcm_i16.is_empty());
+    let mut l_max_b = 0i32;
+    let mut r_energy_b = 0.0_f64;
+    for &[l, r] in out_b.pcm_i16.as_chunks::<2>().0 {
+        l_max_b = l_max_b.max((l as i32).abs());
+        r_energy_b += (r as f64) * (r as f64);
+    }
+    assert_eq!(l_max_b, 0, "L (Mic) must have ZERO crosstalk from System");
+    assert!(
+        r_energy_b > 1e8,
+        "R (System) must carry strong system energy"
+    );
+
+    // Write dual-track PCM to 2-channel CrashSafeWavWriter -> verify WAV spec & FLAC transcode
+    let wav_path = dir.path().join("dual-track.wav");
+    let flac_path = dir.path().join("dual-track.flac");
+    let mut writer = CrashSafeWavWriter::create(
+        &wav_path,
+        TARGET_ASR_SAMPLE_RATE,
+        ChannelLayout::DualTrackLr.channels(),
+    )
+    .unwrap();
+    writer.write_i16_samples(&out_a.pcm_i16).unwrap();
+    writer.write_i16_samples(&out_b.pcm_i16).unwrap();
+    let (final_wav, dur_ms, size) = writer.finalize().unwrap();
+    assert!(dur_ms > 0 && size > 44);
+
+    let reader = hound::WavReader::open(&final_wav).unwrap();
+    assert_eq!(reader.spec().channels, 2);
+    assert_eq!(reader.spec().sample_rate, TARGET_ASR_SAMPLE_RATE);
+
+    let flac_bytes = transcode_wav_to_flac_file(&final_wav, &flac_path).unwrap();
+    assert!(flac_bytes > 42);
+    assert!(fs::read(&flac_path).unwrap().starts_with(b"fLaC"));
+
+    // 2. Mono Mic mode remains 100% backward compatible (1-channel)
+    let mut mono_pipe = DualTrackMixPipeline::new(48_000, 1, None, 1, 1_000).unwrap();
+    assert_eq!(mono_pipe.channel_layout(), ChannelLayout::Mono);
+    assert_eq!(mono_pipe.channel_layout().as_str(), "mono");
+    assert_eq!(mono_pipe.channel_layout().channels(), 1);
+    let mono_in = vec![0.25_f32; 4800];
+    let mono_out = mono_pipe.process_chunk(&mono_in, None).unwrap();
+    assert!(!mono_out.pcm_i16.is_empty());
+    assert!(!mono_out.tcc_permission_suspected);
+}
+
+#[test]
+fn dual_track_pipeline_detects_tcc_denied_all_zero_system_and_mic_pcm() {
+    // Mic active with noise floor, but macOS Process Tap TCC denied -> all-zero system buffers
+    let mut pipe = DualTrackMixPipeline::new(16_000, 1, Some(16_000), 1, 500).unwrap();
+    let mic_active = vec![0.05_f32; 8_000]; // 500ms non-zero mic
+    let sys_tcc_zeros = vec![0.0_f32; 8_000]; // 500ms all-zero system audio
+    let frame = pipe
+        .process_chunk(&mic_active, Some(&sys_tcc_zeros))
+        .unwrap();
+    assert!(!frame.mic_tcc_suspected);
+    assert!(
+        frame.system_tcc_suspected,
+        "all-zero system PCM must trigger system TCC warning"
+    );
+    assert!(frame.tcc_permission_suspected);
+    assert!(pipe.is_tcc_suspected());
+}
+
+#[test]
+fn streaming_audio_chunker_slices_dual_track_at_vad_boundaries_into_atomic_flac() {
+    let dir = tempdir().unwrap();
+    let mut chunker = StreamingAudioChunker::new(
+        dir.path().join("chunks"),
+        "sess-dual",
+        TARGET_ASR_SAMPLE_RATE,
+        ChannelLayout::DualTrackLr,
+        500,  // target 500ms
+        1500, // max 1500ms
+    )
+    .unwrap();
+    assert_eq!(chunker.channel_layout(), ChannelLayout::DualTrackLr);
+
+    // 250ms speech chunk (4000 stereo frames = 8000 samples)
+    let mut speech_frame = Vec::with_capacity(8000);
+    for i in 0..4000 {
+        let l = ((i as f32 * 0.08).sin() * 9000.0) as i16;
+        let r = ((i as f32 * 0.16).sin() * 7000.0) as i16;
+        speech_frame.push(l);
+        speech_frame.push(r);
+    }
+    let silent_frame = vec![0i16; 8000]; // 250ms silence
+
+    // 250ms speech + 250ms speech (500ms still speaking -> waits for silence) + 250ms silence (750ms -> cuts!)
+    assert!(
+        chunker
+            .push_interleaved_i16(&speech_frame, true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        chunker
+            .push_interleaved_i16(&speech_frame, true)
+            .unwrap()
+            .is_none()
+    );
+    let cut1 = chunker
+        .push_interleaved_i16(&silent_frame, false)
+        .unwrap()
+        .expect("must cut cleanly on silence boundary after target duration");
+    assert_eq!(cut1.segment_seq, 0);
+    assert_eq!(cut1.channel_layout, ChannelLayout::DualTrackLr);
+    assert_eq!(cut1.channels, 2);
+    assert_eq!(cut1.start_ms, 0);
+    assert_eq!(cut1.duration_ms, 750);
+    assert!(!cut1.vad_spans.is_empty());
+    assert!(fs::read(&cut1.path).unwrap().starts_with(b"fLaC"));
+
+    // Trailing 250ms speech flushed cleanly on finish()
+    assert!(
+        chunker
+            .push_interleaved_i16(&speech_frame, true)
+            .unwrap()
+            .is_none()
+    );
+    let all = chunker.finish().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].segment_seq, 1);
+    assert_eq!(all[1].start_ms, 750);
+    assert_eq!(all[1].end_ms, 1000);
+    assert!(fs::read(&all[1].path).unwrap().starts_with(b"fLaC"));
+}
+
+#[tokio::test]
+async fn audio_engine_decouples_background_sync_jobs_from_live_capture_domain() {
+    let dir = tempdir().unwrap();
+    let engine = AudioEngine::new(dir.path()).unwrap();
+
+    let job = engine
+        .start_sync_job(
+            "usb_recorder",
+            "/Volumes/RECORDER/MEETING_001.WAV",
+            "srv-1",
+            Some("personal-demo".into()),
+            1024 * 1024,
+        )
+        .await;
+    assert_eq!(job.state, AudioSyncJobState::Queued);
+    assert_eq!(job.bytes_synced, 0);
+
+    let updated = engine
+        .update_sync_job(&job.job_id, AudioSyncJobState::Syncing, 512 * 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(updated.state, AudioSyncJobState::Syncing);
+    assert_eq!(updated.bytes_synced, 512 * 1024);
+
+    let completed = engine
+        .update_sync_job(&job.job_id, AudioSyncJobState::Completed, 1024 * 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(completed.state, AudioSyncJobState::Completed);
+
+    let jobs = engine.list_sync_jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].job_id, job.job_id);
+    assert!(!engine.status().await.active);
 }

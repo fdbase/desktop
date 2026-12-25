@@ -249,6 +249,7 @@ async fn rust_generated_capabilities_and_error_codes_match_golden_contract() {
                 models: vec!["qwen2.5-coder:7b".into()],
                 model_details: None,
             }],
+            local_asr: None,
         })
         .await;
 

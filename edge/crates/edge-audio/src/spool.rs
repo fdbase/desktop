@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::capture::CaptureMode;
+use crate::capture::{CaptureMode, ChannelLayout};
 use crate::{AudioError, AudioResult};
 
 pub const DEFAULT_AUDIO_SPOOL_MAX_BYTES: u64 = 150 * 1024 * 1024; // 150 MiB per recording
@@ -28,6 +28,8 @@ pub struct SpooledAudioEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub capture_mode: CaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<ChannelLayout>,
     pub created_at: String,
 }
 
@@ -130,6 +132,18 @@ impl MeetingAudioSpool {
     }
 
     pub fn save_bytes(&self, params: SaveSpooledAudioParams<'_>) -> AudioResult<SpooledAudioEntry> {
+        let inferred_layout = match params.capture_mode {
+            CaptureMode::Mic => ChannelLayout::Mono,
+            CaptureMode::SystemAndMic => ChannelLayout::DualTrackLr,
+        };
+        self.save_bytes_with_layout(params, Some(inferred_layout))
+    }
+
+    pub fn save_bytes_with_layout(
+        &self,
+        params: SaveSpooledAudioParams<'_>,
+        channel_layout: Option<ChannelLayout>,
+    ) -> AudioResult<SpooledAudioEntry> {
         let SaveSpooledAudioParams {
             server_id,
             title,
@@ -179,6 +193,7 @@ impl MeetingAudioSpool {
             size_bytes: bytes.len() as u64,
             duration_ms,
             capture_mode,
+            channel_layout,
             created_at: Utc::now().to_rfc3339(),
         };
 

@@ -32,9 +32,17 @@ use crate::task_executor::{
 };
 
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 800;
-pub const DEFAULT_MAX_WATCH_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
+pub const DEFAULT_MAX_WATCH_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB (general docs)
+/// Relaxed single-file ceiling for dedicated USB recorder / audio import watch folders,
+/// backed by O(1)-RAM streaming BLAKE3/FastCDC and 5 MiB resumable multipart uploads.
+pub const DEFAULT_MAX_AUDIO_WATCH_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_CONFIGURED_WATCH_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard ceiling
 pub const DEFAULT_UPLOAD_PART_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
+
+/// Audio file extensions accepted when a watch folder is configured in `audio_import` mode.
+pub const AUDIO_IMPORT_EXTENSIONS: &[&str] =
+    &["wav", "flac", "ogg", "opus", "mp3", "m4a", "aac", "webm"];
 
 // FastCDC chunking parameters (16 KiB min / 64 KiB avg / 256 KiB max)
 const CDC_MIN_SIZE: u32 = 16 * 1024;
@@ -372,10 +380,38 @@ pub fn detect_mime_type(path: &Path) -> &'static str {
         b"webp" => "image/webp",
         b"wav" => "audio/wav",
         b"flac" => "audio/flac",
+        b"ogg" => "audio/ogg",
+        b"opus" => "audio/opus",
         b"mp3" => "audio/mpeg",
+        b"m4a" => "audio/mp4",
+        b"aac" => "audio/aac",
+        b"webm" => "audio/webm",
         b"zip" => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// Returns true iff `path` has a supported recording extension for USB audio import folders.
+pub fn is_supported_audio_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    AUDIO_IMPORT_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+/// Synchronization mode for a watched local folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchFolderSyncMode {
+    /// Sync all non-ignored, non-sensitive files up to `DEFAULT_MAX_WATCH_FILE_BYTES` (50 MiB).
+    #[default]
+    AllFiles,
+    /// Dedicated recording / USB voice-recorder import source: syncs audio files only and
+    /// relaxes the single-file ceiling to `DEFAULT_MAX_AUDIO_WATCH_FILE_BYTES` (2 GiB) via
+    /// streaming 5 MiB multipart uploads while preserving the hardcoded secret blacklist.
+    AudioImport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +423,10 @@ pub struct WatchFolderConfig {
     pub space_slug: String,
     #[serde(default)]
     pub remote_prefix: String,
+    #[serde(default)]
+    pub sync_mode: WatchFolderSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub created_at: String,
@@ -404,7 +444,20 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl WatchFolderConfig {
+    /// Returns the effective per-file byte limit for this watch folder.
+    pub fn effective_max_file_bytes(&self, default_general_limit: u64) -> u64 {
+        if let Some(custom) = self.max_file_bytes {
+            return custom.clamp(1024, MAX_CONFIGURED_WATCH_FILE_BYTES);
+        }
+        match self.sync_mode {
+            WatchFolderSyncMode::AllFiles => default_general_limit,
+            WatchFolderSyncMode::AudioImport => DEFAULT_MAX_AUDIO_WATCH_FILE_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddWatchFolderInput {
     pub server_id: String,
@@ -413,6 +466,10 @@ pub struct AddWatchFolderInput {
     #[serde(default)]
     pub remote_prefix: String,
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub sync_mode: WatchFolderSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -852,6 +909,15 @@ impl WatchFolderManager {
         uploader: Arc<dyn WatchUploader>,
         debounce: Duration,
     ) -> EdgeResult<Arc<Self>> {
+        Self::open_with_options(data_dir, uploader, debounce, DEFAULT_MAX_WATCH_FILE_BYTES)
+    }
+
+    pub fn open_with_options(
+        data_dir: impl AsRef<Path>,
+        uploader: Arc<dyn WatchUploader>,
+        debounce: Duration,
+        max_file_bytes: u64,
+    ) -> EdgeResult<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         ensure_private_dir(&data_dir)?;
         let config_path = data_dir.join("watch-folders.json");
@@ -868,7 +934,7 @@ impl WatchFolderManager {
             config_path,
             uploader,
             debounce: debounce.max(Duration::from_millis(20)),
-            max_file_bytes: DEFAULT_MAX_WATCH_FILE_BYTES,
+            max_file_bytes: max_file_bytes.clamp(1024, MAX_CONFIGURED_WATCH_FILE_BYTES),
             configs: RwLock::new(loaded),
             watchers: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
@@ -924,6 +990,10 @@ impl WatchFolderManager {
             local_dir: canonical_dir.to_string_lossy().to_string(),
             space_slug,
             remote_prefix,
+            sync_mode: input.sync_mode,
+            max_file_bytes: input
+                .max_file_bytes
+                .map(|b| b.clamp(1024, MAX_CONFIGURED_WATCH_FILE_BYTES)),
             enabled: input.enabled.unwrap_or(true),
             created_at: Utc::now().to_rfc3339(),
             last_synced_at: None,
@@ -1104,7 +1174,8 @@ impl WatchFolderManager {
         // load to Tokio's blocking pool so async worker threads are never starved.
         let local_dir_for_walk = cfg.local_dir.clone();
         let manifest_path = self.manifest_path(&cfg.id);
-        let max_file_bytes = self.max_file_bytes;
+        let sync_mode = cfg.sync_mode;
+        let max_file_bytes = cfg.effective_max_file_bytes(self.max_file_bytes);
         let (mut manifest, candidates, mut skipped, fast_path_skips) =
             tokio::task::spawn_blocking(move || -> EdgeResult<_> {
                 let real_root = fs::canonicalize(&local_dir_for_walk)?;
@@ -1136,6 +1207,12 @@ impl WatchFolderManager {
                         continue;
                     };
                     if should_hard_ignore_rel_path(rel) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if sync_mode == WatchFolderSyncMode::AudioImport
+                        && !is_supported_audio_file(entry.path())
+                    {
                         skipped += 1;
                         continue;
                     }
@@ -1203,9 +1280,8 @@ impl WatchFolderManager {
         let mut manifest_dirty = false;
 
         for (rel_posix, real_file, stat_key) in candidates {
-            // Streaming BLAKE3 + FastCDC via O_NOFOLLOW bounded reader (512 KiB buffer + max_file_bytes cap).
-            let fp = match fingerprint_file_streaming_bounded(&real_file, self.max_file_bytes).await
-            {
+            // Streaming BLAKE3 + FastCDC via O_NOFOLLOW bounded reader (512 KiB buffer + effective max_file_bytes cap).
+            let fp = match fingerprint_file_streaming_bounded(&real_file, max_file_bytes).await {
                 Ok(fp) => {
                     bytes_hashed += fp.size_bytes;
                     fp
@@ -1478,6 +1554,7 @@ mod tests {
                 space_slug: "team-kb".to_string(),
                 remote_prefix: "synced".to_string(),
                 enabled: Some(false),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1558,6 +1635,7 @@ mod tests {
                 space_slug: "perf-kb".to_string(),
                 remote_prefix: String::new(),
                 enabled: Some(false),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1697,9 +1775,86 @@ mod tests {
             detect_mime_type(Path::new("no_extension")),
             "application/octet-stream"
         );
+        assert_eq!(detect_mime_type(Path::new("clip.OGG")), "audio/ogg");
+        assert_eq!(detect_mime_type(Path::new("clip.OPUS")), "audio/opus");
+        assert_eq!(detect_mime_type(Path::new("memo.M4A")), "audio/mp4");
         assert_eq!(
             detect_mime_type(Path::new("weird.superlongext123")),
             "application/octet-stream"
         );
+    }
+
+    #[tokio::test]
+    async fn audio_import_watch_folder_relaxes_50mib_cap_filters_audio_and_dedups() {
+        let data_dir = tempdir().unwrap();
+        let usb_dir = tempdir().unwrap();
+
+        // Populate a simulated USB voice recorder volume: large audio file, ogg clip, non-audio readme, secret .env
+        let large_wav = vec![0x42u8; 256 * 1024]; // 256 KiB (exceeds general 4 KiB test cap below)
+        fs::write(usb_dir.path().join("REC_20261225.WAV"), &large_wav).unwrap();
+        fs::write(usb_dir.path().join("standup.ogg"), b"OggSfakeopus").unwrap();
+        fs::write(usb_dir.path().join("README.txt"), "vendor manual").unwrap();
+        fs::write(usb_dir.path().join(".env"), "SECRET=never").unwrap();
+
+        let uploader = Arc::new(RecordingUploader {
+            uploads: Mutex::new(Vec::new()),
+        });
+        // Configure a tight 4 KiB general cap to verify AudioImport relaxes it to 2 GiB automatically
+        let mgr = WatchFolderManager::open_with_options(
+            data_dir.path(),
+            uploader.clone(),
+            Duration::from_millis(50),
+            4 * 1024,
+        )
+        .unwrap();
+
+        let audio_folder = mgr
+            .add(AddWatchFolderInput {
+                server_id: "srv-usb".into(),
+                local_dir: usb_dir.path().to_string_lossy().into(),
+                space_slug: "personal-demo".into(),
+                remote_prefix: ".meetings/usb-import".into(),
+                enabled: Some(false),
+                sync_mode: WatchFolderSyncMode::AudioImport,
+                max_file_bytes: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(audio_folder.sync_mode, WatchFolderSyncMode::AudioImport);
+        assert_eq!(
+            audio_folder.effective_max_file_bytes(DEFAULT_MAX_WATCH_FILE_BYTES),
+            DEFAULT_MAX_AUDIO_WATCH_FILE_BYTES
+        );
+        assert!(
+            audio_folder.effective_max_file_bytes(DEFAULT_MAX_WATCH_FILE_BYTES)
+                > DEFAULT_MAX_WATCH_FILE_BYTES
+        );
+
+        let r1 = mgr.sync_folder(&audio_folder.id).await.unwrap();
+        assert!(r1.ok);
+        assert_eq!(
+            r1.uploaded, 2,
+            "must upload only audio files (.WAV and .ogg) even above general cap"
+        );
+        {
+            let ups = uploader.uploads.lock().await;
+            let paths: Vec<&str> = ups.iter().map(|u| u.rel_path.as_str()).collect();
+            assert!(paths.contains(&".meetings/usb-import/REC_20261225.WAV"));
+            assert!(paths.contains(&".meetings/usb-import/standup.ogg"));
+            assert!(!paths.iter().any(|p| p.contains("README.txt")));
+            assert!(!paths.iter().any(|p| p.contains(".env")));
+            let wav_up = ups
+                .iter()
+                .find(|u| u.rel_path.ends_with("REC_20261225.WAV"))
+                .unwrap();
+            assert_eq!(wav_up.mime_type, "audio/wav");
+            assert_eq!(wav_up.fingerprint.size_bytes, large_wav.len() as u64);
+        }
+
+        // Second sync on identical USB recorder files -> 0 uploads (BLAKE3 + stat fast-path dedup)
+        let r2 = mgr.sync_folder(&audio_folder.id).await.unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.uploaded, 0);
     }
 }
