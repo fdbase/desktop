@@ -28,8 +28,8 @@ ADDITIONAL CONDITIONS (ENGLISH)
 
 2. Logo, Branding, and Copyright Notice Protection
    When using the official user interfaces of FDBase (including the Web
-   frontend under `web/` or its container image, `fdbase/desktop`, and
-   `fdbase/mobile`), You may NOT remove, hide, obscure, or alter the "FDBase"
+   frontend under `web/` or its container image, `fdbase/desktop`,
+   `fdbase/ios`, and `fdbase/android`), You may NOT remove, hide, obscure, or alter the "FDBase"
    name, logo, "Powered by FDBase" attribution, or copyright notices displayed
    on sign-in screens, footers, about dialogs, or management consoles, unless
    You have obtained a written commercial white-label license from Licensor.
@@ -103,7 +103,7 @@ enterprise support), see COMMERCIAL_LICENSE.md or contact: business@fdbase.com
 
 2. 品牌标识与版权声明保护（反去标与白标限制）
    在使用 FDBase 官方用户界面（包括但不限于 `web/` 目录前端源码及对应容器镜像、
-   `fdbase/desktop` 桌面客户端与 `fdbase/mobile` 移动客户端）时，未经许可方书面
+   `fdbase/desktop` 桌面客户端、`fdbase/ios` iOS 客户端与 `fdbase/android` Android 客户端）时，未经许可方书面
    商业白标授权，您不得移除、隐藏、遮挡、弱化或修改登录页、页脚、关于弹窗或管理
    控制台中的 “FDBase” 名称、Logo、“Powered by FDBase” 标识及版权声明。
 
