@@ -218,6 +218,8 @@ export function createPrefsController(deps) {
 
   async function jumpToPrefSection(tab, sectionId) {
     clearPrefsSearch();
+    const input = document.getElementById("prefs-search-input");
+    if (input && typeof input.blur === "function") input.blur();
     await switchPrefTab(tab);
     const panel = document.getElementById(`prefs-panel-${tab}`);
     const target = panel ? panel.querySelector(`.pref-section[data-pref-section="${sectionId}"]`) : null;
@@ -265,6 +267,7 @@ export function createPrefsController(deps) {
         e.preventDefault();
         e.stopPropagation();
         clearPrefsSearch();
+        input.blur();
       }
     });
     if (clearBtn) {

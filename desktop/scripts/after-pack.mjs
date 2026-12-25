@@ -37,7 +37,7 @@ export default async function afterPack(context) {
     context.packager.platformSpecificBuildOptions?.identity ||
     "";
 
-  if (identity) {
+  if (identity && identity !== "-") {
     // Inside-Out Step 1: Sign the leaf Rust helper binary with its minimal entitlements
     // BEFORE electron-builder / @electron/osx-sign signs the outer .app bundle.
     execFileSync(
@@ -59,8 +59,8 @@ export default async function afterPack(context) {
     return;
   }
 
-  // Unsigned local/CI build: apply ad-hoc signature to helper so Apple Silicon runs it cleanly.
-  if (!process.env.CSC_LINK) {
+  // Unsigned / ad-hoc local build: apply ad-hoc signature to helper so Apple Silicon runs it cleanly.
+  if (!process.env.CSC_LINK || identity === "-") {
     try {
       execFileSync(
         "codesign",

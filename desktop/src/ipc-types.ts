@@ -124,7 +124,8 @@ export interface ChromeStateIPC {
   readonly activeSlots: number; readonly themeSource: ThemeSourcePreference; readonly shouldUseDarkColors: boolean; readonly locale: string; readonly platform: string;
 }
 export interface ShellRouteEventIPC { readonly path: ShellRoutePath; readonly tab?: string; readonly toggle?: boolean; }
-export interface PendingPairState { readonly origin: string; readonly code?: string; readonly fingerprint?: string; readonly receivedAt: string; }
+export interface PendingPairPreview { readonly orgName?: string; readonly username?: string; readonly displayName?: string; readonly origin?: string; readonly expiresAt?: string; }
+export interface PendingPairState { readonly origin: string; readonly code?: string; readonly fingerprint?: string; readonly receivedAt: string; readonly preview?: PendingPairPreview; readonly previewError?: DesktopErrorCode; }
 export interface OfflineShellState { readonly serverId: string | null; readonly serverName: string; readonly serverUrl: string; readonly errorCode?: number; readonly errorDescription?: string; readonly failedAt: string; }
 export interface NotifyNativeInput { readonly title: string; readonly body: string; readonly routePath?: string; readonly tag?: string; readonly force?: boolean; }
 export interface QuickCaptureContextIPC { readonly serverName: string; readonly serverOrigin: string; readonly themeSource: ThemeSourcePreference; readonly shouldUseDarkColors: boolean; readonly locale: string; readonly hasClipboardText: boolean; readonly hasClipboardImage: boolean; }

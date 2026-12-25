@@ -1048,3 +1048,130 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
+
+test("Issue #11 E2E regressions: ADD_SERVER with setActive activates server view, and fdb://pair previews & redeems pair_code", async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-e2e-reg-"));
+  const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+  const loadedUrls: string[] = [];
+  const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
+  let readyResolve!: () => void;
+  let nextWcId = 700;
+
+  try {
+    const fakeFetch = async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined });
+      if (url.endsWith("/api/v1/auth/pair-codes/preview")) {
+        return new Response(
+          JSON.stringify({ org_name: "E2E Org", username: "alice", display_name: "Alice", origin: "http://127.0.0.1:18080", expires_at: "2099-01-01T00:00:00Z" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/pair-codes/redeem")) {
+        return new Response(
+          JSON.stringify({ desktop_token: "fdb_dt_paired_tok_123" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/web-ticket")) {
+        return new Response(JSON.stringify({ ticket: "wt_pair_123" }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/api/v1/auth/web-ticket/exchange")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const mockRuntime: ElectronRuntimeLike = {
+      app: {
+        requestSingleInstanceLock: () => true,
+        setAsDefaultProtocolClient: () => true,
+        whenReady: () => new Promise<void>((r) => { readyResolve = r; }),
+        getPath: () => userDataDir,
+        getVersion: () => "0.3.0",
+        getLocale: () => "zh-CN",
+        setName: () => {},
+        quit: () => {},
+        on: () => {},
+      },
+      BrowserWindow: class {} as never,
+      BaseWindow: class {
+        readonly contentView = { addChildView() {}, removeChildView() {} };
+        getContentBounds() { return { x: 0, y: 0, width: 1360, height: 860 }; }
+        show() {} hide() {} focus() {} restore() {} isMinimized() { return false; } isDestroyed() { return false; }
+        setTitle() {} setBackgroundColor() {} on() { return this; }
+      } as never,
+      WebContentsView: class {
+        readonly webContents = {
+          id: ++nextWcId,
+          loadURL: async (u: string) => { loadedUrls.push(u); },
+          getURL: () => loadedUrls[loadedUrls.length - 1] ?? `${SHELL_APP_ORIGIN}/`,
+          send: () => {},
+          setWindowOpenHandler: () => {},
+          on: () => {},
+          isDestroyed: () => false,
+          close: () => {},
+        };
+        setBounds() {}
+      } as never,
+      session: {
+        fromPartition: () => ({
+          fetch: fakeFetch as never,
+          setCertificateVerifyProc: () => {},
+          setPermissionRequestHandler: () => {},
+          setPermissionCheckHandler: () => {},
+          protocol: { handle: () => {} },
+        }),
+      },
+      Menu: { buildFromTemplate: (items) => ({ items }) },
+      Tray: class { setToolTip() {} setContextMenu() {} on() { return this; } destroy() {} } as never,
+      nativeImage: { createEmpty: () => ({ isEmpty: () => true }) },
+      nativeTheme: { shouldUseDarkColors: false },
+      shell: { openExternal: async () => {} },
+      ipcMain: { handle: (ch, fn) => { handlers.set(ch, fn); } },
+    };
+
+    const app = new FDBaseDesktopApp(mockRuntime, {
+      userDataDir,
+      disableEdgeSidecar: true,
+      fetchFn: fakeFetch as never,
+      autoUpdater: { quitAndInstall: () => {} },
+    });
+    app.start();
+    readyResolve();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const shellEv: IpcMainInvokeEventLike = { senderFrame: { url: `${SHELL_APP_ORIGIN}/` } };
+
+    // 1. ADD_SERVER with setActive: true MUST activate the new server view immediately (never leave user stuck on ritual!)
+    const added = (await handlers.get(SHELL_IPC_CHANNELS.ADD_SERVER)!(shellEv, {
+      name: "Local",
+      url: "http://127.0.0.1:18080",
+      setActive: true,
+    })) as { id: string; url: string };
+    assert.equal(added.url, "http://127.0.0.1:18080");
+    assert.ok(loadedUrls.includes("http://127.0.0.1:18080"), "ADD_SERVER(setActive:true) must activate and load server view");
+    assert.ok(app.getActiveServerViewIds().includes(added.id));
+
+    // 2. fdb://pair deep link MUST preview org/user/expiry metadata and redeem pair_code on confirmation
+    await app.handleDeepLink("fdb://pair?origin=http%3A%2F%2F127.0.0.1%3A18080&code=PAIR_LIVE_99");
+    const pending = handlers.get(SHELL_IPC_CHANNELS.GET_PENDING_PAIR)!(shellEv) as {
+      origin: string;
+      code?: string;
+      preview?: { orgName?: string; username?: string; displayName?: string; expiresAt?: string };
+    };
+    assert.equal(pending.origin, "http://127.0.0.1:18080");
+    assert.equal(pending.preview?.orgName, "E2E Org");
+    assert.equal(pending.preview?.username, "alice");
+    assert.equal(pending.preview?.expiresAt, "2099-01-01T00:00:00Z");
+
+    await handlers.get(SHELL_IPC_CHANNELS.CONFIRM_PAIR)!(shellEv);
+    assert.equal(handlers.get(SHELL_IPC_CHANNELS.GET_PENDING_PAIR)!(shellEv), null);
+    assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/v1/auth/pair-codes/preview")), "handleDeepLink must call /pair-codes/preview");
+    assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/v1/auth/pair-codes/redeem")), "CONFIRM_PAIR must call /pair-codes/redeem");
+    assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/v1/auth/web-ticket/exchange")), "CONFIRM_PAIR must exchange desktop_token for web session");
+
+    await app.quitCleanly();
+  } finally {
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

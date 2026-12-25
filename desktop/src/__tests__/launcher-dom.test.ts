@@ -952,11 +952,13 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     assert.equal(searchInput.value, "", "Esc must clear active search query first");
     assert.equal(prefsNav.classList.contains("hidden"), false, "Clearing search must restore nav");
 
-    // Search again and press Enter to jump to General > Appearance
+    // Search again and press Enter to jump to General > Appearance (blurs sidebar search input cleanly)
+    searchInput.focus();
     searchInput.value = "theme";
     searchInput.dispatchEvent({ type: "input" });
     searchInput.dispatchEvent({ type: "keydown", key: "Enter" });
     await waitUntil(() => !generalPanel.classList.contains("hidden") && generalPanel.querySelectorAll(".theme-card").length === 3);
+    assert.notEqual(doc.activeElement, searchInput, "Jumping from search result must blur #prefs-search-input to avoid stale sidebar focus ring");
 
     // 3. Visual Theme Preview Cards: 3 radio cards with scoped data-theme="light"/"dark" & click applies dark theme
     const themeCards = generalPanel.querySelectorAll(".theme-card");
