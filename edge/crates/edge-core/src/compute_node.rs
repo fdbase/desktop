@@ -31,9 +31,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::discovery::{
-    DiscoveredCliAgent, DiscoveredLocalModelServer, LocalIntelligenceDiscoveryResult,
-    get_cli_agent_spec, get_local_model_server_spec, is_forbidden_env_key,
-    resolve_local_model_base_url,
+    DiscoveredCliAgent, DiscoveredLocalModelServer, LOCAL_ASR_ENGINE_ID,
+    LocalIntelligenceDiscoveryResult, get_cli_agent_spec, get_local_model_server_spec,
+    is_forbidden_env_key, resolve_local_model_base_url,
 };
 use crate::error::{EdgeError, EdgeResult};
 use crate::harness::start_harness_session;
@@ -102,6 +102,7 @@ pub const METHOD_RUN_EVENT: &str = "run.event";
 pub const METHOD_RUN_CANCEL: &str = "run.cancel";
 pub const METHOD_RUN_PERMISSION_REQUEST: &str = "run.permission_request";
 pub const METHOD_LOCAL_LLM_PROXY: &str = "local_llm.proxy";
+pub const METHOD_LOCAL_ASR_TRANSCRIBE: &str = "local_asr.transcribe";
 
 const ALLOWED_LOCAL_LLM_PROXY_PATHS: &[&str] = &[
     "/api/tags",
@@ -114,6 +115,25 @@ const ALLOWED_LOCAL_LLM_PROXY_PATHS: &[&str] = &[
     "/v1/completions",
     "/v1/responses",
     "/v1/embeddings",
+];
+
+/// Allowlisted loopback HTTP paths for `ext-local-asr` (zero-copy scoped-ticket / attachment ref).
+pub const ALLOWED_LOCAL_ASR_PROXY_PATHS: &[&str] = &[
+    "/health",
+    "/healthz",
+    "/v1/models",
+    "/v1/asr/transcribe",
+    "/v1/asr/reprocess",
+    "/v1/asr/extract_voiceprint",
+    "/v1/asr/evolve_diff",
+    "/v1/audio/transcriptions",
+];
+
+const ALLOWED_LOCAL_ASR_ACTIONS: &[(&str, &str)] = &[
+    ("transcribe", "/v1/asr/transcribe"),
+    ("reprocess", "/v1/asr/reprocess"),
+    ("extract_voiceprint", "/v1/asr/extract_voiceprint"),
+    ("evolve_diff", "/v1/asr/evolve_diff"),
 ];
 
 const FORBIDDEN_DISPATCH_ENV_KEYS: &[&str] = &[
@@ -416,6 +436,60 @@ pub struct LocalLlmProxyResponse {
     pub body: serde_json::Value,
 }
 
+/// Out-of-band attachment reference passed over Reverse WS to avoid stuffing raw audio bytes
+/// into `MAX_WS_FRAME_BYTES` (4 MiB) JSON-RPC frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAsrAttachmentRef {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Inbound JSON-RPC request payload for `local_asr.transcribe` compute offload.
+/// Strictly requires either a short-lived `audio_ticket_url` (`/api/v1/ext/vfs-stream/<ticket>`)
+/// or an `attachment_ref` (`fdb://` / `ticket://`) instead of inline base64 audio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAsrTranscribeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default = "default_local_asr_engine")]
+    pub engine: String,
+    #[serde(default = "default_asr_action")]
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_ticket_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_ref: Option<LocalAsrAttachmentRef>,
+    #[serde(default = "default_channel_layout")]
+    pub channel_layout: String,
+    #[serde(default)]
+    pub hotwords: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speakers_hint: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_local_asr_engine() -> String {
+    LOCAL_ASR_ENGINE_ID.to_string()
+}
+
+fn default_asr_action() -> String {
+    "transcribe".to_string()
+}
+
+fn default_channel_layout() -> String {
+    "mono".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsRunEventParams {
     pub run_id: String,
@@ -689,7 +763,12 @@ pub fn validate_local_llm_proxy_params(
             message: format!("unknown local model engine '{}'", req.engine),
         }
     })?;
-    if !ALLOWED_LOCAL_LLM_PROXY_PATHS.contains(&req.path.trim()) {
+    let path_allowed = if spec.engine == LOCAL_ASR_ENGINE_ID {
+        ALLOWED_LOCAL_ASR_PROXY_PATHS.contains(&req.path.trim())
+    } else {
+        ALLOWED_LOCAL_LLM_PROXY_PATHS.contains(&req.path.trim())
+    };
+    if !path_allowed {
         return Err(EdgeError::ComputeNodeRpc {
             rpc_code: -32012,
             error_code: "SSRF_BLOCKED",
@@ -698,6 +777,173 @@ pub fn validate_local_llm_proxy_params(
     }
     let base_url = resolve_local_model_base_url(spec);
     let target = format!("{base_url}{}", req.path.trim());
+    let validated = assert_loopback_url(&target).map_err(|e| EdgeError::ComputeNodeRpc {
+        rpc_code: -32012,
+        error_code: "SSRF_BLOCKED",
+        message: e.to_string(),
+    })?;
+    Ok((req, validated.to_string()))
+}
+
+/// Validates `local_asr.transcribe` params: enforces `local_model_bridge` gating, allowlisted
+/// loopback `ext-local-asr` engine, rejects inline raw/base64 audio payloads (enforcing
+/// `audio_ticket_url` or `attachment_ref` so audio never hits `MAX_WS_FRAME_BYTES = 4 MiB`),
+/// and validates same-origin `/api/v1/ext/vfs-stream/` scoped-ticket URLs against SSRF.
+pub fn validate_local_asr_transcribe_params(
+    raw: &serde_json::Value,
+    caps: LocalCapabilities,
+    expected_server_origin: Option<&str>,
+) -> EdgeResult<(LocalAsrTranscribeRequest, String)> {
+    if !caps.local_model_bridge {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32010,
+            error_code: "TOOL_GROUP_DISABLED",
+            message:
+                "local_asr.transcribe rejected: localCapabilities.localModelBridge is disabled"
+                    .to_string(),
+        });
+    }
+    let obj = raw.as_object().ok_or_else(|| EdgeError::ComputeNodeRpc {
+        rpc_code: -32602,
+        error_code: "INVALID_PARAMS",
+        message: "local_asr.transcribe params must be an object".to_string(),
+    })?;
+    for forbidden_url_key in ["url", "base_url", "endpoint_url"] {
+        if obj.contains_key(forbidden_url_key) {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message: "arbitrary URLs are forbidden on local_asr.transcribe".to_string(),
+            });
+        }
+    }
+    for forbidden_inline in ["audio_base64", "audio_bytes", "pcm_base64", "audio_data"] {
+        if obj.get(forbidden_inline).is_some_and(|v| !v.is_null()) {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "INLINE_AUDIO_FORBIDDEN",
+                message: format!(
+                    "inline audio field '{forbidden_inline}' is forbidden over Reverse WS; pass audio_ticket_url or attachment_ref"
+                ),
+            });
+        }
+    }
+
+    let req =
+        LocalAsrTranscribeRequest::deserialize(raw).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid local_asr.transcribe params: {e}"),
+        })?;
+
+    if req.engine.trim() != LOCAL_ASR_ENGINE_ID {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32011,
+            error_code: "INVALID_ENGINE",
+            message: format!("ASR engine '{}' is not allowlisted", req.engine),
+        });
+    }
+    let action_path = ALLOWED_LOCAL_ASR_ACTIONS
+        .iter()
+        .find(|(name, _)| *name == req.action.trim())
+        .map(|(_, path)| *path)
+        .ok_or_else(|| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("unsupported local_asr action '{}'", req.action),
+        })?;
+    if !matches!(req.channel_layout.trim(), "mono" | "dual_track_lr") {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!(
+                "invalid channel_layout '{}' (expected 'mono' or 'dual_track_lr')",
+                req.channel_layout
+            ),
+        });
+    }
+    if req.hotwords.len() > 64 {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: "hotwords list exceeds maximum of 64 entries".to_string(),
+        });
+    }
+
+    if let Some(ref ticket_url) = req.audio_ticket_url {
+        let parsed = Url::parse(ticket_url.trim()).map_err(|e| EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: format!("invalid audio_ticket_url: {e}"),
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message:
+                    "audio_ticket_url must be a clean http(s) URL without embedded credentials"
+                        .to_string(),
+            });
+        }
+        if !parsed.path().starts_with("/api/v1/ext/vfs-stream/") {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message: "audio_ticket_url path must start with /api/v1/ext/vfs-stream/"
+                    .to_string(),
+            });
+        }
+        if let Some(server_origin) = expected_server_origin
+            && let Ok(expected_parsed) = Url::parse(server_origin.trim())
+            && parsed.origin() != expected_parsed.origin()
+        {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message: "audio_ticket_url origin must match the bound FDBase control plane"
+                    .to_string(),
+            });
+        }
+    }
+
+    if let Some(ref att) = req.attachment_ref {
+        let uri = att.uri.trim();
+        if uri.is_empty()
+            || uri.len() > 512
+            || uri.contains("..")
+            || uri.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !(uri.starts_with("fdb://") || uri.starts_with("ticket://"))
+        {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32602,
+                error_code: "INVALID_PARAMS",
+                message: "attachment_ref.uri must be a valid fdb:// or ticket:// reference"
+                    .to_string(),
+            });
+        }
+    }
+
+    let requires_audio_ref = matches!(req.action.trim(), "transcribe" | "extract_voiceprint");
+    if requires_audio_ref && req.audio_ticket_url.is_none() && req.attachment_ref.is_none() {
+        return Err(EdgeError::ComputeNodeRpc {
+            rpc_code: -32602,
+            error_code: "INVALID_PARAMS",
+            message: "local_asr.transcribe requires audio_ticket_url or attachment_ref".to_string(),
+        });
+    }
+
+    let spec = get_local_model_server_spec(LOCAL_ASR_ENGINE_ID).ok_or_else(|| {
+        EdgeError::ComputeNodeRpc {
+            rpc_code: -32011,
+            error_code: "INVALID_ENGINE",
+            message: "ext-local-asr server spec not registered".to_string(),
+        }
+    })?;
+    let base_url = resolve_local_model_base_url(spec);
+    let target = format!("{base_url}{action_path}");
     let validated = assert_loopback_url(&target).map_err(|e| EdgeError::ComputeNodeRpc {
         rpc_code: -32012,
         error_code: "SSRF_BLOCKED",
@@ -1196,35 +1442,41 @@ impl ComputeNodeClient {
             (allowed_roots_count as u64).into(),
         );
 
-        let cap_map = build_capabilities_map(caps);
+        let mut cap_map = build_capabilities_map(caps);
 
-        let (installed_agents, local_models) = if caps.local_cli_agents || caps.local_model_bridge {
-            let discovery = self.last_discovery.read().await;
-            let agents = if caps.local_cli_agents {
-                discovery.as_ref().map(|d| {
-                    d.installed_agents
-                        .iter()
-                        .map(HeartbeatInstalledAgent::from)
-                        .collect()
-                })
+        let (installed_agents, local_models, local_asr_ready) =
+            if caps.local_cli_agents || caps.local_model_bridge {
+                let discovery = self.last_discovery.read().await;
+                let agents = if caps.local_cli_agents {
+                    discovery.as_ref().map(|d| {
+                        d.installed_agents
+                            .iter()
+                            .map(HeartbeatInstalledAgent::from)
+                            .collect()
+                    })
+                } else {
+                    None
+                };
+                let models = if caps.local_model_bridge {
+                    discovery.as_ref().map(|d| {
+                        d.local_models
+                            .iter()
+                            .filter(|m| m.status == "online")
+                            .map(HeartbeatLocalModel::from)
+                            .collect()
+                    })
+                } else {
+                    None
+                };
+                let asr_ready = caps.local_model_bridge
+                    && discovery.as_ref().is_some_and(discovery_has_local_asr);
+                (agents, models, asr_ready)
             } else {
-                None
+                (None, None, false)
             };
-            let models = if caps.local_model_bridge {
-                discovery.as_ref().map(|d| {
-                    d.local_models
-                        .iter()
-                        .filter(|m| m.status == "online")
-                        .map(HeartbeatLocalModel::from)
-                        .collect()
-                })
-            } else {
-                None
-            };
-            (agents, models)
-        } else {
-            (None, None)
-        };
+        if local_asr_ready {
+            append_local_asr_capabilities(&mut cap_map);
+        }
 
         ComputeNodeHeartbeatPayload {
             slug: self.config.slug.clone(),
@@ -1248,34 +1500,42 @@ impl ComputeNodeClient {
         let active_slots = self.active_runs.lock().await.len();
         let allowed_roots_count = self.allowed_roots.read().await.len();
 
-        let (installed_agents, local_models) = if caps.local_cli_agents || caps.local_model_bridge {
-            let discovery = self.last_discovery.read().await;
-            let agents = if caps.local_cli_agents {
-                discovery
-                    .as_ref()
-                    .map(|d| d.installed_agents.clone())
-                    .unwrap_or_default()
+        let (installed_agents, local_models, local_asr_ready) =
+            if caps.local_cli_agents || caps.local_model_bridge {
+                let discovery = self.last_discovery.read().await;
+                let agents = if caps.local_cli_agents {
+                    discovery
+                        .as_ref()
+                        .map(|d| d.installed_agents.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let models = if caps.local_model_bridge {
+                    discovery
+                        .as_ref()
+                        .map(|d| {
+                            d.local_models
+                                .iter()
+                                .filter(|m| m.status == "online")
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let asr_ready = caps.local_model_bridge
+                    && discovery.as_ref().is_some_and(discovery_has_local_asr);
+                (agents, models, asr_ready)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), false)
             };
-            let models = if caps.local_model_bridge {
-                discovery
-                    .as_ref()
-                    .map(|d| {
-                        d.local_models
-                            .iter()
-                            .filter(|m| m.status == "online")
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (agents, models)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+
+        let mut capabilities = build_capabilities_map(caps);
+        if local_asr_ready {
+            append_local_asr_capabilities(&mut capabilities);
+        }
 
         NodeCapabilitiesPayload {
             slug: self.config.slug.clone(),
@@ -1285,7 +1545,7 @@ impl ComputeNodeClient {
             max_slots: self.config.max_slots,
             active_slots,
             local_capabilities: caps,
-            capabilities: build_capabilities_map(caps),
+            capabilities,
             installed_agents,
             local_models,
             allowed_roots_count,
@@ -1521,6 +1781,7 @@ impl ComputeNodeClient {
             METHOD_RUN_DISPATCH => self.handle_run_dispatch(&params).await,
             METHOD_RUN_CANCEL => self.handle_run_cancel(&params).await,
             METHOD_LOCAL_LLM_PROXY => self.handle_local_llm_proxy(&params).await,
+            METHOD_LOCAL_ASR_TRANSCRIBE => self.handle_local_asr_transcribe(&params).await,
             other => Err(EdgeError::ComputeNodeRpc {
                 rpc_code: -32601,
                 error_code: "METHOD_NOT_FOUND",
@@ -1695,6 +1956,68 @@ impl ComputeNodeClient {
                         rpc_code: -32000,
                         error_code: "LOCAL_LLM_ERROR",
                         message: format!("failed reading local LLM body: {msg}"),
+                    }
+                }
+            })?;
+        let body = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        Ok(serde_json::to_value(LocalLlmProxyResponse {
+            status,
+            content_type,
+            body,
+        })?)
+    }
+
+    async fn handle_local_asr_transcribe(
+        &self,
+        params: &serde_json::Value,
+    ) -> EdgeResult<serde_json::Value> {
+        let caps = *self.local_capabilities.read().await;
+        let (req, target_url) =
+            validate_local_asr_transcribe_params(params, caps, Some(&self.config.server_url))?;
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(120_000).clamp(500, 600_000));
+
+        let resp = self
+            .loopback_client
+            .post(&target_url)
+            .timeout(timeout)
+            .header("Accept", "application/json")
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| EdgeError::ComputeNodeRpc {
+                rpc_code: -32000,
+                error_code: "LOCAL_ASR_ERROR",
+                message: format!("local_asr.transcribe request failed: {e}"),
+            })?;
+        if resp.status().is_redirection() {
+            return Err(EdgeError::ComputeNodeRpc {
+                rpc_code: -32012,
+                error_code: "SSRF_BLOCKED",
+                message: "HTTP redirect blocked on local_asr.transcribe".to_string(),
+            });
+        }
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let bytes = read_reqwest_body_bounded(resp, MAX_LOCAL_LLM_PROXY_RESPONSE_BYTES)
+            .await
+            .map_err(|msg| {
+                if msg.contains("ceiling") {
+                    EdgeError::ComputeNodeRpc {
+                        rpc_code: -32018,
+                        error_code: "RESPONSE_TOO_LARGE",
+                        message: "local ASR response exceeded 4 MiB ceiling".to_string(),
+                    }
+                } else {
+                    EdgeError::ComputeNodeRpc {
+                        rpc_code: -32000,
+                        error_code: "LOCAL_ASR_ERROR",
+                        message: format!("failed reading local ASR body: {msg}"),
                     }
                 }
             })?;
@@ -2046,6 +2369,32 @@ pub fn build_capabilities_map(
     cap_map
 }
 
+fn discovery_has_local_asr(discovery: &LocalIntelligenceDiscoveryResult) -> bool {
+    if discovery.local_asr.as_ref().is_some_and(|a| a.available) {
+        return true;
+    }
+    discovery
+        .local_models
+        .iter()
+        .any(|m| m.engine == LOCAL_ASR_ENGINE_ID && m.status == "online")
+}
+
+fn append_local_asr_capabilities(cap_map: &mut serde_json::Map<String, serde_json::Value>) {
+    cap_map.insert("local_asr".into(), true.into());
+    cap_map.insert(
+        "local_asr_methods".into(),
+        serde_json::json!([METHOD_LOCAL_ASR_TRANSCRIBE]),
+    );
+    if let Some(serde_json::Value::Array(tags)) = cap_map.get_mut("tags") {
+        for tag in ["local_asr", METHOD_LOCAL_ASR_TRANSCRIBE] {
+            let val = serde_json::Value::String(tag.to_string());
+            if !tags.contains(&val) {
+                tags.push(val);
+            }
+        }
+    }
+}
+
 pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -> Duration {
     let exp = attempt.saturating_sub(1).min(10);
     let base = initial_ms
@@ -2199,6 +2548,7 @@ mod tests {
                     models: vec!["qwen2.5-coder:7b".into()],
                     model_details: Some(vec![]),
                 }],
+                local_asr: None,
             })
             .await;
 
@@ -2272,5 +2622,177 @@ mod tests {
             "path": "/etc/passwd"
         });
         assert!(validate_local_llm_proxy_params(&bad_path, caps).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_asr_capabilities_declaration_and_scoped_ticket_validation() {
+        let caps = LocalCapabilities {
+            local_cli_agents: false,
+            local_model_bridge: true,
+            local_files: false,
+            browser_automation: false,
+        };
+
+        // 1. Capabilities declare `local_asr` + `local_asr.transcribe` when ext-local-asr is online
+        let cfg =
+            ComputeNodeConfig::default_for_server("https://fdbase.example.com", "desktop_local");
+        let client = ComputeNodeClient::new(cfg, "fdbnode_asr_tok".to_string()).unwrap();
+        client.set_local_capabilities(caps).await;
+        client
+            .set_discovery_snapshot(LocalIntelligenceDiscoveryResult {
+                discovered_at: "2026-12-25T00:00:00Z".into(),
+                installed_agents: vec![],
+                cli_agents: vec![],
+                local_models: vec![DiscoveredLocalModelServer {
+                    engine: LOCAL_ASR_ENGINE_ID.into(),
+                    base_url: "http://127.0.0.1:18095".into(),
+                    probe_url: "http://127.0.0.1:18095/healthz".into(),
+                    protocol: "local_asr".into(),
+                    status: "online".into(),
+                    latency_ms: Some(2),
+                    models: vec!["qwen3-asr-1.7b-8bit".into()],
+                    model_details: None,
+                }],
+                local_asr: None,
+            })
+            .await;
+
+        let cap_payload = client.build_register_capabilities_payload().await;
+        assert_eq!(
+            cap_payload.capabilities.get("local_asr"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            cap_payload.capabilities.get("local_asr_methods"),
+            Some(&serde_json::json!(["local_asr.transcribe"]))
+        );
+        let tags = cap_payload.capabilities["tags"].as_array().unwrap();
+        assert!(tags.contains(&serde_json::json!("local_asr.transcribe")));
+
+        let hb = client.build_heartbeat_payload("online").await;
+        assert_eq!(
+            hb.capabilities.get("local_asr"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 2. Reject inline base64 audio (must use scoped-ticket or attachment_ref to stay under 4 MiB WS cap)
+        let inline_audio = serde_json::json!({
+            "engine": "ext-local-asr",
+            "audio_base64": "UklGRg==",
+            "channel_layout": "dual_track_lr"
+        });
+        assert!(
+            validate_local_asr_transcribe_params(
+                &inline_audio,
+                caps,
+                Some("https://fdbase.example.com")
+            )
+            .is_err()
+        );
+
+        // 3. Reject cross-origin ticket URL (SSRF defense)
+        let cross_origin = serde_json::json!({
+            "engine": "ext-local-asr",
+            "audio_ticket_url": "https://evil.example.net/api/v1/ext/vfs-stream/tkt-1",
+            "channel_layout": "dual_track_lr"
+        });
+        assert!(
+            validate_local_asr_transcribe_params(
+                &cross_origin,
+                caps,
+                Some("https://fdbase.example.com")
+            )
+            .is_err()
+        );
+
+        // 4. Reject arbitrary URL override
+        let url_override = serde_json::json!({
+            "engine": "ext-local-asr",
+            "url": "http://169.254.169.254/latest",
+            "audio_ticket_url": "https://fdbase.example.com/api/v1/ext/vfs-stream/tkt-1"
+        });
+        assert!(
+            validate_local_asr_transcribe_params(
+                &url_override,
+                caps,
+                Some("https://fdbase.example.com")
+            )
+            .is_err()
+        );
+
+        // 5. Accept valid same-origin scoped-ticket URL & dual_track_lr
+        let valid_ticket = serde_json::json!({
+            "engine": "ext-local-asr",
+            "action": "transcribe",
+            "audio_ticket_url": "https://fdbase.example.com/api/v1/ext/vfs-stream/tkt-abc",
+            "channel_layout": "dual_track_lr",
+            "hotwords": ["FDBase", "Ontology"]
+        });
+        let (parsed, target) = validate_local_asr_transcribe_params(
+            &valid_ticket,
+            caps,
+            Some("https://fdbase.example.com"),
+        )
+        .unwrap();
+        assert_eq!(parsed.channel_layout, "dual_track_lr");
+        assert!(target.ends_with("/v1/asr/transcribe"));
+
+        // 6. Accept attachment_ref (fdb://files/...) without inline audio
+        let valid_att = serde_json::json!({
+            "engine": "ext-local-asr",
+            "action": "transcribe",
+            "attachment_ref": {
+                "uri": "fdb://files/11111111-2222-3333-4444-555555555555",
+                "mime_type": "audio/flac",
+                "size_bytes": 18_500_000
+            },
+            "channel_layout": "dual_track_lr"
+        });
+        assert!(
+            validate_local_asr_transcribe_params(
+                &valid_att,
+                caps,
+                Some("https://fdbase.example.com")
+            )
+            .is_ok()
+        );
+
+        // 7. Allowlisted local_llm.proxy path for ext-local-asr & fail-closed when localModelBridge is disabled
+        let asr_proxy_ok = serde_json::json!({
+            "engine": "ext-local-asr",
+            "method": "GET",
+            "path": "/healthz"
+        });
+        assert!(validate_local_llm_proxy_params(&asr_proxy_ok, caps).is_ok());
+
+        let asr_proxy_health = serde_json::json!({
+            "engine": "ext-local-asr",
+            "method": "GET",
+            "path": "/health"
+        });
+        assert!(validate_local_llm_proxy_params(&asr_proxy_health, caps).is_ok());
+
+        let asr_proxy_bad = serde_json::json!({
+            "engine": "ext-local-asr",
+            "method": "GET",
+            "path": "/etc/passwd"
+        });
+        assert!(validate_local_llm_proxy_params(&asr_proxy_bad, caps).is_err());
+
+        client
+            .set_local_capabilities(LocalCapabilities::default())
+            .await;
+        let denied = client
+            .handle_raw_frame(
+                &serde_json::to_string(&NodeRpcFrame::request(
+                    serde_json::json!("asr-2"),
+                    METHOD_LOCAL_ASR_TRANSCRIBE,
+                    valid_ticket,
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.error.unwrap().code, -32010);
     }
 }

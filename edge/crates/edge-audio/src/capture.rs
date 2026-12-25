@@ -244,6 +244,35 @@ pub enum CaptureMode {
     SystemAndMic,
 }
 
+/// Output PCM channel layout for recorded meeting audio.
+/// - `Mono`: single-channel microphone recording (`1ch`, 16 kHz)
+/// - `DualTrackLr`: true 2-channel stereo separation (`L = Mic [local_user]`,
+///   `R = System [remote_participants]`, 16 kHz)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelLayout {
+    Mono,
+    DualTrackLr,
+}
+
+impl ChannelLayout {
+    #[inline]
+    pub const fn channels(self) -> u16 {
+        match self {
+            Self::Mono => 1,
+            Self::DualTrackLr => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mono => "mono",
+            Self::DualTrackLr => "dual_track_lr",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDeviceInfo {
@@ -552,14 +581,27 @@ impl Drop for MicCaptureStream {
     }
 }
 
-/// macOS 14.2+ CoreAudio Process Tap (`CATapDescription` + `AudioHardwareCreateProcessTap`)
-/// via `cidre`, excluding our own process to prevent echo/feedback.
+/// macOS 14.2+ CoreAudio Process Tap (`CATapDescription`, `AudioHardwareCreateProcessTap`,
+/// private `AudioAggregateDevice`, and `AudioDeviceIOProcID`) via `cidre`, excluding our own
+/// process to prevent echo/feedback and streaming system PCM into a lock-free `PcmRingProducer`.
 #[cfg(target_os = "macos")]
 pub mod macos_process_tap {
-    use cidre::core_audio::{Process, TapDesc, TapGuard, TapMuteBehavior};
+    use cidre::cat;
+    use cidre::cf;
+    use cidre::core_audio::hardware::{StartedDevice, sub_tap_keys};
+    use cidre::core_audio::{
+        AggregateDevice, Device, DeviceIoProcId, Process, TapDesc, TapGuard, TapMuteBehavior,
+        aggregate_device_keys as agg_keys, device_start,
+    };
     use cidre::ns;
+    use cidre::os;
 
+    use crate::capture::PcmRingProducer;
     use crate::{AudioError, AudioResult};
+
+    unsafe extern "C-unwind" {
+        fn AudioDeviceDestroyIOProcID(device: Device, proc_id: DeviceIoProcId) -> os::Status;
+    }
 
     /// Creates a macOS 14.2+ global CoreAudio Process Tap excluding the current process's
     /// CoreAudio process object ID (preventing feedback loops).
@@ -594,6 +636,311 @@ pub mod macos_process_tap {
                 "AudioHardwareCreateProcessTap failed (OSStatus {status:?}); check macOS 14.2+ and Audio Capture TCC permission"
             ))
         })
+    }
+
+    struct TapIoContext {
+        producer: PcmRingProducer,
+        is_float: bool,
+        bits_per_channel: u32,
+    }
+
+    /// Non-blocking, allocation-free CoreAudio `AudioDeviceIOProc` callback that reads
+    /// tapped system audio buffers from the private `AggregateDevice` and downmixes into
+    /// mono `f32` samples pushed directly into `PcmRingProducer` (right-channel source).
+    extern "C" fn tap_io_proc(
+        _device: Device,
+        _now: &cat::AudioTimeStamp,
+        input_data: &cat::AudioBufList<1>,
+        _input_time: &cat::AudioTimeStamp,
+        _output_data: &mut cat::AudioBufList<1>,
+        _output_time: &cat::AudioTimeStamp,
+        client_data: Option<&mut TapIoContext>,
+    ) -> os::Status {
+        let Some(ctx) = client_data else {
+            return os::Status::NO_ERR;
+        };
+        let num_bufs = input_data.number_buffers as usize;
+        if num_bufs == 0 {
+            return os::Status::NO_ERR;
+        }
+        // SAFETY: CoreAudio passes a C variable-length `AudioBufferList` whose `mBuffers`
+        // flexible array has `mNumberBuffers` contiguous `AudioBuffer` entries.
+        let bufs = unsafe { std::slice::from_raw_parts(input_data.buffers.as_ptr(), num_bufs) };
+
+        let mut mono_stack = [0.0_f32; 512];
+
+        if num_bufs == 1 {
+            let buf = &bufs[0];
+            if buf.data.is_null() || buf.data_bytes_size == 0 {
+                return os::Status::NO_ERR;
+            }
+            let ch = (buf.number_channels as usize).max(1);
+            if ctx.is_float && ctx.bits_per_channel == 32 {
+                let sample_count = (buf.data_bytes_size as usize) / std::mem::size_of::<f32>();
+                if sample_count == 0 {
+                    return os::Status::NO_ERR;
+                }
+                // SAFETY: `buf.data` is valid for `buf.data_bytes_size` bytes for the duration of IOProc.
+                let samples =
+                    unsafe { std::slice::from_raw_parts(buf.data as *const f32, sample_count) };
+                if ch == 1 {
+                    let _ = ctx.producer.push_f32(samples);
+                } else {
+                    let total_frames = sample_count / ch;
+                    let inv = 1.0_f32 / ch as f32;
+                    let mut frame_off = 0usize;
+                    while frame_off < total_frames {
+                        let batch = (total_frames - frame_off).min(mono_stack.len());
+                        for (dst, f_idx) in mono_stack[..batch]
+                            .iter_mut()
+                            .zip(frame_off..frame_off + batch)
+                        {
+                            let base = f_idx * ch;
+                            let mut sum = 0.0_f32;
+                            for c in 0..ch {
+                                sum += samples[base + c];
+                            }
+                            *dst = sum * inv;
+                        }
+                        let _ = ctx.producer.push_f32(&mono_stack[..batch]);
+                        frame_off += batch;
+                    }
+                }
+            } else if !ctx.is_float && ctx.bits_per_channel == 16 {
+                let sample_count = (buf.data_bytes_size as usize) / std::mem::size_of::<i16>();
+                if sample_count == 0 {
+                    return os::Status::NO_ERR;
+                }
+                // SAFETY: `buf.data` is valid for `buf.data_bytes_size` bytes for the duration of IOProc.
+                let samples =
+                    unsafe { std::slice::from_raw_parts(buf.data as *const i16, sample_count) };
+                let total_frames = sample_count / ch;
+                let inv = 1.0_f32 / (ch as f32 * 32768.0_f32);
+                let mut frame_off = 0usize;
+                while frame_off < total_frames {
+                    let batch = (total_frames - frame_off).min(mono_stack.len());
+                    for (dst, f_idx) in mono_stack[..batch]
+                        .iter_mut()
+                        .zip(frame_off..frame_off + batch)
+                    {
+                        let base = f_idx * ch;
+                        let mut sum = 0.0_f32;
+                        for c in 0..ch {
+                            sum += samples[base + c] as f32;
+                        }
+                        *dst = sum * inv;
+                    }
+                    let _ = ctx.producer.push_f32(&mono_stack[..batch]);
+                    frame_off += batch;
+                }
+            }
+        } else if ctx.is_float && ctx.bits_per_channel == 32 {
+            // Non-interleaved (planar) float32 buffers: average across active channels frame-by-frame.
+            let mut min_frames = usize::MAX;
+            let mut active_bufs = 0usize;
+            for b in bufs {
+                if !b.data.is_null() && b.data_bytes_size >= 4 {
+                    let frames = (b.data_bytes_size as usize) / std::mem::size_of::<f32>();
+                    if frames > 0 {
+                        min_frames = min_frames.min(frames);
+                        active_bufs += 1;
+                    }
+                }
+            }
+            if active_bufs == 0 || min_frames == usize::MAX {
+                return os::Status::NO_ERR;
+            }
+            let inv = 1.0_f32 / active_bufs as f32;
+            let mut frame_off = 0usize;
+            while frame_off < min_frames {
+                let batch = (min_frames - frame_off).min(mono_stack.len());
+                for slot in &mut mono_stack[..batch] {
+                    *slot = 0.0;
+                }
+                for b in bufs {
+                    if b.data.is_null() || b.data_bytes_size < 4 {
+                        continue;
+                    }
+                    let frames = (b.data_bytes_size as usize) / std::mem::size_of::<f32>();
+                    if frames < frame_off + batch {
+                        continue;
+                    }
+                    // SAFETY: `b.data` is valid for at least `frames` f32 samples for this IOProc.
+                    let plane = unsafe { std::slice::from_raw_parts(b.data as *const f32, frames) };
+                    for (dst, &src) in mono_stack[..batch]
+                        .iter_mut()
+                        .zip(&plane[frame_off..frame_off + batch])
+                    {
+                        *dst += src;
+                    }
+                }
+                for slot in &mut mono_stack[..batch] {
+                    *slot *= inv;
+                }
+                let _ = ctx.producer.push_f32(&mono_stack[..batch]);
+                frame_off += batch;
+            }
+        }
+
+        os::Status::NO_ERR
+    }
+
+    /// Live macOS 14.2+ CoreAudio Process Tap capture stream backed by a private
+    /// `AudioAggregateDevice` (`kAudioAggregateDeviceTapListKey` + `kAudioAggregateDeviceIsPrivateKey`)
+    /// and a non-blocking `AudioDeviceIOProcID` streaming mono-downmixed system audio into a
+    /// lock-free `PcmRingProducer`.
+    pub struct MacosSystemTapStream {
+        started: Option<StartedDevice<AggregateDevice>>,
+        proc_id: Option<DeviceIoProcId>,
+        ctx_ptr: *mut TapIoContext,
+        _tap: TapGuard,
+        pub sample_rate: u32,
+        /// Samples pushed into `producer` are already mono-downmixed inside the RT callback (`1`).
+        pub channels: u16,
+    }
+
+    // SAFETY: `MacosSystemTapStream` owns its CoreAudio handles and `TapIoContext` allocation
+    // exclusively; CoreAudio invokes `tap_io_proc` on its own HAL RT thread until `stop()` /
+    // `Drop` synchronously calls `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` before freeing `ctx_ptr`.
+    unsafe impl Send for MacosSystemTapStream {}
+
+    impl MacosSystemTapStream {
+        pub fn start_ringbuf(producer: PcmRingProducer) -> AudioResult<Self> {
+            let tap = create_self_excluding_system_tap(true)?;
+            let tap_uid = tap.uid().map_err(|status| {
+                AudioError::Capture(format!(
+                    "failed reading CoreAudio tap UID (OSStatus {status:?})"
+                ))
+            })?;
+            let tap_asbd = tap.asbd().ok();
+
+            let sub_tap_dict = cf::DictionaryOf::with_keys_values(
+                &[sub_tap_keys::uid(), sub_tap_keys::drift_compensation()],
+                &[
+                    tap_uid.as_type_ref(),
+                    cf::Boolean::value_true().as_type_ref(),
+                ],
+            );
+            let tap_list = cf::ArrayOf::from_slice(&[sub_tap_dict.as_ref()]);
+            let agg_uid = cf::Uuid::new().to_cf_string();
+
+            let agg_desc = cf::DictionaryOf::with_keys_values(
+                &[
+                    agg_keys::name(),
+                    agg_keys::uid(),
+                    agg_keys::is_private(),
+                    agg_keys::is_stacked(),
+                    agg_keys::tap_auto_start(),
+                    agg_keys::tap_list(),
+                ],
+                &[
+                    cf::str!(c"FDBase System Audio Tap").as_type_ref(),
+                    agg_uid.as_type_ref(),
+                    cf::Boolean::value_true().as_type_ref(),
+                    cf::Boolean::value_false().as_type_ref(),
+                    cf::Boolean::value_true().as_type_ref(),
+                    tap_list.as_type_ref(),
+                ],
+            );
+
+            let agg_device = AggregateDevice::with_desc(&agg_desc).map_err(|status| {
+                AudioError::Capture(format!(
+                    "AudioHardwareCreateAggregateDevice failed (OSStatus {status:?})"
+                ))
+            })?;
+
+            let effective_asbd = agg_device.input_asbd().ok().or(tap_asbd);
+            let sample_rate = effective_asbd
+                .as_ref()
+                .map(|a| a.sample_rate.round() as u32)
+                .filter(|&sr| (8_000..=384_000).contains(&sr))
+                .unwrap_or(48_000);
+            let is_float = effective_asbd
+                .as_ref()
+                .map(|a| (a.format_flags.0 & cat::audio::FormatFlags::IS_FLOAT.0) != 0)
+                .unwrap_or(true);
+            let bits_per_channel = effective_asbd
+                .as_ref()
+                .map(|a| a.bits_per_channel)
+                .filter(|&b| b == 16 || b == 32)
+                .unwrap_or(32);
+
+            let ctx_ptr = Box::into_raw(Box::new(TapIoContext {
+                producer,
+                is_float,
+                bits_per_channel,
+            }));
+
+            // SAFETY: `ctx_ptr` stays alive until `AudioDeviceStop` and `AudioDeviceDestroyIOProcID`
+            // complete inside `stop()` / `Drop` (or immediately on error below).
+            let proc_id =
+                match agg_device.create_io_proc_id(tap_io_proc, unsafe { ctx_ptr.as_mut() }) {
+                    Ok(id) => id,
+                    Err(status) => {
+                        // SAFETY: IOProc registration failed, so CoreAudio holds no reference to `ctx_ptr`.
+                        unsafe { drop(Box::from_raw(ctx_ptr)) };
+                        return Err(AudioError::Capture(format!(
+                            "AudioDeviceCreateIOProcID failed (OSStatus {status:?})"
+                        )));
+                    }
+                };
+
+            let raw_dev = Device(agg_device.0);
+            let started = match device_start(agg_device, Some(proc_id)) {
+                Ok(s) => s,
+                Err(status) => {
+                    // Clean up IOProc before freeing `ctx_ptr` (note `agg_device` was already dropped
+                    // inside `device_start` on error, so best-effort destroy proc_id only if valid).
+                    let _ = unsafe { AudioDeviceDestroyIOProcID(raw_dev, proc_id) };
+                    unsafe { drop(Box::from_raw(ctx_ptr)) };
+                    return Err(AudioError::Capture(format!(
+                        "AudioDeviceStart failed for Process Tap aggregate device (OSStatus {status:?})"
+                    )));
+                }
+            };
+
+            Ok(Self {
+                started: Some(started),
+                proc_id: Some(proc_id),
+                ctx_ptr,
+                _tap: tap,
+                sample_rate,
+                channels: 1,
+            })
+        }
+
+        pub fn stop(&mut self) {
+            if let Some(started) = self.started.take() {
+                let device_id = Device(started.as_ref().0);
+                // Synchronously stop IO callbacks before destroying IOProcID and freeing `ctx_ptr`.
+                let agg_device = match started.stop() {
+                    Ok(dev) => Some(dev),
+                    Err(err) => {
+                        tracing::warn!(?err, "AudioDeviceStop returned error for Process Tap");
+                        None
+                    }
+                };
+                if let Some(proc_id) = self.proc_id.take() {
+                    let _ = unsafe { AudioDeviceDestroyIOProcID(device_id, proc_id) };
+                }
+                if !self.ctx_ptr.is_null() {
+                    let ptr = std::mem::replace(&mut self.ctx_ptr, std::ptr::null_mut());
+                    // SAFETY: `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` guarantee no further
+                    // HAL callbacks will invoke `tap_io_proc` with `ptr`. Dropping closes `producer`.
+                    unsafe { drop(Box::from_raw(ptr)) };
+                }
+                drop(agg_device);
+            } else if !self.ctx_ptr.is_null() {
+                let ptr = std::mem::replace(&mut self.ctx_ptr, std::ptr::null_mut());
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
+    }
+
+    impl Drop for MacosSystemTapStream {
+        fn drop(&mut self) {
+            self.stop();
+        }
     }
 }
 

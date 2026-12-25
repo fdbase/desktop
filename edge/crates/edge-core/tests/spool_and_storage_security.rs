@@ -332,6 +332,7 @@ async fn storage_rejects_symlink_attacks_and_enforces_0600_0700_permissions() {
             space_slug: "kb".into(),
             remote_prefix: String::new(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();

@@ -97,14 +97,16 @@ export interface ServerComputeSummaryIPC { readonly serverId: string; readonly b
 export interface DiagnosticsSnapshotIPC { readonly generatedAt: string; readonly appVersion: string; readonly sidecarVersion?: string; readonly recentEvents: readonly { readonly timestamp: string; readonly level: string; readonly category: string; readonly message: string }[]; }
 
 export interface AudioDeviceInfo { readonly id: string; readonly name: string; readonly isDefault: boolean; readonly sampleRate: number; readonly channels: number; readonly kind: "input" | "system_loopback"; }
+export type AudioChannelLayout = "mono" | "dual_track_lr";
 export interface NativeRecordingStartInput { readonly title?: string; readonly spaceSlug?: string; readonly deviceName?: string; readonly captureMode?: AudioCaptureMode; readonly encodeFlac?: boolean; }
-export interface NativeRecordingStatus { readonly active: boolean; readonly sessionId?: string; readonly captureMode?: AudioCaptureMode; readonly wavPath?: string; readonly tccPermissionSuspected: boolean; }
-export interface NativeRecordingStopResult { readonly sessionId: string; readonly wavPath: string; readonly flacPath?: string; readonly durationMs: number; readonly sizeBytes: number; readonly tccPermissionSuspected: boolean; }
+export interface NativeRecordingStatus { readonly active: boolean; readonly sessionId?: string; readonly captureMode?: AudioCaptureMode; readonly channelLayout?: AudioChannelLayout; readonly wavPath?: string; readonly tccPermissionSuspected: boolean; }
+export interface NativeRecordingStopResult { readonly sessionId: string; readonly wavPath: string; readonly flacPath?: string; readonly channelLayout?: AudioChannelLayout; readonly durationMs: number; readonly sizeBytes: number; readonly tccPermissionSuspected: boolean; }
 export interface RecordingLevelFrame { readonly sessionId: string; readonly rmsLinear: number; readonly rmsDbfs: number; readonly peakLinear: number; readonly speechDetected: boolean; readonly consecutiveSilentMs: number; readonly tccPermissionSuspected: boolean; readonly timestampMs: number; }
 export interface SpooledAudioEntry { readonly id: string; readonly serverId: string; readonly title: string; readonly spaceSlug?: string; readonly mimeType: string; readonly filename: string; readonly sizeBytes: number; readonly durationMs?: number; readonly captureMode: AudioCaptureMode; readonly createdAt: string; }
 
-export interface WatchFolderConfig { readonly id: string; readonly serverId: string; readonly spaceSlug: string; readonly localDir: string; readonly remotePrefix?: string; readonly enabled: boolean; readonly syncedCount?: number; }
-export interface AddWatchFolderShellInput { readonly serverId: string; readonly spaceSlug: string; readonly remotePrefix?: string; readonly localDir?: string; readonly enabled?: boolean; }
+export type WatchFolderSyncMode = "all_files" | "audio_import";
+export interface WatchFolderConfig { readonly id: string; readonly serverId: string; readonly spaceSlug: string; readonly localDir: string; readonly remotePrefix?: string; readonly syncMode?: WatchFolderSyncMode; readonly maxFileBytes?: number; readonly enabled: boolean; readonly syncedCount?: number; }
+export interface AddWatchFolderShellInput { readonly serverId: string; readonly spaceSlug: string; readonly remotePrefix?: string; readonly localDir?: string; readonly syncMode?: WatchFolderSyncMode; readonly maxFileBytes?: number; readonly enabled?: boolean; }
 export interface AddWatchFolderShellResult { readonly canceled: boolean; readonly folder?: WatchFolderConfig; readonly folders: readonly WatchFolderConfig[]; }
 export interface WatchFolderSyncResult { readonly folderId: string; readonly ok?: boolean; readonly uploaded: number; readonly skipped: number; readonly failed?: number; readonly errors?: readonly string[]; }
 

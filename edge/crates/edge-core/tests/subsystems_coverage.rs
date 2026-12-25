@@ -136,6 +136,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "kb".into(),
             remote_prefix: "".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .is_err()
@@ -147,6 +148,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "bad/slug".into(),
             remote_prefix: "".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .is_err()
@@ -158,6 +160,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "kb".into(),
             remote_prefix: "../escape".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .is_err()
@@ -171,6 +174,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "kb".into(),
             remote_prefix: "".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .is_err()
@@ -184,6 +188,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "kb".into(),
             remote_prefix: "/docs/./sub/".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -196,6 +201,7 @@ async fn watch_folder_security_blacklist_crud_mime_and_hot_path_perf() {
             space_slug: "kb".into(),
             remote_prefix: "docs/sub".into(),
             enabled: Some(false),
+            ..Default::default()
         })
         .await
         .is_err()

@@ -62,6 +62,7 @@ async fn watch_folder_live_debounce_coalesces_writes_and_skips_ignored_and_symli
             space_slug: "live-kb".into(),
             remote_prefix: "docs".into(),
             enabled: Some(true),
+            ..Default::default()
         })
         .await
         .unwrap();

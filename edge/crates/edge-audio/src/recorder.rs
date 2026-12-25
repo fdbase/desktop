@@ -9,7 +9,9 @@ use flacenc::component::{BitRepr, Stream, StreamInfo};
 use flacenc::error::Verify;
 use flacenc::source::{Context, Fill, FrameBuf};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use serde::{Deserialize, Serialize};
 
+use crate::capture::ChannelLayout;
 use crate::{AudioError, AudioResult};
 
 /// Crash-safe incremental WAV writer that periodically flushes & syncs data to disk
@@ -387,6 +389,213 @@ pub fn transcode_wav_to_flac(wav_path: impl AsRef<Path>) -> AudioResult<Vec<u8>>
         &mut cursor,
     )?;
     Ok(cursor.into_inner())
+}
+
+/// Relative speech activity interval inside an audio segment chunk (milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VadSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Metadata for an atomically finalized streaming audio segment ready for resumable upload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSegmentChunk {
+    pub segment_seq: u32,
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub channel_layout: ChannelLayout,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub vad_spans: Vec<VadSpan>,
+}
+
+/// Pure-Rust streaming audio chunker that slices 16 kHz mono or dual-track L/R PCM streams
+/// into crash-safe, atomically finalized lossless FLAC segments (`audio/flac`, MIT/Apache-2.0,
+/// zero native codec library dependencies) sized to fit cleanly under 5 MiB upload parts.
+///
+/// Prefers cutting at VAD silence boundaries once `target_duration_ms` is reached, and forces
+/// a cut at `max_duration_ms` or `max_pcm_bytes` so upload latency stays bounded.
+pub struct StreamingAudioChunker {
+    output_dir: PathBuf,
+    session_id: String,
+    sample_rate: u32,
+    channel_layout: ChannelLayout,
+    target_duration_ms: u64,
+    max_duration_ms: u64,
+    max_pcm_samples: usize,
+    next_seq: u32,
+    timeline_frames: u64,
+    chunk_start_ms: u64,
+    chunk_pcm: Vec<i16>,
+    vad_spans: Vec<VadSpan>,
+    open_speech_start_ms: Option<u64>,
+    finalized: Vec<AudioSegmentChunk>,
+}
+
+impl StreamingAudioChunker {
+    pub fn new(
+        output_dir: impl AsRef<Path>,
+        session_id: impl Into<String>,
+        sample_rate: u32,
+        channel_layout: ChannelLayout,
+        target_duration_ms: u64,
+        max_duration_ms: u64,
+    ) -> AudioResult<Self> {
+        let output_dir = output_dir.as_ref().to_path_buf();
+        crate::spool::ensure_private_dir(&output_dir)?;
+        let sr = sample_rate.max(8_000);
+        let target = target_duration_ms.max(200);
+        let max_dur = max_duration_ms.max(target);
+        // Cap raw PCM buffer so each FLAC segment stays comfortably below 4.5 MiB (< 5 MiB part).
+        let max_pcm_samples = (4 * 1024 * 1024) / std::mem::size_of::<i16>();
+        Ok(Self {
+            output_dir,
+            session_id: session_id.into(),
+            sample_rate: sr,
+            channel_layout,
+            target_duration_ms: target,
+            max_duration_ms: max_dur,
+            max_pcm_samples,
+            next_seq: 0,
+            timeline_frames: 0,
+            chunk_start_ms: 0,
+            chunk_pcm: Vec::with_capacity(sr as usize * channel_layout.channels() as usize),
+            vad_spans: Vec::new(),
+            open_speech_start_ms: None,
+            finalized: Vec::new(),
+        })
+    }
+
+    pub fn channel_layout(&self) -> ChannelLayout {
+        self.channel_layout
+    }
+
+    fn current_chunk_duration_ms(&self) -> u64 {
+        let ch = self.channel_layout.channels() as u64;
+        let frames = (self.chunk_pcm.len() as u64) / ch.max(1);
+        (frames * 1000) / (self.sample_rate as u64)
+    }
+
+    /// Pushes interleaved 16-bit PCM frames and the corresponding VAD decision.
+    /// Returns `Some(chunk)` whenever a segment boundary triggers an atomic flush.
+    pub fn push_interleaved_i16(
+        &mut self,
+        interleaved_i16: &[i16],
+        speech_detected: bool,
+    ) -> AudioResult<Option<AudioSegmentChunk>> {
+        let ch = self.channel_layout.channels() as usize;
+        let usable = (interleaved_i16.len() / ch) * ch;
+        if usable == 0 {
+            return Ok(None);
+        }
+
+        let rel_start_ms = self.current_chunk_duration_ms();
+        self.chunk_pcm.extend_from_slice(&interleaved_i16[..usable]);
+        let added_frames = (usable / ch) as u64;
+        self.timeline_frames = self.timeline_frames.saturating_add(added_frames);
+        let rel_end_ms = self.current_chunk_duration_ms();
+
+        if speech_detected {
+            if self.open_speech_start_ms.is_none() {
+                self.open_speech_start_ms = Some(rel_start_ms);
+            }
+        } else if let Some(s) = self.open_speech_start_ms.take()
+            && rel_end_ms > s
+        {
+            self.vad_spans.push(VadSpan {
+                start_ms: s,
+                end_ms: rel_end_ms,
+            });
+        }
+
+        let should_cut = self.chunk_pcm.len() >= self.max_pcm_samples
+            || rel_end_ms >= self.max_duration_ms
+            || (!speech_detected && rel_end_ms >= self.target_duration_ms);
+        if should_cut {
+            let chunk = self.flush_chunk()?;
+            return Ok(Some(chunk));
+        }
+        Ok(None)
+    }
+
+    fn flush_chunk(&mut self) -> AudioResult<AudioSegmentChunk> {
+        let dur_ms = self.current_chunk_duration_ms();
+        if let Some(s) = self.open_speech_start_ms.take()
+            && dur_ms > s
+        {
+            self.vad_spans.push(VadSpan {
+                start_ms: s,
+                end_ms: dur_ms,
+            });
+        }
+
+        let seq = self.next_seq;
+        let final_path = self
+            .output_dir
+            .join(format!("{}-seg-{seq:05}.flac", self.session_id));
+        let part_path = self
+            .output_dir
+            .join(format!("{}-seg-{seq:05}.flac.part", self.session_id));
+
+        let channels = self.channel_layout.channels() as usize;
+        let part_file = create_private_file(&part_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, part_file);
+        let encode_res = encode_interleaved_i16_iter_to_flac_writer(
+            self.chunk_pcm.iter().copied().map(Ok),
+            self.sample_rate,
+            channels,
+            &mut writer,
+        );
+        let size_bytes = match encode_res {
+            Ok(bytes) => {
+                if let Ok(inner) = writer.into_inner() {
+                    let _ = inner.sync_all();
+                }
+                std::fs::rename(&part_path, &final_path)?;
+                bytes
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(err);
+            }
+        };
+
+        let start_ms = self.chunk_start_ms;
+        let end_ms = start_ms.saturating_add(dur_ms);
+        let chunk = AudioSegmentChunk {
+            segment_seq: seq,
+            path: final_path,
+            mime_type: "audio/flac".to_string(),
+            channel_layout: self.channel_layout,
+            sample_rate: self.sample_rate,
+            channels: self.channel_layout.channels(),
+            start_ms,
+            end_ms,
+            duration_ms: dur_ms,
+            size_bytes,
+            vad_spans: std::mem::take(&mut self.vad_spans),
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.chunk_start_ms = end_ms;
+        self.chunk_pcm.clear();
+        self.finalized.push(chunk.clone());
+        Ok(chunk)
+    }
+
+    /// Flushes any trailing buffered PCM into a final segment and returns all produced segments.
+    pub fn finish(mut self) -> AudioResult<Vec<AudioSegmentChunk>> {
+        if !self.chunk_pcm.is_empty() {
+            let _ = self.flush_chunk()?;
+        }
+        Ok(self.finalized)
+    }
 }
 
 #[cfg(test)]
