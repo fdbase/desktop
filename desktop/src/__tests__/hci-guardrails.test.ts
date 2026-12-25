@@ -300,6 +300,20 @@ test("HCI guardrail: Preferences v1.3 shell enforces seamless sidebar, 660px wid
   assert.equal(/max-width:\s*760px[\s\S]*body\.platform-nonmac\s+\.prefs-sidebar\s*\{\s*padding-top:\s*10px/.test(css), false, "narrow non-mac sidebar must clear fixed 46px topbar");
   assert.ok(tokensCss.includes('[data-theme="light"]'), "tone-tokens.css must scope [data-theme=\"light\"] tokens for miniature theme cards");
   assert.ok(overrideCss.includes('[data-theme="light"]'), "tone-theme-override.css must scope [data-theme=\"light\"] accent tokens");
+
+  // Issue #17 extreme Tone UI v1.3 polish invariants
+  const i18nJs = readLauncher("modules/i18n.js");
+  const prefsJs = readLauncher("modules/prefs-view.js");
+  const qcHtml = readLauncher("quick-capture.html");
+  assert.equal(/topbarPair:\s*""/.test(i18nJs) && /topbarOffline:\s*""/.test(i18nJs), true, "Split-stage pair/offline views must keep #topbar-title empty");
+  assert.ok(css.includes(".topbar-title:empty"), "Empty #topbar-title must collapse completely");
+  assert.ok(prefsJs.includes("servers.length > 1"), "Capabilities tab must omit target workspace selector when servers.length <= 1");
+  assert.ok(prefsJs.includes("notice-action-btn") && i18nJs.includes("signInToWorkspace"), "NODE_UNBOUND notice bar must provide an actionable Sign in CTA");
+  assert.ok(css.includes("@media (max-width: 960px)"), "launcher.css must handle narrow 760px-960px Preferences windows without header collision");
+  assert.ok(css.includes("body.prefs-mode.has-scroll .shell-topbar"), "Preferences topbar must render a solid hairline divider only when scrolled (has-scroll)");
+  assert.ok(css.includes("scroll-behavior: smooth"), ".prefs-content must scroll smoothly with reduced-motion override");
+  assert.ok(css.includes("color: var(--tone-warning-ink)") && css.includes("color: var(--tone-danger-ink)"), "Semantic badges must use WCAG AA --tone-*-ink tokens");
+  assert.ok(qcHtml.includes("color: var(--tone-success-ink)") && qcHtml.includes("color: var(--tone-danger-ink)"), "Quick Capture toast must use WCAG AA --tone-*-ink tokens");
 });
 
 test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled without wildcard ACAO, and all dist ESM imports resolve", async () => {

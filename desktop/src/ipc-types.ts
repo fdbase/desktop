@@ -117,7 +117,7 @@ export interface DesktopAppPreferences {
 }
 export type DesktopAppPreferencesPatch = Partial<DesktopAppPreferences>;
 
-export interface ChromeActionInput { readonly action: "back" | "forward" | "reload" | "force-reload" | "open-launcher" | "open-prefs" | "switch-server"; readonly serverId?: string; }
+export interface ChromeActionInput { readonly action: "back" | "forward" | "reload" | "force-reload" | "open-launcher" | "open-prefs" | "open-quick-capture" | "switch-server"; readonly serverId?: string; }
 export interface ChromeStateIPC {
   readonly serverId: string | null; readonly serverTitle: string; readonly serverOrigin: string | null; readonly envColor?: ServerEnvColor; readonly hasPinnedCert: boolean;
   readonly canGoBack: boolean; readonly canGoForward: boolean; readonly isLoading: boolean; readonly computeEnabled: boolean; readonly wsState: WsStateKind;

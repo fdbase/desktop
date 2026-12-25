@@ -101,12 +101,18 @@ export const classifyVersionSkew = (desktopVer: string, minDesktopVer?: string, 
   hardBlockBelow && compareSemVer(desktopVer, hardBlockBelow) === -1 ? "hard_blocked"
     : minDesktopVer && compareSemVer(desktopVer, minDesktopVer) === -1 ? "soft_update_recommended" : "compatible";
 
+export interface NavigationHistoryLike { canGoBack?(): boolean; canGoForward?(): boolean; goBack?(): void; goForward?(): void; }
 export interface WebContentsLike {
   readonly id?: number; loadURL(url: string): Promise<void>; getURL(): string; send(channel: string, ...args: unknown[]): void;
   setWindowOpenHandler(handler: (details: HandlerDetails) => WindowOpenHandlerResponse): void;
   on(event: string, listener: (...args: any[]) => void): unknown; isDestroyed?(): boolean; close?(): void;
+  readonly navigationHistory?: NavigationHistoryLike;
   reload?(): void; reloadIgnoringCache?(): void; canGoBack?(): boolean; canGoForward?(): boolean; goBack?(): void; goForward?(): void; isLoading?(): boolean;
 }
+const wcCanGoBack = (wc?: WebContentsLike): boolean => Boolean(wc?.navigationHistory?.canGoBack ? wc.navigationHistory.canGoBack() : wc?.canGoBack?.());
+const wcCanGoForward = (wc?: WebContentsLike): boolean => Boolean(wc?.navigationHistory?.canGoForward ? wc.navigationHistory.canGoForward() : wc?.canGoForward?.());
+const wcGoBack = (wc?: WebContentsLike): void => { if (wc?.navigationHistory?.goBack) wc.navigationHistory.goBack(); else wc?.goBack?.(); };
+const wcGoForward = (wc?: WebContentsLike): void => { if (wc?.navigationHistory?.goForward) wc.navigationHistory.goForward(); else wc?.goForward?.(); };
 export interface SessionPartitionLike {
   readonly protocol?: { handle?(scheme: string, handler: (req: Request) => Response | Promise<Response>): void };
   clearStorageData?(): Promise<void>; fetch?(input: string, init?: RequestInit): Promise<Response>;
@@ -262,7 +268,12 @@ export class FDBaseDesktopApp {
   private async onReady(): Promise<void> {
     this.registerShellProtocol();
     this.registerIpcHandlers();
-    this.electron.nativeTheme?.on?.("updated", () => { this.baseWindow?.setBackgroundColor?.(resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors)); this.pushChromeState(); });
+    this.electron.nativeTheme?.on?.("updated", () => {
+      const bg = resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors);
+      this.baseWindow?.setBackgroundColor?.(bg);
+      if (this.quickCaptureWindow && !this.quickCaptureWindow.isDestroyed()) this.quickCaptureWindow.setBackgroundColor?.(bg);
+      this.pushChromeState();
+    });
     this.ensureBaseWindow();
     const active = this.getActiveServer();
     const initialViewReady = active ? this.activateServerView(active) : Promise.resolve(this.openShellRoute("/"));
@@ -557,12 +568,16 @@ export class FDBaseDesktopApp {
     return { serverName: active ? this.serverTitle(active) : "FDBase", serverOrigin: active?.url ?? "", ...this.uiThemeMeta(), hasClipboardText: Boolean(clip.text), hasClipboardImage: Boolean(clip.imageDataUrl) };
   }
   async openQuickCapture(): Promise<boolean> {
+    const bg = resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors);
     if (!this.quickCaptureWindow || this.quickCaptureWindow.isDestroyed()) {
-      const win = new this.electron.BrowserWindow({ width: 580, height: 220, frame: false, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: false, backgroundColor: resolveWindowBackgroundColor(this.electron.nativeTheme?.shouldUseDarkColors), webPreferences: buildSecureWebPreferences(this.opts.quickCapturePreloadPath ?? path.join(moduleDir(), "preload-quick-capture.cjs"), "fdbase-shell") });
+      const win = new this.electron.BrowserWindow({ width: 580, height: 220, frame: false, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: false, backgroundColor: bg, webPreferences: buildSecureWebPreferences(this.opts.quickCapturePreloadPath ?? path.join(moduleDir(), "preload-quick-capture.cjs"), "fdbase-shell") });
       this.hardenWebContents(win.webContents as unknown as WebContentsLike, isShellAppOrigin);
       win.on("blur", () => win.hide());
       void win.loadURL(`${SHELL_APP_ORIGIN}/quick-capture.html`);
       this.quickCaptureWindow = win;
+    } else {
+      this.quickCaptureWindow.setBackgroundColor?.(bg);
+      if (this.quickCaptureWindow.isMinimized?.()) this.quickCaptureWindow.restore?.();
     }
     this.quickCaptureWindow.show(); this.quickCaptureWindow.focus();
     this.quickCaptureWindow.webContents.send(QUICK_CAPTURE_IPC_CHANNELS.EVENT_OPEN, this.buildQuickCaptureContext());
@@ -718,9 +733,10 @@ export class FDBaseDesktopApp {
     });
     sh(S.GET_APP_PREFERENCES, () => ({ ...this.state.preferences }));
     sh(S.SET_APP_PREFERENCES, (p) => {
-      this.state.preferences = { ...this.state.preferences, ...sanitizePreferencesPatch(p, this.allowLoopbackFeed()) };
+      const patch = sanitizePreferencesPatch(p, this.allowLoopbackFeed());
+      this.state.preferences = { ...this.state.preferences, ...patch };
       if (this.electron.nativeTheme && this.state.preferences.themeSource) this.electron.nativeTheme.themeSource = this.state.preferences.themeSource;
-      this.electron.app.setLoginItemSettings?.({ openAtLogin: this.state.preferences.launchAtLogin });
+      if (patch.launchAtLogin !== undefined) this.electron.app.setLoginItemSettings?.({ openAtLogin: patch.launchAtLogin });
       this.syncQuickCaptureShortcut(); this.saveState(); this.syncViewBounds(); this.pushChromeState();
       if (this.isUpdateDisabled()) this.setUpdateState({ status: "disabled" });
       else if (this.updateState.status === "disabled") this.setUpdateState({ status: "idle" });
@@ -738,7 +754,7 @@ export class FDBaseDesktopApp {
     sh(S.CHROME_ACTION, async (i) => {
       if (!isPlainObj(i)) return false;
       const action = i["action"] as T.ChromeActionInput["action"], serverId = typeof i["serverId"] === "string" ? i["serverId"] : undefined, wc = this.activeServerWc();
-      const ops: Record<T.ChromeActionInput["action"], () => unknown> = { back: () => wc?.goBack?.(), forward: () => wc?.goForward?.(), reload: () => wc?.reload?.(), "force-reload": () => wc?.reloadIgnoringCache?.(), "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"), "switch-server": () => (serverId ? this.switchServer(serverId) : undefined) };
+      const ops: Record<T.ChromeActionInput["action"], () => unknown> = { back: () => wcGoBack(wc), forward: () => wcGoForward(wc), reload: () => wc?.reload?.(), "force-reload": () => wc?.reloadIgnoringCache?.(), "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"), "open-quick-capture": () => this.openQuickCapture(), "switch-server": () => (serverId ? this.switchServer(serverId) : undefined) };
       if (Object.hasOwn(ops, action)) await ops[action]();
       return true;
     });
@@ -1075,7 +1091,7 @@ export class FDBaseDesktopApp {
   private buildTrayState() { return { brandName: "FDBase", servers: this.state.servers, activeServerId: this.state.activeServerId, computeNode: this.computeSnapshot, updateState: this.updateState, locale: this.electron.app.getLocale?.() ?? "en" }; }
   private buildChromeState(): T.ChromeStateIPC {
     const a = this.getActiveServer(), wc = this.activeServerWc();
-    return { serverId: a?.id ?? null, serverTitle: a ? this.serverTitle(a) : "FDBase", serverOrigin: a?.url ?? null, ...(a?.envColor ? { envColor: a.envColor } : {}), hasPinnedCert: Boolean(a?.pinnedCertSpkiSha256), canGoBack: Boolean(wc?.canGoBack?.()), canGoForward: Boolean(wc?.canGoForward?.()), isLoading: Boolean(wc?.isLoading?.()), computeEnabled: this.computeSnapshot.enabled, wsState: this.resolveChromeWsState(), activeSlots: this.computeSnapshot.activeSlots, ...this.uiThemeMeta(), platform: process.platform };
+    return { serverId: a?.id ?? null, serverTitle: a ? this.serverTitle(a) : "FDBase", serverOrigin: a?.url ?? null, ...(a?.envColor ? { envColor: a.envColor } : {}), hasPinnedCert: Boolean(a?.pinnedCertSpkiSha256), canGoBack: wcCanGoBack(wc), canGoForward: wcCanGoForward(wc), isLoading: Boolean(wc?.isLoading?.()), computeEnabled: this.computeSnapshot.enabled, wsState: this.resolveChromeWsState(), activeSlots: this.computeSnapshot.activeSlots, ...this.uiThemeMeta(), platform: process.platform };
   }
   private pushChromeState(): void { this.sendTo(this.chromeView, SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState()); }
 
@@ -1089,6 +1105,11 @@ export class FDBaseDesktopApp {
         { label: isZh ? "切换工作台…" : "Switch Workspace…", accelerator: "CmdOrCtrl+Shift+S", click: () => this.openShellRoute("/") },
         { type: "separator" },
         { label: isZh ? "退出 FDBase" : "Quit FDBase", accelerator: "CmdOrCtrl+Q", click: () => void this.quitCleanly() },
+      ] },
+      { label: isZh ? "文件" : "File", submenu: [
+        { id: "quick-capture", label: isZh ? "快速速记" : "Quick Capture", accelerator: QUICK_CAPTURE_ACCELERATOR, registerAccelerator: false, click: () => void this.openQuickCapture() },
+        { type: "separator" },
+        { role: "close" },
       ] },
       { role: "editMenu" }, { role: "viewMenu" }, { role: "windowMenu" },
     ];

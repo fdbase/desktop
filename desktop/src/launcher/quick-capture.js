@@ -3,7 +3,7 @@
 
   const dialogEl = /** @type {HTMLElement | null} */ (document.querySelector(".qc-card"));
   const modesContainer = document.querySelector(".qc-modes");
-  const modeButtons = Array.from(document.querySelectorAll(".qc-mode-pill"));
+  const modeButtons = /** @type {HTMLButtonElement[]} */ (Array.from(document.querySelectorAll(".qc-mode-pill")));
   const serverLabelEl = document.getElementById("qc-server-label");
   const escHintEl = document.getElementById("qc-esc-hint");
   const inputEl = /** @type {HTMLTextAreaElement | null} */ (document.getElementById("qc-input"));
@@ -360,12 +360,27 @@
     }
   }
 
-  for (const btn of modeButtons) {
+  modeButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       const mode = btn.getAttribute("data-mode");
       if (mode) setMode(mode);
     });
-  }
+    btn.addEventListener("keydown", (e) => {
+      if (imeComposing || e.isComposing || e.keyCode === 229) return;
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % modeButtons.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + modeButtons.length) % modeButtons.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = modeButtons.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const targetBtn = modeButtons[nextIdx];
+        const nextMode = targetBtn?.getAttribute("data-mode");
+        if (nextMode) setMode(nextMode);
+        if (targetBtn && typeof targetBtn.focus === "function") targetBtn.focus();
+      }
+    });
+  });
 
   inputEl.addEventListener("compositionstart", () => {
     imeComposing = true;
@@ -386,6 +401,7 @@
       void handleSubmit();
     } else if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       hideWindow();
     }
   });

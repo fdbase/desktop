@@ -671,25 +671,49 @@ export function createPrefsController(deps) {
 
     panel.textContent = "";
     panel.appendChild(createPaneHeader(t.paneCapTitle, ""));
-    const srvSelect = /** @type {HTMLSelectElement} */ (el("select"));
-    srvSelect.style.maxWidth = "320px";
-    for (const srv of servers) {
-      const opt = /** @type {HTMLOptionElement} */ (el("option", { value: srv.id, text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) }));
-      opt.selected = srv.id === selectedCapServerId;
-      srvSelect.appendChild(opt);
+    if (servers.length > 1) {
+      const srvSelect = /** @type {HTMLSelectElement} */ (el("select", { attrs: { "aria-label": t.targetServer } }));
+      srvSelect.style.maxWidth = "320px";
+      for (const srv of servers) {
+        const opt = /** @type {HTMLOptionElement} */ (el("option", { value: srv.id, text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) }));
+        opt.selected = srv.id === selectedCapServerId;
+        srvSelect.appendChild(opt);
+      }
+      srvSelect.addEventListener("change", () => {
+        selectedCapServerId = srvSelect.value;
+        watchFolderAddOpen = false;
+        void renderPrefsCapabilitiesPanel();
+      });
+      panel.appendChild(el("div", { className: "settings-group", attrs: { "data-cap-server-selector": "true" } }, el("div", { className: "settings-row" }, el("span", { className: "row-label", text: t.targetServer }), srvSelect)));
     }
-    srvSelect.addEventListener("change", () => {
-      selectedCapServerId = srvSelect.value;
-      watchFolderAddOpen = false;
-      void renderPrefsCapabilitiesPanel();
-    });
-    panel.appendChild(el("div", { className: "settings-group" }, el("div", { className: "settings-row" }, el("span", { className: "row-label", text: t.targetServer }), srvSelect)));
     if (!cfg) return;
 
     if (cfg.computeError === "NODE_UNBOUND" || cfg.computeError === "INSECURE_ORIGIN" || cfg.secureOrigin === false) {
-      const notice = el("div", { className: "notice-bar", text: cfg.computeError === "NODE_UNBOUND" ? t.computeUnbound : t.computeInsecure });
-      notice.style.marginTop = "14px";
-      panel.appendChild(notice);
+      const isUnbound = cfg.computeError === "NODE_UNBOUND";
+      const signInBtn = isUnbound
+        ? el("button", {
+            type: "button",
+            className: "compact notice-action-btn",
+            text: t.signInToWorkspace,
+            onClick: async () => {
+              signInBtn.disabled = true;
+              try {
+                await shellApi.switchServer(selectedCapServerId);
+              } catch (err) {
+                showToast(humanizeError(err, tr().unreachable), { kind: "err" });
+                signInBtn.disabled = false;
+              }
+            },
+          })
+        : null;
+      panel.appendChild(
+        el(
+          "div",
+          { className: isUnbound ? "notice-bar has-action" : "notice-bar", attrs: { role: "status" } },
+          el("span", { className: "notice-bar-copy", text: isUnbound ? t.computeUnbound : t.computeInsecure }),
+          signInBtn,
+        ),
+      );
     }
 
     panel.appendChild(el("div", { className: "group-title", text: t.reverseWsSection }));
@@ -1002,11 +1026,7 @@ export function createPrefsController(deps) {
       for (const srv of models) {
         const count = Array.isArray(srv.models) ? srv.models.length : 0;
         const badgeText = srv.status === "online" ? (count > 0 ? `${count} ${t.modelCount}` : t.modelOnline) : t.modelOffline;
-        const top = el("div", null, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: formatModelEngineName(srv.engine) })), el("span", { className: "badge tabular", text: badgeText, title: srv.base_url || "" }));
-        top.style.display = "flex";
-        top.style.alignItems = "center";
-        top.style.justifyContent = "space-between";
-        top.style.gap = "12px";
+        const top = el("div", { className: "engine-row-head" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: formatModelEngineName(srv.engine) })), el("span", { className: "badge tabular", text: badgeText, title: srv.base_url || "" }));
 
         const row = el("div", { className: "settings-row stack" }, top);
         if (srv.status === "online") {
@@ -1062,7 +1082,7 @@ export function createPrefsController(deps) {
     polGrp.appendChild(el("div", { className: "settings-row" }, el("div", { className: "row-copy" }, el("div", { className: "row-label", text: t.companionMode }), el("div", { className: "row-sub", text: t.companionModeDesc })), modeSeg));
 
     if (companionCfg.mode === "locked" && servers.length > 0) {
-      const lockSelect = /** @type {HTMLSelectElement} */ (el("select"));
+      const lockSelect = /** @type {HTMLSelectElement} */ (el("select", { attrs: { "aria-label": t.targetServer } }));
       lockSelect.style.maxWidth = "320px";
       for (const srv of servers) {
         const opt = /** @type {HTMLOptionElement} */ (el("option", { value: srv.id, text: resolveFriendlyHostLabel(srv.url, displayServerTitle(srv)) }));
@@ -1142,13 +1162,8 @@ export function createPrefsController(deps) {
       const tgtGrp = el("div", { className: "settings-group" });
       for (const target of targets) {
         const pathBtn = target.configPath
-          ? el("button", { type: "button", className: "path-btn mono", title: t.revealInFinder, text: target.configPath, onClick: () => { if (typeof shellApi.revealPath === "function") void shellApi.revealPath(target.configPath).catch(() => {}); } })
+          ? el("button", { type: "button", className: "path-btn mono companion-path-btn", title: t.revealInFinder, text: target.configPath, onClick: () => { if (typeof shellApi.revealPath === "function") void shellApi.revealPath(target.configPath).catch(() => {}); } })
           : null;
-        if (pathBtn) {
-          pathBtn.style.fontSize = "12px";
-          pathBtn.style.color = "var(--ink-muted)";
-          pathBtn.style.paddingLeft = "0";
-        }
         tgtGrp.appendChild(
           el(
             "div",
@@ -1493,7 +1508,7 @@ export function createPrefsController(deps) {
     }
     const contentEl = document.getElementById("prefs-content");
     if (contentEl) contentEl.scrollTop = 0;
-    document.body.classList.remove("prefs-scrolled");
+    document.body.classList.remove("prefs-scrolled", "has-scroll");
 
     if (valid === "servers") return renderPrefsServersPanel();
     if (valid === "capabilities") return renderPrefsCapabilitiesPanel();

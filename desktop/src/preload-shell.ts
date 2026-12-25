@@ -29,7 +29,7 @@ const reqStr = (v: unknown, n: string): string => {
 };
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
-const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "switch-server"]);
+const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "open-quick-capture", "switch-server"]);
 const pickUpdateServer = (raw: unknown): T.UpdateServerInput => {
   if (!isObj(raw)) return {};
   return {
