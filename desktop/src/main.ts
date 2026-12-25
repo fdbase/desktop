@@ -64,10 +64,13 @@ const sanitizeCapabilities = (raw: unknown): T.LocalCapabilitiesPatch => !isPlai
   ...(typeof raw["localCliAgents"] === "boolean" ? { localCliAgents: raw["localCliAgents"] } : {}),
   ...(typeof raw["localModelBridge"] === "boolean" ? { localModelBridge: raw["localModelBridge"] } : {}),
 };
+const FALLBACK_HOME_RE = new RegExp("(?:/" + "Users|/home)/[^/\\s\"'<>`:]+/", "g");
+const FALLBACK_WIN_HOME_RE = new RegExp("[A-Za-z]:\\\\\\\\" + "Users\\\\\\\\[^\\\\\\\\\\s\"'<>`:]+\\\\\\\\", "g");
+const sanitizeFallbackText = (s: string): string => s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]").replace(/\b(?:fdb(?:node)?_[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, "[REDACTED_TOKEN]").replace(FALLBACK_HOME_RE, "<HOME>/").replace(FALLBACK_WIN_HOME_RE, "<HOME>/");
 const sanitizePreferencesPatch = (raw: unknown, allowLoopbackHttp: boolean): T.DesktopAppPreferencesPatch => {
   if (!isPlainObj(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  for (const k of ["launchAtLogin", "minimizeToTray", "crashReportingEnabled", "telemetryEnabled", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
   if (typeof raw["themeSource"] === "string" && VALID_THEME_SOURCES.has(raw["themeSource"] as T.ThemeSourcePreference)) out["themeSource"] = raw["themeSource"];
   if (raw["customUpdateFeedUrl"] === "" || raw["customUpdateFeedUrl"] === null) out["customUpdateFeedUrl"] = undefined;
   else if (typeof raw["customUpdateFeedUrl"] === "string") { const norm = normalizeUpdateFeedUrl(raw["customUpdateFeedUrl"], { allowLoopbackHttp }); if (norm) out["customUpdateFeedUrl"] = norm; }
@@ -194,6 +197,9 @@ export class FDBaseDesktopApp {
   private isQuitting = false;
   private edgeStartupPromise: Promise<void> | null = null;
   private unsubEdge: (() => void)[] = [];
+  private crashHooksBound = false;
+  private readonly onUncaughtException = (err: unknown): void => { const e = err instanceof Error ? err : new Error(String(err)); void this.recordDesktopCrash({ source: "electron_main", message: e.message || String(err), ...(e.stack ? { stackTrace: e.stack } : {}) }); };
+  private readonly onUnhandledRejection = (reason: unknown): void => { const e = reason instanceof Error ? reason : null; void this.recordDesktopCrash({ source: "electron_main", message: e?.message || `UnhandledRejection: ${String(reason)}`, ...(e?.stack ? { stackTrace: e.stack } : {}), metadata: { hook: "unhandledRejection" } }); };
 
   constructor(electron: ElectronRuntimeLike, opts: FDBaseDesktopAppOptions = {}) {
     this.electron = electron; this.opts = opts;
@@ -212,7 +218,9 @@ export class FDBaseDesktopApp {
     this.edgeSupervisor = opts.disableEdgeSidecar ? null : (opts.edgeSupervisor ?? new EdgeSupervisor({
       appVersion: electron.app.getVersion(), dataDir: path.join(this.userDataDir, "edge"),
       isPackaged: Boolean(electron.app.isPackaged), autoRestartOnCrash: true,
-      onRestarted: () => void this.syncStateToEdge(), logger: this.logger,
+      onRestarted: () => void this.syncStateToEdge(),
+      onUnexpectedExit: ({ code, signal, recentLogs }) => void this.recordDesktopCrash({ source: "edge_exit", message: `fdbase-edge exited unexpectedly (code=${code}, signal=${signal})`, stackTrace: recentLogs.slice(-15).map((l) => l.message).join("\n"), metadata: { exitCode: String(code ?? ""), signal: String(signal ?? "") } }),
+      logger: this.logger,
     }));
     this.autoUpdater = opts.autoUpdater ?? null;
     this.fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
@@ -225,6 +233,7 @@ export class FDBaseDesktopApp {
       onOpenWorkbench: () => this.showMainWindow(), onOpenQuickCapture: () => void this.openQuickCapture(),
       onStartMeetingRecording: () => { this.showMainWindow(); void this.navigateActiveServer("/meetings"); },
       onOpenServerLauncher: () => this.openShellRoute("/"), onOpenPreferences: () => this.openShellRoute("/preferences"),
+      onOpenFeedback: () => this.openFeedbackModal(),
       onCheckForUpdates: () => { this.showMainWindow(); this.openShellRoute("/preferences", "general"); void this.checkForUpdates(); },
       onInstallUpdate: () => void this.installDownloadedUpdate(), onSwitchServer: (id) => void this.switchServer(id),
       onToggleComputeNode: (e) => void this.setComputeNodeEnabled(e), onQuit: () => void this.quitCleanly(),
@@ -256,6 +265,7 @@ export class FDBaseDesktopApp {
 
   start(): boolean {
     if (!this.electron.app.requestSingleInstanceLock()) { this.electron.app.quit(); return false; }
+    if (!this.crashHooksBound) { this.crashHooksBound = true; process.on("uncaughtException", this.onUncaughtException); process.on("unhandledRejection", this.onUnhandledRejection); }
     this.electron.app.setAsDefaultProtocolClient("fdb");
     this.electron.app.on("second-instance", (_e: unknown, argv: string[]) => { this.showMainWindow(); const link = extractFDBDeepLinkFromArgv(argv); if (link) void this.handleDeepLink(link); });
     this.electron.app.on("open-url", (ev: ElectronEvent, url: string) => { ev.preventDefault(); void this.handleDeepLink(url); });
@@ -298,7 +308,46 @@ export class FDBaseDesktopApp {
     const tasks: Promise<unknown>[] = this.state.servers.map((srv) => this.syncServerToEdge(edge, srv).catch(() => {}));
     tasks.push(edge.setLocalCapabilities(this.state.capabilities).catch(() => {}));
     if (this.state.allowedRoots.length > 0) tasks.push(edge.setAllowedRoots(this.state.allowedRoots).catch(() => {}));
+    if (typeof edge.updateDiagnosticsPreferences === "function") tasks.push(edge.updateDiagnosticsPreferences({ crashReportingEnabled: this.state.preferences.crashReportingEnabled !== false, telemetryEnabled: this.state.preferences.telemetryEnabled !== false, offlineMode: this.isOfflineUpdateMode() }).catch(() => {}));
     await Promise.all(tasks);
+    await this.drainFallbackCrashes(edge);
+    if (typeof edge.flushTelemetry === "function") void edge.flushTelemetry({ server_count: this.state.servers.length }).catch(() => {});
+  }
+
+  private pendingCrashesFallbackDir(): string { return path.join(this.userDataDir, "pending-crashes"); }
+  async recordDesktopCrash(input: T.RecordCrashInputIPC): Promise<T.PendingCrashReportIPC | null> {
+    if (this.state.preferences.crashReportingEnabled === false) return null;
+    const ver = this.electron.app.getVersion(), payload: T.RecordCrashInputIPC = { ...input, appVersion: input.appVersion || ver };
+    const edge = this.runningEdge;
+    if (edge && typeof edge.recordCrash === "function") {
+      try { return (await edge.recordCrash(payload)).crash; } catch { /* fall back to local 0600 file */ }
+    }
+    const dir = this.pendingCrashesFallbackDir(), crashId = crypto.randomUUID();
+    const msg = sanitizeFallbackText(String(input.message || "unexpected desktop error")).slice(0, 4096);
+    const stack = input.stackTrace ? sanitizeFallbackText(String(input.stackTrace)).slice(0, 65_536) : undefined;
+    const fingerprint = crypto.createHash("sha256").update(`${input.source}\n${msg.split("\n", 1)[0] ?? ""}`).digest("hex").slice(0, 16);
+    const rep: T.PendingCrashReportIPC = { crashId, fingerprint, source: input.source || "electron_main", appVersion: ver, os: process.platform, arch: process.arch, message: msg, ...(stack ? { stackTrace: stack } : {}), occurredAt: new Date().toISOString(), ...(input.metadata ? { metadata: Object.fromEntries(Object.entries(input.metadata).slice(0, 16).map(([k, v]) => [k, sanitizeFallbackText(String(v)).slice(0, 512)])) } : {}) };
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, `pending-${crashId}.json`), JSON.stringify(rep, null, 2), { mode: 0o600 }); } catch { /* ignore */ }
+    return rep;
+  }
+  private readFallbackCrashes(): T.PendingCrashReportIPC[] {
+    const dir = this.pendingCrashesFallbackDir();
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir).filter((f) => f.startsWith("pending-") && f.endsWith(".json")).flatMap((f) => { const p = path.join(dir, f); try { return fs.lstatSync(p).isFile() ? [JSON.parse(fs.readFileSync(p, "utf8")) as T.PendingCrashReportIPC] : []; } catch { return []; } }).sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+  }
+  private async drainFallbackCrashes(edge: EdgeSupervisor): Promise<void> {
+    if (typeof edge.recordCrash !== "function") return;
+    const dir = this.pendingCrashesFallbackDir();
+    if (!fs.existsSync(dir)) return;
+    for (const f of fs.readdirSync(dir).filter((n) => n.startsWith("pending-") && n.endsWith(".json"))) {
+      const p = path.join(dir, f);
+      try {
+        if (!fs.lstatSync(p).isFile()) continue;
+        const rep = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<T.PendingCrashReportIPC>;
+        await edge.recordCrash({ source: rep.source || "electron_main", message: rep.message || "unexpected crash", ...(rep.stackTrace ? { stackTrace: rep.stackTrace } : {}), ...(rep.appVersion ? { appVersion: rep.appVersion } : {}), ...(rep.metadata ? { metadata: rep.metadata } : {}) });
+        fs.unlinkSync(p);
+      } catch { /* retry next startup */ }
+    }
   }
 
   private bindEdgeEvents(): void {
@@ -393,6 +442,7 @@ export class FDBaseDesktopApp {
   }
   async quitCleanly(): Promise<void> { this.isQuitting = true; await this.shutdown(); this.electron.app.quit(); }
   async shutdown(): Promise<void> {
+    if (this.crashHooksBound) { this.crashHooksBound = false; process.removeListener("uncaughtException", this.onUncaughtException); process.removeListener("unhandledRejection", this.onUnhandledRejection); }
     this.oidcManager.cancelAll("Application shutting down");
     this.electron.globalShortcut?.unregister(QUICK_CAPTURE_ACCELERATOR);
     runCleanup(this.unsubEdge); runCleanup(this.unsubUpdater);
@@ -428,6 +478,7 @@ export class FDBaseDesktopApp {
     wc.on("will-attach-webview", (ev: ElectronEvent) => ev.preventDefault());
     wc.on("will-navigate", (ev: ElectronEvent, u: string) => { if (!allowOrigin(u)) { ev.preventDefault(); void this.openExternalSafe(u); } });
     wc.on("will-redirect", (ev: ElectronEvent, u: string) => { if (!allowOrigin(u)) ev.preventDefault(); });
+    wc.on("render-process-gone", (_ev: unknown, d?: { reason?: string; exitCode?: number }) => { if (d?.reason && d.reason !== "clean-exit") void this.recordDesktopCrash({ source: "electron_renderer", message: `Renderer process terminated (${d.reason})`, metadata: { reason: d.reason, exitCode: String(d.exitCode ?? "") } }); });
   }
   private createShellView(pathname: string): WebContentsView {
     const view = new this.electron.WebContentsView({ webPreferences: buildSecureWebPreferences(this.opts.shellPreloadPath ?? path.join(moduleDir(), "preload-shell.cjs"), "fdbase-shell") });
@@ -522,7 +573,8 @@ export class FDBaseDesktopApp {
     this.trayController.update(this.buildTrayState());
   }
   private async activateActiveServer(): Promise<boolean> { const a = this.getActiveServer(); if (!a) return false; await this.activateServerView(a); return true; }
-  private openShellRoute(route: T.ShellRoutePath, tab?: string, toggle?: boolean): void { const v = this.ensureShellView(); const canToggle = Boolean(toggle && this.activeViewMode === "shell"); this.attachView(v, "shell"); this.sendTo(v, SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}), ...(canToggle ? { toggle: true } : {}) }); }
+  private openShellRoute(route: T.ShellRoutePath, tab?: string, toggle?: boolean, modal?: "feedback"): void { const v = this.ensureShellView(); const canToggle = Boolean(toggle && this.activeViewMode === "shell"); this.attachView(v, "shell"); this.sendTo(v, SHELL_IPC_CHANNELS.EVENT_SHELL_ROUTE, { path: route, ...(tab ? { tab } : {}), ...(canToggle ? { toggle: true } : {}), ...(modal ? { modal } : {}) }); }
+  private openFeedbackModal(): void { this.showMainWindow(); this.openShellRoute("/", undefined, false, "feedback"); }
   private async navigateActiveServer(routePath: string): Promise<void> {
     const active = this.getActiveServer();
     if (!active) return;
@@ -731,12 +783,67 @@ export class FDBaseDesktopApp {
       fs.writeFileSync(res.filePath, JSON.stringify(snap, null, 2), { mode: 0o600 });
       return { canceled: false, path: res.filePath };
     });
+    sh(S.GET_DIAGNOSTICS_PREFERENCES, async (): Promise<T.DiagnosticsPreferencesIPC> => {
+      const edge = this.runningEdge;
+      if (edge && typeof edge.getDiagnosticsPreferences === "function") return edge.getDiagnosticsPreferences();
+      return { installId: this.state.deviceId, crashReportingEnabled: this.state.preferences.crashReportingEnabled !== false, telemetryEnabled: this.state.preferences.telemetryEnabled !== false, offlineMode: this.isOfflineUpdateMode(), ingestUrl: process.env["FDBASE_INGEST_URL"] || "https://ingest.fdbase.com" };
+    });
+    sh(S.UPDATE_DIAGNOSTICS_PREFERENCES, async (raw): Promise<T.DiagnosticsPreferencesIPC> => {
+      const p = isPlainObj(raw) ? (raw as T.DiagnosticsPreferencesPatchIPC) : {};
+      const prefPatch: T.DesktopAppPreferencesPatch = { ...(typeof p.crashReportingEnabled === "boolean" ? { crashReportingEnabled: p.crashReportingEnabled } : {}), ...(typeof p.telemetryEnabled === "boolean" ? { telemetryEnabled: p.telemetryEnabled } : {}), ...(typeof p.offlineMode === "boolean" ? { offlineMode: p.offlineMode } : {}) };
+      if (Object.keys(prefPatch).length > 0) { this.state.preferences = { ...this.state.preferences, ...prefPatch }; this.saveState(); if (this.isUpdateDisabled()) this.setUpdateState({ status: "disabled" }); else if (this.updateState.status === "disabled") this.setUpdateState({ status: "idle" }); }
+      const edge = this.runningEdge;
+      if (edge && typeof edge.updateDiagnosticsPreferences === "function") return edge.updateDiagnosticsPreferences(p);
+      return { installId: this.state.deviceId, crashReportingEnabled: this.state.preferences.crashReportingEnabled !== false, telemetryEnabled: this.state.preferences.telemetryEnabled !== false, offlineMode: this.isOfflineUpdateMode(), ingestUrl: p.ingestUrl || process.env["FDBASE_INGEST_URL"] || "https://ingest.fdbase.com" };
+    });
+    sh(S.RESET_DIAGNOSTICS_ID, () => this.requireEdge().resetDiagnosticsId());
+    sh(S.LIST_PENDING_CRASHES, async (): Promise<T.PendingCrashReportIPC[]> => {
+      const edge = this.runningEdge;
+      if (edge && typeof edge.listPendingCrashes === "function") { await this.drainFallbackCrashes(edge); return (await edge.listPendingCrashes()).crashes; }
+      return this.readFallbackCrashes();
+    });
+    sh(S.SUBMIT_PENDING_CRASH, (id, raw) => {
+      if (this.isOfflineUpdateMode()) throw ipcErr("OFFLINE_MODE", "offline_mode_active");
+      const crashId = reqCleanStr(id, 80, "crashId"), inp = isPlainObj(raw) ? (raw as T.SubmitCrashInputIPC) : undefined;
+      return this.requireEdge().submitPendingCrash(crashId, inp);
+    });
+    sh(S.DISMISS_PENDING_CRASH, async (id): Promise<boolean> => {
+      const crashId = reqCleanStr(id, 80, "crashId");
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(crashId)) throw ipcErr("INVALID_INPUT", "crashId");
+      const localFile = path.join(this.pendingCrashesFallbackDir(), `pending-${crashId}.json`);
+      let localRemoved = false;
+      if (fs.existsSync(localFile)) { try { fs.unlinkSync(localFile); localRemoved = true; } catch { /* ignore */ } }
+      const edge = this.runningEdge;
+      return edge && typeof edge.dismissPendingCrash === "function" ? Boolean((await edge.dismissPendingCrash(crashId)).dismissed || localRemoved) : localRemoved;
+    });
+    sh(S.SUBMIT_FEEDBACK, async (raw): Promise<T.FeedbackSubmitResultIPC> => {
+      if (!isPlainObj(raw)) throw ipcErr("INVALID_INPUT", "feedback");
+      const message = reqCleanStr(raw["message"], 32_768, "message"), category = typeof raw["category"] === "string" && raw["category"].trim() ? raw["category"].trim() : "bug";
+      const contact = typeof raw["contact"] === "string" && raw["contact"].trim() ? raw["contact"].trim().slice(0, 256) : undefined, includeDiagnostics = raw["includeDiagnostics"] !== false;
+      const logTail = includeDiagnostics ? (this.edgeSupervisor?.getRecentLogs?.() ?? []).slice(-80).map((l) => `${l.timestamp} [${l.level}] ${l.message}`) : [];
+      const screenshots = Array.isArray(raw["screenshots"]) ? (raw["screenshots"] as T.FeedbackScreenshotIPC[]).slice(0, 3) : [];
+      let exportPath = typeof raw["exportPath"] === "string" && raw["exportPath"].trim() ? raw["exportPath"].trim() : undefined;
+      if (this.isOfflineUpdateMode() && !exportPath) {
+        const picked = await this.electron.dialog?.showSaveDialog?.({ defaultPath: "fdbase-feedback-bundle.json" });
+        if (!picked || picked.canceled || !picked.filePath) return { ok: false, canceled: true, errorCode: "OFFLINE_MODE" };
+        exportPath = picked.filePath;
+      }
+      const edge = this.runningEdge;
+      if (edge && typeof edge.submitFeedback === "function") return edge.submitFeedback({ category, message, ...(contact ? { contact } : {}), includeDiagnostics, screenshots, logTail, ...(exportPath ? { exportPath } : {}) });
+      if (this.isOfflineUpdateMode() && exportPath) {
+        const bundle = { bundleKind: "fdbase_offline_feedback_bundle", wireVersion: "v1", generatedAt: new Date().toISOString(), feedbackId: crypto.randomUUID(), category, message: sanitizeFallbackText(message), ...(contact ? { contact } : {}), includeDiagnostics, ...(includeDiagnostics ? { diagnosticsSummary: { appVersion: this.electron.app.getVersion(), os: process.platform, arch: process.arch }, recentCrashes: this.readFallbackCrashes().slice(0, 5), logTail: logTail.map(sanitizeFallbackText) } : {}) };
+        fs.writeFileSync(exportPath, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+        return { ok: true, feedbackId: bundle.feedbackId, offlineExported: true, exportedPath: exportPath };
+      }
+      throw ipcErr(this.isOfflineUpdateMode() ? "OFFLINE_MODE" : "EDGE_UNAVAILABLE");
+    });
     sh(S.GET_APP_PREFERENCES, () => ({ ...this.state.preferences }));
     sh(S.SET_APP_PREFERENCES, (p) => {
       const patch = sanitizePreferencesPatch(p, this.allowLoopbackFeed());
       this.state.preferences = { ...this.state.preferences, ...patch };
       if (this.electron.nativeTheme && this.state.preferences.themeSource) this.electron.nativeTheme.themeSource = this.state.preferences.themeSource;
       if (patch.launchAtLogin !== undefined) this.electron.app.setLoginItemSettings?.({ openAtLogin: patch.launchAtLogin });
+      if (patch.crashReportingEnabled !== undefined || patch.telemetryEnabled !== undefined || patch.offlineMode !== undefined) void this.runningEdge?.updateDiagnosticsPreferences?.({ crashReportingEnabled: this.state.preferences.crashReportingEnabled !== false, telemetryEnabled: this.state.preferences.telemetryEnabled !== false, offlineMode: this.isOfflineUpdateMode() }).catch(() => {});
       this.syncQuickCaptureShortcut(); this.saveState(); this.syncViewBounds(); this.pushChromeState();
       if (this.isUpdateDisabled()) this.setUpdateState({ status: "disabled" });
       else if (this.updateState.status === "disabled") this.setUpdateState({ status: "idle" });
@@ -754,7 +861,7 @@ export class FDBaseDesktopApp {
     sh(S.CHROME_ACTION, async (i) => {
       if (!isPlainObj(i)) return false;
       const action = i["action"] as T.ChromeActionInput["action"], serverId = typeof i["serverId"] === "string" ? i["serverId"] : undefined, wc = this.activeServerWc();
-      const ops: Record<T.ChromeActionInput["action"], () => unknown> = { back: () => wcGoBack(wc), forward: () => wcGoForward(wc), reload: () => wc?.reload?.(), "force-reload": () => wc?.reloadIgnoringCache?.(), "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"), "open-quick-capture": () => this.openQuickCapture(), "switch-server": () => (serverId ? this.switchServer(serverId) : undefined) };
+      const ops: Record<T.ChromeActionInput["action"], () => unknown> = { back: () => wcGoBack(wc), forward: () => wcGoForward(wc), reload: () => wc?.reload?.(), "force-reload": () => wc?.reloadIgnoringCache?.(), "open-launcher": () => this.openShellRoute("/"), "open-prefs": () => this.openShellRoute("/preferences"), "open-quick-capture": () => this.openQuickCapture(), "open-feedback": () => this.openFeedbackModal(), "switch-server": () => (serverId ? this.switchServer(serverId) : undefined) };
       if (Object.hasOwn(ops, action)) await ops[action]();
       return true;
     });
@@ -1112,12 +1219,15 @@ export class FDBaseDesktopApp {
         { role: "close" },
       ] },
       { role: "editMenu" }, { role: "viewMenu" }, { role: "windowMenu" },
+      { label: isZh ? "帮助" : "Help", submenu: [
+        { id: "open-feedback", label: isZh ? "帮助与问题反馈…" : "Help & Feedback…", click: () => this.openFeedbackModal() },
+      ] },
     ];
     this.electron.Menu.setApplicationMenu(this.electron.Menu.buildFromTemplate(tpl));
   }
 
   private loadState(): PersistedShellState {
-    const defPrefs: T.DesktopAppPreferences = { launchAtLogin: false, minimizeToTray: true, showTopChrome: true, quickCaptureEnabled: true, autoUpdateEnabled: true, offlineMode: false };
+    const defPrefs: T.DesktopAppPreferences = { launchAtLogin: false, minimizeToTray: true, crashReportingEnabled: true, telemetryEnabled: true, showTopChrome: true, quickCaptureEnabled: true, autoUpdateEnabled: true, offlineMode: false };
     try {
       const r = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as unknown;
       if (!isPlainObj(r)) throw new Error("corrupt_state");

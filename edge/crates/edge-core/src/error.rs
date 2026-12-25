@@ -48,6 +48,9 @@ pub enum EdgeError {
     #[error("discovery error: {0}")]
     Discovery(String),
 
+    #[error("diagnostics error ({code}): {message}")]
+    Diagnostics { code: &'static str, message: String },
+
     #[error("timeout: {0}")]
     Timeout(String),
 

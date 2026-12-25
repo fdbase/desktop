@@ -3501,3 +3501,18 @@ details.l2-disclosure[open] summary .svg-icon {
   animation-delay: 0ms !important;
   animation-iteration-count: 1 !important;
 }
+
+/* ADR-0009 Crash Recovery Banner & Feedback Modal */
+.fdb-crash-banner { position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 900; max-width: 680px; margin: 0 auto; padding: 14px 16px; border-radius: var(--tone-radius-lg); border: 1px solid var(--tone-border); background: var(--tone-bg-surface); color: var(--tone-ink); box-shadow: var(--tone-shadow-lg); }
+.fdb-diag-title { font-weight: 600; font-size: var(--tone-text-sm); margin-bottom: 6px; }
+.fdb-diag-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.fdb-diag-input, .fdb-diag-textarea { width: 100%; box-sizing: border-box; flex: 1 1 200px; min-width: 0; padding: 7px 10px; border-radius: var(--tone-radius-md); border: 1px solid var(--tone-border); background: var(--tone-bg); color: var(--tone-ink); font-size: var(--tone-text-sm); }
+.fdb-diag-textarea { resize: vertical; }
+.fdb-diag-details { margin-top: 8px; font-size: var(--tone-text-xs); color: var(--tone-ink-muted); }
+.fdb-diag-details summary { cursor: pointer; }
+.fdb-diag-pre { margin: 8px 0 0; max-height: 120px; overflow: auto; font-size: var(--tone-text-xs); padding: 8px; border-radius: var(--tone-radius-sm); background: var(--tone-bg-subtle); color: var(--tone-ink-muted); white-space: pre-wrap; word-break: break-word; }
+.fdb-feedback-backdrop { position: fixed; inset: 0; z-index: 950; background: var(--tone-overlay-backdrop, rgba(0, 0, 0, 0.38)); display: flex; align-items: center; justify-content: center; }
+.fdb-feedback-modal { width: min(480px, calc(100vw - 32px)); padding: 20px; border-radius: var(--tone-radius-lg); border: 1px solid var(--tone-border); background: var(--tone-bg-surface); color: var(--tone-ink); display: flex; flex-direction: column; gap: 12px; box-shadow: var(--tone-shadow-xl, var(--tone-shadow-lg)); }
+.fdb-diag-check { display: flex; gap: 8px; align-items: center; font-size: var(--tone-text-xs); cursor: pointer; }
+.fdb-diag-status { font-size: var(--tone-text-xs); color: var(--tone-ink-muted); min-height: 16px; }
+.fdb-diag-actions { display: flex; justify-content: flex-end; gap: 8px; }

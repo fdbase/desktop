@@ -18,6 +18,9 @@ export const SHELL_IPC_CHANNELS = Object.freeze({
   GET_COMPANION_CONFIG: "fdbase:shell:companion:config", SET_COMPANION_POLICY: "fdbase:shell:companion:policy:set", SYNC_COMPANION: "fdbase:shell:companion:sync", UNSYNC_COMPANION: "fdbase:shell:companion:unsync",
   GET_FILE_CACHE_STATS: "fdbase:shell:file-cache:stats", CLEAR_FILE_CACHE: "fdbase:shell:file-cache:clear", SEND_TEST_NOTIFICATION: "fdbase:shell:notify:test",
   GET_DIAGNOSTICS: "fdbase:shell:diagnostics:get", EXPORT_DIAGNOSTICS: "fdbase:shell:diagnostics:export",
+  GET_DIAGNOSTICS_PREFERENCES: "fdbase:shell:diagnostics:prefs:get", UPDATE_DIAGNOSTICS_PREFERENCES: "fdbase:shell:diagnostics:prefs:set", RESET_DIAGNOSTICS_ID: "fdbase:shell:diagnostics:reset-id",
+  LIST_PENDING_CRASHES: "fdbase:shell:crashes:list", SUBMIT_PENDING_CRASH: "fdbase:shell:crashes:submit", DISMISS_PENDING_CRASH: "fdbase:shell:crashes:dismiss",
+  SUBMIT_FEEDBACK: "fdbase:shell:feedback:submit",
   CHROME_ACTION: "fdbase:shell:chrome:action", GET_CHROME_STATE: "fdbase:shell:chrome:state", OPEN_EXTERNAL: "fdbase:shell:open-external",
   UPDATE_CHECK: "fdbase:update:check", UPDATE_DOWNLOAD: "fdbase:update:download", UPDATE_INSTALL: "fdbase:update:install", GET_UPDATE_STATE: "fdbase:update:state",
   EVENT_CHROME_STATE: "fdbase:event:chrome-state", EVENT_SHELL_ROUTE: "fdbase:event:shell-route", EVENT_UPDATE_STATE: "fdbase:event:update-state",
@@ -29,7 +32,7 @@ const reqStr = (v: unknown, n: string): string => {
 };
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
-const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "open-quick-capture", "switch-server"]);
+const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "open-quick-capture", "open-feedback", "switch-server"]);
 const pickUpdateServer = (raw: unknown): T.UpdateServerInput => {
   if (!isObj(raw)) return {};
   return {
@@ -55,10 +58,16 @@ const pickCaps = (raw: unknown): T.LocalCapabilitiesPatch => !isObj(raw) ? {} : 
 const pickPrefs = (raw: unknown): T.DesktopAppPreferencesPatch => {
   if (!isObj(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const k of ["launchAtLogin", "minimizeToTray", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
+  for (const k of ["launchAtLogin", "minimizeToTray", "crashReportingEnabled", "telemetryEnabled", "showTopChrome", "quickCaptureEnabled", "notificationsEnabled", "notifyOnlyWhenUnfocused", "notifyApprovals", "notifyAgentEvents", "notifyMeetings", "notifyWatchFolder", "autoUpdateEnabled", "offlineMode"] as const) if (typeof raw[k] === "boolean") out[k] = raw[k];
   if (typeof raw["themeSource"] === "string") out["themeSource"] = raw["themeSource"];
   if (raw["customUpdateFeedUrl"] === null || typeof raw["customUpdateFeedUrl"] === "string") out["customUpdateFeedUrl"] = raw["customUpdateFeedUrl"];
   return out as T.DesktopAppPreferencesPatch;
+};
+const pickDiagPrefs = (raw: unknown): T.DiagnosticsPreferencesPatchIPC => !isObj(raw) ? {} : {
+  ...(typeof raw["crashReportingEnabled"] === "boolean" ? { crashReportingEnabled: raw["crashReportingEnabled"] } : {}),
+  ...(typeof raw["telemetryEnabled"] === "boolean" ? { telemetryEnabled: raw["telemetryEnabled"] } : {}),
+  ...(typeof raw["offlineMode"] === "boolean" ? { offlineMode: raw["offlineMode"] } : {}),
+  ...(optStr(raw["ingestUrl"]) ? { ingestUrl: optStr(raw["ingestUrl"]) } : {}),
 };
 
 export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
@@ -132,6 +141,19 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
     sendTestNotification: () => ipc.invoke(C.SEND_TEST_NOTIFICATION) as Promise<boolean>,
     getDiagnostics: () => ipc.invoke(C.GET_DIAGNOSTICS) as Promise<T.DiagnosticsSnapshotIPC>,
     exportDiagnostics: () => ipc.invoke(C.EXPORT_DIAGNOSTICS) as Promise<{ readonly canceled: boolean; readonly path?: string }>,
+    getDiagnosticsPreferences: () => ipc.invoke(C.GET_DIAGNOSTICS_PREFERENCES) as Promise<T.DiagnosticsPreferencesIPC>,
+    updateDiagnosticsPreferences: (p: T.DiagnosticsPreferencesPatchIPC) => ipc.invoke(C.UPDATE_DIAGNOSTICS_PREFERENCES, pickDiagPrefs(p)) as Promise<T.DiagnosticsPreferencesIPC>,
+    resetDiagnosticsId: () => ipc.invoke(C.RESET_DIAGNOSTICS_ID) as Promise<T.DiagnosticsPreferencesIPC>,
+    listPendingCrashes: () => ipc.invoke(C.LIST_PENDING_CRASHES) as Promise<T.PendingCrashReportIPC[]>,
+    submitPendingCrash: (id: string, i?: T.SubmitCrashInputIPC) => safe(() => ipc.invoke(C.SUBMIT_PENDING_CRASH, reqStr(id, "crashId"), isObj(i) ? { ...(optStr(i["userNote"]) ? { userNote: optStr(i["userNote"]) } : {}), ...(optStr(i["contact"]) ? { contact: optStr(i["contact"]) } : {}) } : undefined) as Promise<T.SubmitCrashResultIPC>),
+    dismissPendingCrash: (id: string) => safe(() => ipc.invoke(C.DISMISS_PENDING_CRASH, reqStr(id, "crashId")) as Promise<boolean>),
+    submitFeedback: (i: T.FeedbackSubmitInputIPC) => safe(() => ipc.invoke(C.SUBMIT_FEEDBACK, {
+      category: optStr(i?.category) ?? "bug", message: reqStr(i?.message, "message"),
+      ...(optStr(i?.contact) ? { contact: optStr(i?.contact) } : {}),
+      includeDiagnostics: i?.includeDiagnostics !== false,
+      ...(Array.isArray(i?.screenshots) ? { screenshots: i.screenshots.slice(0, 3).filter(isObj).map((s) => ({ ...(optStr(s["filename"]) ? { filename: optStr(s["filename"]) } : {}), ...(optStr(s["mimeType"]) ? { mimeType: optStr(s["mimeType"]) } : {}), dataBase64: reqStr(s["dataBase64"], "dataBase64") })) } : {}),
+      ...(optStr(i?.exportPath) ? { exportPath: optStr(i?.exportPath) } : {}),
+    }) as Promise<T.FeedbackSubmitResultIPC>),
     getChromeState: () => ipc.invoke(C.GET_CHROME_STATE) as Promise<T.ChromeStateIPC>,
     sendChromeAction: (i: T.ChromeActionInput) => safe(() => { if (!i || typeof i.action !== "string" || !CHROME_ACTIONS.has(i.action)) throw new Error("[INVALID_INPUT] action"); return ipc.invoke(C.CHROME_ACTION, { action: i.action, ...(optStr(i.serverId) ? { serverId: optStr(i.serverId) } : {}) }) as Promise<boolean>; }),
     onChromeState: (fn: (state: T.ChromeStateIPC) => void) => sub<T.ChromeStateIPC>(C.EVENT_CHROME_STATE, "serverTitle", fn),

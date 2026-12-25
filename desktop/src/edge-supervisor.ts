@@ -33,6 +33,7 @@ export interface EdgeSupervisorOptions {
   readonly ipcMaxSockets?: number; readonly audioLevelThrottleMs?: number; readonly localRunEventBatchMs?: number; readonly isPackaged?: boolean;
   readonly autoRestartOnCrash?: boolean; readonly maxCrashRestarts?: number; readonly crashBackoffBaseMs?: number; readonly sseReconnectBaseMs?: number;
   readonly maxIpcResponseBytes?: number; readonly maxSseBufferBytes?: number; readonly onRestarted?: () => void | Promise<void>;
+  readonly onUnexpectedExit?: (info: { readonly code: number | null; readonly signal: NodeJS.Signals | null; readonly recentLogs: readonly EdgeLogEntry[] }) => void;
   readonly logger?: { info(m: string, ...a: unknown[]): void; warn(m: string, ...a: unknown[]): void; error(m: string, ...a: unknown[]): void };
 }
 
@@ -53,8 +54,8 @@ export function resolveEdgeBinaryPath(overridePath?: string, opts?: { readonly i
 
 export class EdgeIpcError extends Error {
   readonly statusCode: number; readonly errorCode: T.DesktopErrorCode; readonly rawDetail: string;
-  constructor(statusCode: number, rawDetail: string) {
-    const errorCode: T.DesktopErrorCode = statusCode === 404 ? "SERVER_NOT_FOUND" : (`HTTP_${statusCode}` as T.DesktopErrorCode);
+  constructor(statusCode: number, rawDetail: string, explicitCode?: string) {
+    const errorCode: T.DesktopErrorCode = (explicitCode && /^[A-Z0-9_]+$/.test(explicitCode) ? explicitCode : statusCode === 404 ? "SERVER_NOT_FOUND" : `HTTP_${statusCode}`) as T.DesktopErrorCode;
     super(`[${errorCode}] ${rawDetail}`);
     this.name = "EdgeIpcError"; this.statusCode = statusCode; this.errorCode = errorCode; this.rawDetail = rawDetail;
   }
@@ -136,6 +137,7 @@ export class EdgeSupervisor {
           this.destroyIpcAgent();
           this.child = this.ipcToken = this.socketPath = this.healthInfo = this.exitPromise = null;
           this.recordLog("warn", `exited unexpectedly (code=${code}, sig=${sig})`);
+          try { this.opts.onUnexpectedExit?.({ code, signal: sig, recentLogs: this.getRecentLogs() }); } catch { /* ignore */ }
           this.scheduleCrashRestart();
         }
         resolve(code);
@@ -251,7 +253,7 @@ export class EdgeSupervisor {
           let parsed: unknown = {};
           if (text.trim()) { try { parsed = JSON.parse(text); } catch { parsed = { raw: text }; } }
           if (status >= 200 && status < 300) resolve(parsed as R);
-          else { const p = parsed as { error?: string; message?: string }; reject(new EdgeIpcError(status, p.error || p.message || `Edge IPC ${method} ${urlPath} failed (${status})`)); }
+          else { const p = parsed as { code?: string; error?: string; message?: string }; reject(new EdgeIpcError(status, p.error || p.message || `Edge IPC ${method} ${urlPath} failed (${status})`, p.code)); }
         });
       });
       req.setTimeout(timeoutMs, () => { fail(new Error(`[TIMEOUT] Edge IPC ${method} ${urlPath}`)); req.destroy(); });
@@ -421,4 +423,13 @@ export class EdgeSupervisor {
   stopNativeRecording = () => this.requestJson<T.NativeRecordingStopResult>("POST", "/v1/audio/stop");
   listSpooledAudio = (serverId: string) => this.requestJson<{ entries: T.SpooledAudioEntry[] }>("GET", `/v1/audio/spool/${encodeURIComponent(serverId)}`);
   deleteSpooledAudio = (serverId: string, id: string) => this.requestJson<{ deleted: boolean }>("DELETE", `/v1/audio/spool/${encodeURIComponent(serverId)}/${encodeURIComponent(id)}`);
+  getDiagnosticsPreferences = () => this.requestJson<T.DiagnosticsPreferencesIPC>("GET", "/v1/diagnostics/preferences");
+  updateDiagnosticsPreferences = (patch: T.DiagnosticsPreferencesPatchIPC) => this.requestJson<T.DiagnosticsPreferencesIPC>("PATCH", "/v1/diagnostics/preferences", patch);
+  resetDiagnosticsId = () => this.requestJson<T.DiagnosticsPreferencesIPC>("POST", "/v1/diagnostics/reset-id");
+  listPendingCrashes = () => this.requestJson<{ crashes: T.PendingCrashReportIPC[] }>("GET", "/v1/diagnostics/crashes/pending");
+  recordCrash = (input: T.RecordCrashInputIPC) => this.requestJson<{ ok: boolean; recorded: boolean; crash: T.PendingCrashReportIPC | null }>("POST", "/v1/diagnostics/crashes/record", input);
+  submitPendingCrash = (id: string, input?: T.SubmitCrashInputIPC) => this.requestJson<T.SubmitCrashResultIPC>("POST", `/v1/diagnostics/crashes/${encodeURIComponent(id)}/submit`, input ?? {});
+  dismissPendingCrash = (id: string) => this.requestJson<{ ok: boolean; dismissed: boolean }>("DELETE", `/v1/diagnostics/crashes/${encodeURIComponent(id)}`);
+  submitFeedback = (input: T.FeedbackSubmitInputIPC) => this.requestJson<T.FeedbackSubmitResultIPC>("POST", "/v1/diagnostics/feedback", input, true, 30_000);
+  flushTelemetry = (counts?: Record<string, number>, force?: boolean) => this.requestJson<{ ok: boolean; sent: boolean; reason?: string }>("POST", "/v1/diagnostics/telemetry/flush", counts || force ? { counts: counts ?? {}, force: Boolean(force) } : {});
 }

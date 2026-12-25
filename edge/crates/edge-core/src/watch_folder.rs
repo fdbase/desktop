@@ -18,7 +18,9 @@ use fastcdc::v2020::FastCDC;
 use futures_util::future::try_join_all;
 use ignore::WalkBuilder;
 use notify::RecursiveMode;
-use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
+use notify_debouncer_full::{
+    DebounceEventResult, Debouncer, RecommendedCache, new_debouncer, new_debouncer_opt,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
@@ -815,8 +817,17 @@ impl WatchUploader for SpaceVfsUploader {
     }
 }
 
+enum ActiveDebouncer {
+    Recommended {
+        _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    },
+    Poll {
+        _debouncer: Debouncer<notify::PollWatcher, RecommendedCache>,
+    },
+}
+
 struct ActiveWatcherHandle {
-    _debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    _debouncer: ActiveDebouncer,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1028,26 +1039,46 @@ impl WatchFolderManager {
             };
         let root = PathBuf::from(&cfg.local_dir);
         let (tx, mut rx) = mpsc::channel::<Vec<PathBuf>>(64);
+        let tx_poll = tx.clone();
 
-        let mut debouncer =
-            new_debouncer(self.debounce, None, move |result: DebounceEventResult| {
+        let make_handler = |sender: mpsc::Sender<Vec<PathBuf>>| {
+            move |result: DebounceEventResult| {
                 if let Ok(events) = result {
                     let paths: Vec<PathBuf> =
                         events.into_iter().flat_map(|ev| ev.event.paths).collect();
                     if !paths.is_empty() {
-                        let _ = tx.blocking_send(paths);
+                        let _ = sender.blocking_send(paths);
                     }
                 }
-            })
-            .map_err(|e| {
-                EdgeError::WatchFolder(format!("failed to create notify debouncer: {e}"))
-            })?;
+            }
+        };
 
-        debouncer
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(|e| {
-                EdgeError::WatchFolder(format!("failed to watch '{}': {e}", root.display()))
-            })?;
+        let active_debouncer = match new_debouncer(self.debounce, None, make_handler(tx))
+            .and_then(|mut deb| deb.watch(&root, RecursiveMode::Recursive).map(|()| deb))
+        {
+            Ok(deb) => ActiveDebouncer::Recommended { _debouncer: deb },
+            Err(_) => {
+                let poll_cfg = notify::Config::default().with_poll_interval(self.debounce);
+                let mut poll_deb = new_debouncer_opt::<_, notify::PollWatcher, RecommendedCache>(
+                    self.debounce,
+                    None,
+                    make_handler(tx_poll),
+                    RecommendedCache::new(),
+                    poll_cfg,
+                )
+                .map_err(|e| {
+                    EdgeError::WatchFolder(format!("failed to create fallback poll watcher: {e}"))
+                })?;
+                poll_deb
+                    .watch(&root, RecursiveMode::Recursive)
+                    .map_err(|e| {
+                        EdgeError::WatchFolder(format!("failed to watch '{}': {e}", root.display()))
+                    })?;
+                ActiveDebouncer::Poll {
+                    _debouncer: poll_deb,
+                }
+            }
+        };
 
         let mgr = Arc::clone(self);
         let folder_id = cfg.id.clone();
@@ -1063,7 +1094,7 @@ impl WatchFolderManager {
         if let Some(old) = watchers.insert(
             cfg.id.clone(),
             ActiveWatcherHandle {
-                _debouncer: debouncer,
+                _debouncer: active_debouncer,
                 task,
             },
         ) {

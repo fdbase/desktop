@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use edge_audio::{AudioEngine, StartCaptureRequest};
 use edge_core::compute_node::LocalCapabilities;
 use edge_core::credentials::HybridCredentialStore;
+use edge_core::diagnostics::{DiagnosticsManager, install_panic_hook};
 use edge_core::discovery::default_edge_data_dir;
 #[cfg(unix)]
 use edge_core::ipc::resolve_default_unix_socket_path;
@@ -176,6 +177,8 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(default_edge_data_dir);
+    // Arm synchronous redacted Rust panic persistence as early as data_dir is known.
+    install_panic_hook(&data_dir, env!("CARGO_PKG_VERSION"));
     let shutdown = ShutdownController::default();
 
     // 1. Acquire 256-bit IPC token + app_version via stdin first-line JSON handshake
@@ -196,12 +199,14 @@ async fn main() -> Result<()> {
         shutdown.spawn_stdin_eof_watcher(stdin_reader);
         hs
     };
+    install_panic_hook(&data_dir, &handshake.app_version);
 
     // Arm Defense Lines 2 & 3: macOS kqueue / getppid parent exit watchdog + OS signal handlers
     shutdown.spawn_parent_exit_watcher();
     shutdown.spawn_signal_handlers();
 
     // 2. Initialize edge-core + edge-audio subsystems with real Space VFS uploader
+    let diagnostics = DiagnosticsManager::open(&data_dir, &handshake.app_version)?;
     let credentials = Arc::new(HybridCredentialStore::open(&data_dir, cli.file_keystore)?);
     let servers = Arc::new(RwLock::new(load_persisted_servers(&data_dir)));
     let node_bindings = RwLock::new(load_persisted_bindings(&data_dir));
@@ -248,6 +253,7 @@ async fn main() -> Result<()> {
         credentials,
         task_executor,
         watch_manager: watch_manager.clone(),
+        diagnostics: Some(diagnostics),
         compute_node: RwLock::new(None),
         compute_node_cancel: Mutex::new(None),
         local_capabilities: RwLock::new(LocalCapabilities::default()),
@@ -364,6 +370,7 @@ mod tests {
             credentials: creds,
             task_executor: exec,
             watch_manager: watch,
+            diagnostics: Some(DiagnosticsManager::open(dir, "0.3.0").unwrap()),
             compute_node: RwLock::new(None),
             compute_node_cancel: Mutex::new(None),
             local_capabilities: RwLock::new(LocalCapabilities::default()),
