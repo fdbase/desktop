@@ -19,13 +19,22 @@ path = "src/main.rs"
 edge-core = { path = "../edge-core" }
 edge-audio = { path = "../edge-audio" }
 tokio.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
 axum.workspace = true
+reqwest.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

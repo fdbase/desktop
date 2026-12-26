@@ -60,19 +60,19 @@ const PREF_SEARCH_INDEX = [
   { id: "section-companion", tab: "companion", titleKey: "searchItemCompanion", tabKey: "navCompanion", kw: "外部工具同步 cursor claude code codex companion sync" },
 ];
 
-function formatCompactBytes(bytes) {
+function formatCompactBytes(bytes: number): string {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function focusElement(node) {
+function focusElement(node: HTMLElement | null): void {
   const target = /** @type {any} */ (node);
   if (target && typeof target.focus === "function") target.focus();
 }
 
-function buildMiniWindow(themeAttr) {
+function buildMiniWindow(themeAttr: string): HTMLDivElement {
   return el(
     "div",
     { className: "theme-preview-window", attrs: { "data-theme": themeAttr } },
@@ -94,7 +94,7 @@ function buildMiniWindow(themeAttr) {
   );
 }
 
-function buildThemePreview(kind) {
+function buildThemePreview(kind: string): HTMLDivElement {
   if (kind === "system") {
     return el(
       "div",
@@ -110,7 +110,7 @@ function buildThemePreview(kind) {
   return el("div", { className: "theme-preview", attrs: { "aria-hidden": "true" } }, buildMiniWindow(kind));
 }
 
-export function createPrefsController(deps) {
+export function createPrefsController(deps: Record<string, any>) {
   const {
     shellApi, viewPreferences, showOnly, showToast, copyToClipboard, isImeActive,
     applyTheme, getThemeSource, setLocalePreference, updateTopbar, initLauncherView,
@@ -119,16 +119,16 @@ export function createPrefsController(deps) {
   } = deps;
 
   let activePrefTab = "servers";
-  let selectedCapServerId = null;
-  let expandedPrefServerId = null;
-  let editingServerId = null;
+  let selectedCapServerId: string | null = null;
+  let expandedPrefServerId: string | null = null;
+  let editingServerId: string | null = null;
   let watchFolderAddOpen = false;
-  let updateStatusSubEl = null;
-  let updateActionBtnEl = null;
+  let updateStatusSubEl: HTMLElement | null = null;
+  let updateActionBtnEl: HTMLButtonElement | null = null;
   let searchBound = false;
-  let searchMatches = [];
+  let searchMatches: Array<{ id: string; tab: string; titleKey: string; tabKey: string; kw: string }> = [];
   let searchSelectedIdx = 0;
-  let highlightTimer = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   const renderSeq = { servers: 0, capabilities: 0, engines: 0, companion: 0, general: 0 };
 
   function isMacPlatform() {
@@ -138,7 +138,7 @@ export function createPrefsController(deps) {
 
   function syncSearchLocale() {
     const t = tr();
-    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const input = document.getElementById("prefs-search-input") as HTMLInputElement | null;
     const kbd = document.getElementById("prefs-search-kbd");
     const clearBtn = document.getElementById("prefs-search-clear");
     const results = document.getElementById("prefs-search-results");
@@ -152,7 +152,7 @@ export function createPrefsController(deps) {
   }
 
   function clearPrefsSearch() {
-    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const input = document.getElementById("prefs-search-input") as HTMLInputElement | null;
     const kbd = document.getElementById("prefs-search-kbd");
     const clearBtn = document.getElementById("prefs-search-clear");
     const results = document.getElementById("prefs-search-results");
@@ -169,7 +169,7 @@ export function createPrefsController(deps) {
     if (clearBtn) clearBtn.classList.add("hidden");
   }
 
-  function renderSearchResults(query) {
+  function renderSearchResults(query: string): void {
     const t = tr();
     const q = query.trim().toLowerCase();
     const kbd = document.getElementById("prefs-search-kbd");
@@ -189,8 +189,9 @@ export function createPrefsController(deps) {
     results.textContent = "";
 
     searchMatches = PREF_SEARCH_INDEX.filter((entry) => {
-      const title = (t[entry.titleKey] || "").toLowerCase();
-      const tabLabel = (t[entry.tabKey] || "").toLowerCase();
+      const td = t as Record<string, string>;
+      const title = (td[entry.titleKey] || "").toLowerCase();
+      const tabLabel = (td[entry.tabKey] || "").toLowerCase();
       return title.includes(q) || tabLabel.includes(q) || entry.kw.toLowerCase().includes(q);
     });
     if (searchSelectedIdx >= searchMatches.length) searchSelectedIdx = 0;
@@ -210,14 +211,14 @@ export function createPrefsController(deps) {
             attrs: { role: "option", "aria-selected": String(idx === searchSelectedIdx), "data-search-target": entry.id },
             onClick: () => void jumpToPrefSection(entry.tab, entry.id),
           },
-          el("span", { className: "prefs-search-hit-title", text: t[entry.titleKey] }),
-          el("span", { className: "prefs-search-hit-tab", text: t[entry.tabKey] }),
+          el("span", { className: "prefs-search-hit-title", text: (t as Record<string, string>)[entry.titleKey] }),
+          el("span", { className: "prefs-search-hit-tab", text: (t as Record<string, string>)[entry.tabKey] }),
         ),
       );
     });
   }
 
-  async function jumpToPrefSection(tab, sectionId) {
+  async function jumpToPrefSection(tab: string, sectionId: string): Promise<void> {
     clearPrefsSearch();
     const input = document.getElementById("prefs-search-input");
     if (input && typeof input.blur === "function") input.blur();
@@ -227,7 +228,7 @@ export function createPrefsController(deps) {
     if (!target) return;
     if (target.tagName === "DETAILS") {
       target.setAttribute("open", "");
-      /** @type {any} */ (target).open = true;
+      (target as HTMLDetailsElement).open = true;
     }
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ behavior: "smooth", block: "nearest" });
     if (highlightTimer !== null) clearTimeout(highlightTimer);
@@ -241,7 +242,7 @@ export function createPrefsController(deps) {
 
   function bindPrefsSearch() {
     if (searchBound) return;
-    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const input = document.getElementById("prefs-search-input") as HTMLInputElement | null;
     const clearBtn = document.getElementById("prefs-search-clear");
     if (!input) return;
     searchBound = true;
@@ -280,14 +281,14 @@ export function createPrefsController(deps) {
   }
 
   function focusSearch() {
-    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const input = document.getElementById("prefs-search-input") as HTMLInputElement | null;
     if (!input) return;
     input.focus();
     if (typeof input.select === "function") input.select();
   }
 
   function hasActiveSearch() {
-    const input = /** @type {HTMLInputElement | null} */ (document.getElementById("prefs-search-input"));
+    const input = document.getElementById("prefs-search-input") as HTMLInputElement | null;
     return Boolean(input && input.value.trim().length > 0);
   }
 
@@ -330,7 +331,7 @@ export function createPrefsController(deps) {
 
     let flatIdx = 0;
     for (const group of PREF_NAV_GROUPS) {
-      nav.appendChild(el("div", { className: "prefs-nav-group-label", text: t[group.groupKey] }));
+      nav.appendChild(el("div", { className: "prefs-nav-group-label", text: (t as Record<string, string>)[group.groupKey] }));
       for (const item of group.items) {
         const idx = flatIdx++;
         const btn = el(
@@ -342,7 +343,7 @@ export function createPrefsController(deps) {
             onClick: () => void switchPrefTab(item.id),
           },
           createSvgIcon(item.icon),
-          el("span", { text: t[item.key] }),
+          el("span", { text: (t as Record<string, string>)[item.key] }),
         );
         btn.addEventListener("keydown", (e) => {
           if (isImeActive(e)) return;
@@ -383,10 +384,10 @@ export function createPrefsController(deps) {
     updateTopbar();
 
     const focusTargetId = expandedPrefServerId;
-    if (focusTargetId && servers.some((s) => s.id === focusTargetId)) {
+    if (focusTargetId && servers.some((s: any) => s.id === focusTargetId)) {
       editingServerId = focusTargetId;
       expandedPrefServerId = null;
-    } else if (editingServerId && !servers.some((s) => s.id === editingServerId)) {
+    } else if (editingServerId && !servers.some((s: any) => s.id === editingServerId)) {
       editingServerId = null;
     }
 
@@ -400,7 +401,7 @@ export function createPrefsController(deps) {
     const activeServerId = getActiveServerId();
     const pendingDeleteServerId = getPendingDeleteServerId();
 
-    servers.forEach((srv, idx) => {
+    servers.forEach((srv: any, idx: number) => {
       const isActive = srv.id === activeServerId;
       const isEditing = srv.id === editingServerId;
       const item = el("div", { className: "workspace-item", attrs: { "data-server-id": srv.id } });
@@ -605,13 +606,13 @@ export function createPrefsController(deps) {
         }
 
         const extraPins = Array.isArray(srv.extraPinnedOrigins) ? srv.extraPinnedOrigins : [];
-        const normHttps = (v) => { const s = v.trim(); return !s ? "" : /^https?:\/\//i.test(s) ? s : `https://${s}`; };
+        const normHttps = (v: string) => { const s = v.trim(); return !s ? "" : /^https?:\/\//i.test(s) ? s : `https://${s}`; };
         editor.appendChild(createL2Disclosure(extraPins.length ? `${t.extraCertsTitle} (${extraPins.length})` : t.extraCertsTitle, (body) => {
           body.appendChild(el("div", { className: "row-sub", text: t.extraCertsDesc }));
           for (const pin of extraPins) {
             const rmBtn = el("button", { type: "button", className: "compact", text: t.clearPin, onClick: async () => {
               rmBtn.disabled = true;
-              try { const rest = extraPins.filter((x) => x.origin !== pin.origin); await shellApi.updateServer(srv.id, { extraPinnedOrigins: rest.length ? rest : null }); showToast(tr().pinCleared, { kind: "ok" }); await renderPrefsServersPanel(); }
+              try { const rest = extraPins.filter((x: any) => x.origin !== pin.origin); await shellApi.updateServer(srv.id, { extraPinnedOrigins: rest.length ? rest : null }); showToast(tr().pinCleared, { kind: "ok" }); await renderPrefsServersPanel(); }
               catch (err) { showToast(humanizeError(err), { kind: "err" }); rmBtn.disabled = false; }
             } });
             body.appendChild(el("div", { className: "workspace-cert-bar" },
@@ -624,16 +625,16 @@ export function createPrefsController(deps) {
             const origin = normHttps(originIn.value), spkiSha256 = fpIn.value.trim();
             if (!origin || !spkiSha256) { showToast(tr().errInvalidInput, { kind: "err" }); return; }
             addPinBtn.disabled = true;
-            try { await shellApi.updateServer(srv.id, { extraPinnedOrigins: [...extraPins.filter((x) => x.origin !== origin), { origin, spkiSha256 }] }); showToast(tr().saved, { kind: "ok" }); await renderPrefsServersPanel(); }
+            try { await shellApi.updateServer(srv.id, { extraPinnedOrigins: [...extraPins.filter((x: any) => x.origin !== origin), { origin, spkiSha256 }] }); showToast(tr().saved, { kind: "ok" }); await renderPrefsServersPanel(); }
             catch (err) { showToast(humanizeError(err), { kind: "err" }); addPinBtn.disabled = false; }
           };
           const addPinBtn = el("button", { type: "button", className: "compact primary", text: t.extraCertAdd, onClick: () => void addPin() });
           const inspectBtn = typeof shellApi.inspectServerCert === "function" ? el("button", { type: "button", className: "compact", text: t.extraCertInspect, onClick: async () => {
             const origin = normHttps(originIn.value);
             if (!origin) { showToast(tr().errInvalidUrl, { kind: "err" }); return; }
-            inspectBtn.disabled = true;
+            if (inspectBtn) inspectBtn.disabled = true;
             try { const info = await shellApi.inspectServerCert(origin); originIn.value = info.origin || origin; fpIn.value = info.spkiSha256 || ""; }
-            catch (err) { showToast(humanizeError(err), { kind: "err" }); } finally { inspectBtn.disabled = false; }
+            catch (err) { showToast(humanizeError(err), { kind: "err" }); } finally { if (inspectBtn) inspectBtn.disabled = false; }
           } }) : null;
           for (const inp of [originIn, fpIn]) inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !isImeActive(e)) void addPin(); });
           body.appendChild(el("div", { className: "extra-pin-form" }, originIn, fpIn, el("div", { className: "row-actions" }, inspectBtn, addPinBtn)));
@@ -672,7 +673,7 @@ export function createPrefsController(deps) {
       return;
     }
 
-    if (!selectedCapServerId || !servers.some((s) => s.id === selectedCapServerId)) {
+    if (!selectedCapServerId || !servers.some((s: any) => s.id === selectedCapServerId)) {
       selectedCapServerId = (active && active.id) || servers[0].id;
     }
 
@@ -709,12 +710,12 @@ export function createPrefsController(deps) {
             className: "compact notice-action-btn",
             text: t.signInToWorkspace,
             onClick: async () => {
-              signInBtn.disabled = true;
+              if (signInBtn) signInBtn.disabled = true;
               try {
                 await shellApi.switchServer(selectedCapServerId);
               } catch (err) {
                 showToast(humanizeError(err, tr().unreachable), { kind: "err" });
-                signInBtn.disabled = false;
+                if (signInBtn) signInBtn.disabled = false;
               }
             },
           })
@@ -756,7 +757,7 @@ export function createPrefsController(deps) {
       ["browserAutomation", t.groupBrowser, t.groupBrowserDesc, false],
       ["localCliAgents", t.groupCli, t.groupCliDesc, true],
       ["localModelBridge", t.groupModel, t.groupModelDesc, true],
-    ]) {
+    ] as Array<[string, string, string, boolean]>) {
       const { row, sw } = createSettingsToggleRow(
         label,
         desc,
@@ -895,7 +896,7 @@ export function createPrefsController(deps) {
           type: "button",
           className: "compact",
           onClick: async () => {
-            presetTmBtn.disabled = true;
+            if (presetTmBtn) presetTmBtn.disabled = true;
             try {
               const preset = await shellApi.getTencentMeetingWatchPreset();
               const spaceSlug = spaceInput.value.trim() || "personal";
@@ -919,7 +920,7 @@ export function createPrefsController(deps) {
             } catch (err) {
               showToast(humanizeError(err), { kind: "err" });
             } finally {
-              presetTmBtn.disabled = false;
+              if (presetTmBtn) presetTmBtn.disabled = false;
             }
           },
         }, t.tencentMeetingWatchPreset) : null;
@@ -1036,7 +1037,7 @@ export function createPrefsController(deps) {
     }
   }
 
-  async function renderPrefsEnginesPanel(forceScan) {
+  async function renderPrefsEnginesPanel(forceScan?: boolean): Promise<void> {
     const t = tr();
     const panel = document.getElementById("prefs-panel-engines");
     if (!panel || !shellApi) return;
@@ -1061,8 +1062,8 @@ export function createPrefsController(deps) {
     );
 
     const allAgents = discovery && Array.isArray(discovery.installed_agents) ? discovery.installed_agents : [];
-    const installedAgents = allAgents.filter((a) => a && a.available);
-    const missingAgents = allAgents.filter((a) => a && !a.available);
+    const installedAgents = allAgents.filter((a: any) => a && a.available);
+    const missingAgents = allAgents.filter((a: any) => a && !a.available);
 
     const cliGrp = el("div", { className: "settings-group pref-section", attrs: { "data-pref-section": "section-harnesses" } });
     if (installedAgents.length === 0) {
@@ -1104,7 +1105,7 @@ export function createPrefsController(deps) {
 
         const row = el("div", { className: "settings-row stack" }, top);
         if (srv.status === "online") {
-          const detailsList = Array.isArray(srv.model_details) && srv.model_details.length > 0 ? srv.model_details : Array.isArray(srv.models) ? srv.models.map((nameStr) => ({ name: nameStr })) : [];
+          const detailsList = Array.isArray(srv.model_details) && srv.model_details.length > 0 ? srv.model_details : Array.isArray(srv.models) ? srv.models.map((nameStr: string) => ({ name: nameStr })) : [];
           if (detailsList.length > 0) {
             const chips = el("div", { className: "chips-wrap" });
             for (const m of detailsList.slice(0, 12)) chips.appendChild(el("span", { className: "chip mono", text: m.name }));
@@ -1179,8 +1180,8 @@ export function createPrefsController(deps) {
     const activeTargetUrl = (companionCfg.status && companionCfg.status.activeServerUrl) || "";
     const resolvedTargetSrv =
       companionCfg.mode === "locked"
-        ? servers.find((s) => s.id === companionCfg.lockedServerId) || servers[0] || null
-        : active || servers.find((s) => s.id === activeServerId) || servers[0] || null;
+        ? servers.find((s: any) => s.id === companionCfg.lockedServerId) || servers[0] || null
+        : active || servers.find((s: any) => s.id === activeServerId) || servers[0] || null;
     const actText = activeTargetUrl && resolvedTargetSrv
       ? resolveFriendlyHostLabel(activeTargetUrl, displayServerTitle(resolvedTargetSrv))
       : activeTargetUrl
@@ -1285,12 +1286,12 @@ export function createPrefsController(deps) {
       { value: "dark", label: t.themeDark },
     ];
     const themeGrid = el("div", { className: "theme-cards-grid", attrs: { role: "radiogroup", "aria-label": t.themeLabel } });
-    const syncThemeCards = (val) => {
+    const syncThemeCards = (val: string) => {
       for (const c of themeGrid.querySelectorAll(".theme-card")) {
         c.setAttribute("aria-checked", String(c.getAttribute("data-theme-value") === val));
       }
     };
-    const selectTheme = async (nextTheme) => {
+    const selectTheme = async (nextTheme: string) => {
       if (nextTheme === activeThemeVal) return;
       const prevTheme = activeThemeVal;
       activeThemeVal = nextTheme;
@@ -1327,7 +1328,7 @@ export function createPrefsController(deps) {
           e.preventDefault();
           const targetCard = themeGrid.querySelectorAll(".theme-card")[nextIdx];
           if (targetCard) {
-            focusElement(targetCard);
+            focusElement(targetCard as HTMLElement);
             void selectTheme(themeOptions[nextIdx].value);
           }
         }
@@ -1353,7 +1354,7 @@ export function createPrefsController(deps) {
       [t.minimizeToTray, t.minimizeToTrayDesc, prefs.minimizeToTray !== false, "minimizeToTray"],
       [t.showTopChrome, t.showTopChromeDesc, prefs.showTopChrome !== false, "showTopChrome"],
       [t.quickCaptureToggle, t.quickCaptureDesc, prefs.quickCaptureEnabled !== false, "quickCaptureEnabled"],
-    ]) {
+    ] as Array<[string, string, boolean, string]>) {
       behGrp.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => { await shellApi.setAppPreferences({ [key]: nextVal }); showToast(tr().saved, { kind: "ok" }); }, showToast).row);
     }
     panel.appendChild(behGrp);
@@ -1377,7 +1378,7 @@ export function createPrefsController(deps) {
       [t.notifAgentTitle, t.notifAgentDesc, prefs.notifyAgentEvents !== false, "notifyAgentEvents"],
       [t.notifMeetingsTitle, t.notifMeetingsDesc, prefs.notifyMeetings !== false, "notifyMeetings"],
       [t.notifWatchFolderTitle, t.notifWatchFolderDesc, prefs.notifyWatchFolder !== false, "notifyWatchFolder"],
-    ]) {
+    ] as Array<[string, string, boolean, string]>) {
       notifChildren.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => { await shellApi.setAppPreferences({ [key]: nextVal }); showToast(tr().saved, { kind: "ok" }); }, showToast).row);
     }
     if (typeof shellApi.sendTestNotification === "function") {
@@ -1419,7 +1420,7 @@ export function createPrefsController(deps) {
           prefs.telemetryEnabled !== false,
           "telemetryEnabled",
         ],
-      ]) {
+      ] as Array<[string, string, boolean, string]>) {
         updGrp.appendChild(createSettingsToggleRow(title, desc, checked, async (nextVal) => {
           await shellApi.setAppPreferences({ [key]: nextVal });
           if ((key === "crashReportingEnabled" || key === "telemetryEnabled" || key === "offlineMode") && typeof shellApi.updateDiagnosticsPreferences === "function") {
@@ -1486,7 +1487,7 @@ export function createPrefsController(deps) {
             text: t.localFileCacheClear,
             disabled: cacheStats.fileCount === 0,
             onClick: async () => {
-              clearBtn.disabled = true;
+              if (clearBtn) clearBtn.disabled = true;
               try {
                 await shellApi.clearFileCache();
                 const nextStats = await shellApi.getFileCacheStats().catch(() => ({ fileCount: 0, totalBytes: 0, maxBytes: cacheStats.maxBytes }));
@@ -1494,7 +1495,7 @@ export function createPrefsController(deps) {
                 cacheMetricVal.textContent = nextStats.fileCount > 0 ? `${nextStats.fileCount} · ${formatCompactBytes(nextStats.totalBytes)}` : t.healthCacheEmpty;
                 showToast(tr().localFileCacheCleared, { kind: "ok" });
               } catch (err) {
-                clearBtn.disabled = false;
+                if (clearBtn) clearBtn.disabled = false;
                 showToast(humanizeError(err), { kind: "err" });
               }
             },
@@ -1590,7 +1591,7 @@ export function createPrefsController(deps) {
     }
   }
 
-  function switchPrefTab(tabName) {
+  function switchPrefTab(tabName: string): Promise<void> {
     if (highlightTimer !== null) {
       clearTimeout(highlightTimer);
       highlightTimer = null;
@@ -1616,7 +1617,7 @@ export function createPrefsController(deps) {
     return renderPrefsGeneralPanel();
   }
 
-  async function initPreferencesView(initialTab) {
+  async function initPreferencesView(initialTab?: string): Promise<void> {
     showOnly(viewPreferences, "preferences");
     setPendingDeleteServerId(null);
     watchFolderAddOpen = false;
@@ -1629,7 +1630,7 @@ export function createPrefsController(deps) {
     if (cachedAppInfo && verEl) {
       verEl.textContent = `v${cachedAppInfo.version}`;
     } else if (shellApi && verEl) {
-      void shellApi.getAppInfo().then((info) => {
+      void shellApi.getAppInfo().then((info: any) => {
         setAppInfo(info);
         if (info && info.platform && info.platform !== "darwin") document.body.classList.add("platform-nonmac");
         syncSearchLocale();
@@ -1686,6 +1687,6 @@ export function createPrefsController(deps) {
     clearPrefsSearch,
     handleEscape,
     getActivePrefTab: () => activePrefTab,
-    setExpandedPrefServerId: (id) => { expandedPrefServerId = id; },
+    setExpandedPrefServerId: (id: string | null) => { expandedPrefServerId = id; },
   };
 }

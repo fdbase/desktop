@@ -1,6 +1,6 @@
 import { tr } from "./i18n.js";
 
-const ERROR_CODE_DICT_KEY = Object.freeze({
+const ERROR_CODE_DICT_KEY: Readonly<Record<string, string>> = Object.freeze({
   NO_ACTIVE_SERVER: "errNoActiveServer",
   EDGE_UNAVAILABLE: "errEdgeUnavailable",
   AUDIO_UNAVAILABLE: "errAudioUnavailable",
@@ -31,11 +31,12 @@ const ERROR_CODE_DICT_KEY = Object.freeze({
  * Extracts a structured DesktopErrorCode from IPC result objects, Error.code,
  * or Electron-wrapped IPC error strings (`Error invoking remote method '...': Error: [CODE] ...`).
  */
-export function extractErrorCode(err) {
+export function extractErrorCode(err: unknown): string {
   if (!err) return "";
   if (typeof err === "object") {
-    if (typeof err.errorCode === "string" && err.errorCode.trim()) return err.errorCode.trim().toUpperCase();
-    if (typeof err.code === "string" && err.code.trim()) return err.code.trim().toUpperCase();
+    const obj = err as Record<string, unknown>;
+    if (typeof obj.errorCode === "string" && obj.errorCode.trim()) return obj.errorCode.trim().toUpperCase();
+    if (typeof obj.code === "string" && obj.code.trim()) return obj.code.trim().toUpperCase();
   }
   const raw = typeof err === "string" ? err.trim() : err instanceof Error ? err.message.trim() : "";
   if (!raw) return "";
@@ -46,8 +47,8 @@ export function extractErrorCode(err) {
   return "";
 }
 
-export function mapErrorCodeToHuman(code, fallback) {
-  const t = tr();
+export function mapErrorCodeToHuman(code: unknown, fallback?: string): string {
+  const t = tr() as Record<string, string>;
   const normalized = String(code || "").trim().toUpperCase();
   if (!normalized) return "";
   const dictKey = ERROR_CODE_DICT_KEY[normalized];
@@ -63,7 +64,7 @@ export function mapErrorCodeToHuman(code, fallback) {
  * Central Error-to-Human Boundary for Desktop Shell views.
  * Resolves structured `errorCode` first via O(1) table lookup; never leaks raw English errors to L0 UI.
  */
-export function humanizeError(err, fallback) {
+export function humanizeError(err: unknown, fallback?: string): string {
   const t = tr();
   const fb = fallback || t.actionFailed;
   const code = extractErrorCode(err);
@@ -71,13 +72,14 @@ export function humanizeError(err, fallback) {
     const mapped = mapErrorCodeToHuman(code);
     if (mapped) return mapped;
   }
+  const obj = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
   const raw =
     typeof err === "string"
       ? err.trim()
       : err instanceof Error
         ? err.message.trim()
-        : err && typeof err === "object" && typeof err.error === "string"
-          ? err.error.trim()
+        : obj && typeof obj.error === "string"
+          ? obj.error.trim()
           : "";
   if (!raw) return fb;
   if (/edge sidecar unavailable|fdbase-edge/i.test(raw)) return t.errEdgeUnavailable;
@@ -95,14 +97,14 @@ export function humanizeError(err, fallback) {
   return fb;
 }
 
-export function formatProbeDiagnostic(res) {
+export function formatProbeDiagnostic(res: { status?: string } | null | undefined): string {
   const t = tr();
   if (!res) return t.unreachable;
   if (res.status === "not_fdbase") return t.errNotFdbase;
   return humanizeError(res, t.unreachable);
 }
 
-export function describeOfflineReason(desc) {
+export function describeOfflineReason(desc: unknown): { human: string; code: string; isCert: boolean } {
   const t = tr();
   const raw = String(desc || "").trim();
   if (/ERR_CERT_|CERT_|SSL/i.test(raw)) {

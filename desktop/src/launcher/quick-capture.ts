@@ -1,22 +1,24 @@
 (() => {
+  type CaptureMode = "note" | "agent" | "task";
   const api = window.fdbaseQuickCapture;
+  const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-  const dialogEl = /** @type {HTMLElement | null} */ (document.querySelector(".qc-card"));
+  const dialogEl = document.querySelector<HTMLElement>(".qc-card");
   const modesContainer = document.querySelector(".qc-modes");
-  const modeButtons = /** @type {HTMLButtonElement[]} */ (Array.from(document.querySelectorAll(".qc-mode-pill")));
-  const serverLabelEl = document.getElementById("qc-server-label");
-  const escHintEl = document.getElementById("qc-esc-hint");
-  const inputEl = /** @type {HTMLTextAreaElement | null} */ (document.getElementById("qc-input"));
-  const attachmentEl = document.getElementById("qc-attachment");
-  const attachmentThumbEl = document.getElementById("qc-attachment-thumb");
-  const attachmentLabelEl = document.getElementById("qc-attachment-label");
-  const attachmentClearBtn = document.getElementById("qc-attachment-clear");
-  const pasteBtn = document.getElementById("qc-paste-btn");
-  const pasteLabelEl = document.getElementById("qc-paste-label");
-  const clipboardDotEl = document.getElementById("qc-clipboard-dot");
-  const toastEl = document.getElementById("qc-toast");
-  const shortcutHintEl = document.getElementById("qc-shortcut-hint");
-  const submitBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("qc-submit-btn"));
+  const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".qc-mode-pill"));
+  const serverLabelEl = $("qc-server-label");
+  const escHintEl = $("qc-esc-hint");
+  const inputEl = $<HTMLTextAreaElement>("qc-input");
+  const attachmentEl = $("qc-attachment");
+  const attachmentThumbEl = $<HTMLImageElement>("qc-attachment-thumb");
+  const attachmentLabelEl = $("qc-attachment-label");
+  const attachmentClearBtn = $<HTMLButtonElement>("qc-attachment-clear");
+  const pasteBtn = $<HTMLButtonElement>("qc-paste-btn");
+  const pasteLabelEl = $("qc-paste-label");
+  const clipboardDotEl = $("qc-clipboard-dot");
+  const toastEl = $("qc-toast");
+  const shortcutHintEl = $("qc-shortcut-hint");
+  const submitBtn = $<HTMLButtonElement>("qc-submit-btn");
 
   const COPY = {
     zh: {
@@ -26,17 +28,17 @@
         note: "速记进资料库",
         agent: "问 AI 员工",
         task: "记入待办",
-      },
+      } as Record<CaptureMode, string>,
       placeholders: {
         note: "记录灵感、摘录或会议片段…",
         agent: "直接向 AI 员工提问或派发任务…",
         task: "写下待办事项或跟进动作…",
-      },
+      } as Record<CaptureMode, string>,
       submitLabel: {
         note: "保存记录",
         agent: "发送提问",
         task: "保存待办",
-      },
+      } as Record<CaptureMode, string>,
       submitting: "处理中…",
       paste: "粘贴剪贴板",
       attachmentLabel: "已附加剪贴板截图",
@@ -62,17 +64,17 @@
         note: "Quick Note",
         agent: "Ask AI",
         task: "Quick Task",
-      },
+      } as Record<CaptureMode, string>,
       placeholders: {
         note: "Capture a note, snippet, or meeting excerpt…",
         agent: "Ask your AI teammate or delegate a task…",
         task: "Write a task or follow-up action…",
-      },
+      } as Record<CaptureMode, string>,
       submitLabel: {
         note: "Save Capture",
         agent: "Send Prompt",
         task: "Save Task",
-      },
+      } as Record<CaptureMode, string>,
       submitting: "Sending…",
       paste: "Paste Clipboard",
       attachmentLabel: "Screenshot attached",
@@ -93,14 +95,13 @@
     },
   };
 
-  /** @type {"note" | "agent" | "task"} */
-  let activeMode = "note";
+  let activeMode: CaptureMode = "note";
   let isZh = (navigator.language || "").toLowerCase().startsWith("zh");
   let imeComposing = false;
   let submitting = false;
   let attachedImageDataUrl = "";
-  let toastTimer = null;
-  let autoHideTimer = null;
+  let toastTimer: number | null = null;
+  let autoHideTimer: number | null = null;
 
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
@@ -108,7 +109,7 @@
     return isZh ? COPY.zh : COPY.en;
   }
 
-  function applyTheme(themeSource, shouldUseDark) {
+  function applyTheme(themeSource?: string, shouldUseDark?: boolean): void {
     if (themeSource === "light" || themeSource === "dark") {
       document.documentElement.setAttribute("data-theme", themeSource);
       document.documentElement.classList.toggle("dark", themeSource === "dark");
@@ -121,7 +122,7 @@
     }
   }
 
-  function resolveServerDisplayName(rawName) {
+  function resolveServerDisplayName(rawName: unknown): string {
     const trimmed = typeof rawName === "string" ? rawName.trim() : "";
     if (!trimmed) return "FDBase";
     if (/^(local fdbase|127\.0\.0\.1|localhost)/i.test(trimmed)) {
@@ -130,40 +131,44 @@
     return trimmed;
   }
 
-  const CAPTURE_ERROR_CODE_MAP = Object.freeze({
-    NO_ACTIVE_SERVER: "noWorkspace",
-    INVALID_INPUT: "invalidInput",
-    SERVER_UNREACHABLE: "submitError",
-    UPLOAD_FAILED: "submitError",
-  });
+  const CAPTURE_ERROR_CODE_MAP: Readonly<Record<string, "noWorkspace" | "invalidInput" | "submitError">> =
+    Object.freeze({
+      NO_ACTIVE_SERVER: "noWorkspace",
+      INVALID_INPUT: "invalidInput",
+      SERVER_UNREACHABLE: "submitError",
+      UPLOAD_FAILED: "submitError",
+    });
 
-  function extractCaptureErrorCode(raw) {
+  function extractCaptureErrorCode(raw: unknown): string {
     if (!raw) return "";
     if (typeof raw === "object") {
-      if (typeof raw.errorCode === "string" && raw.errorCode.trim()) return raw.errorCode.trim().toUpperCase();
-      if (typeof raw.code === "string" && raw.code.trim()) return raw.code.trim().toUpperCase();
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.errorCode === "string" && obj.errorCode.trim()) return obj.errorCode.trim().toUpperCase();
+      if (typeof obj.code === "string" && obj.code.trim()) return obj.code.trim().toUpperCase();
     }
     const msg = typeof raw === "string" ? raw.trim() : raw instanceof Error ? raw.message.trim() : "";
     const match = msg.match(/\[([A-Z][A-Z0-9_]{2,40})\]/);
     return match && match[1] ? match[1] : "";
   }
 
-  function humanizeCaptureError(raw) {
+  function humanizeCaptureError(raw: unknown): string {
     const copy = t();
     const code = extractCaptureErrorCode(raw);
-    if (code && CAPTURE_ERROR_CODE_MAP[code]) return copy[CAPTURE_ERROR_CODE_MAP[code]];
+    const key = code ? CAPTURE_ERROR_CODE_MAP[code] : undefined;
+    if (key) return copy[key];
     return copy.submitError;
   }
 
-  function humanizeCaptureSuccess(res) {
+  function humanizeCaptureSuccess(res: unknown): string {
     const copy = t();
-    const code = res && typeof res === "object" && typeof res.code === "string" ? res.code.toUpperCase() : "";
+    const obj = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
+    const code = obj && typeof obj.code === "string" ? obj.code.toUpperCase() : "";
     if (code === "SAVED") return copy.savedOk;
     if (code === "OPENED") return activeMode === "agent" ? copy.sentOk : copy.openedOk;
     return activeMode === "agent" ? copy.sentOk : copy.savedOk;
   }
 
-  function clearToast() {
+  function clearToast(): void {
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer);
       toastTimer = null;
@@ -172,7 +177,7 @@
     toastEl.classList.remove("ok", "err");
   }
 
-  function showToast(message, kind) {
+  function showToast(message: string, kind: "" | "ok" | "err"): void {
     clearToast();
     toastEl.textContent = message;
     if (kind === "ok" || kind === "err") {
@@ -185,21 +190,21 @@
     }, 2800);
   }
 
-  function cancelAutoHide() {
+  function cancelAutoHide(): void {
     if (autoHideTimer !== null) {
       window.clearTimeout(autoHideTimer);
       autoHideTimer = null;
     }
   }
 
-  function updateSubmitState() {
+  function updateSubmitState(): void {
     const hasContent = inputEl.value.trim().length > 0 || Boolean(attachedImageDataUrl);
     submitBtn.disabled = submitting || !hasContent;
     const copy = t();
     submitBtn.textContent = submitting ? copy.submitting : copy.submitLabel[activeMode];
   }
 
-  function renderAttachment() {
+  function renderAttachment(): void {
     if (attachedImageDataUrl && attachedImageDataUrl.startsWith("data:image/")) {
       attachmentThumbEl.setAttribute("src", attachedImageDataUrl);
       attachmentEl.classList.remove("hidden");
@@ -211,13 +216,13 @@
     updateSubmitState();
   }
 
-  function applyLocale() {
+  function applyLocale(): void {
     const copy = t();
     document.documentElement.lang = isZh ? "zh-CN" : "en";
     if (dialogEl) dialogEl.setAttribute("aria-label", copy.dialogLabel);
     if (modesContainer) modesContainer.setAttribute("aria-label", copy.modesLabel);
     for (const btn of modeButtons) {
-      const mode = btn.getAttribute("data-mode");
+      const mode = btn.getAttribute("data-mode") as CaptureMode | null;
       if (mode && copy.modes[mode]) {
         btn.textContent = copy.modes[mode];
       }
@@ -232,7 +237,7 @@
     updateSubmitState();
   }
 
-  function setMode(nextMode) {
+  function setMode(nextMode: string): void {
     if (nextMode !== "note" && nextMode !== "agent" && nextMode !== "task") return;
     activeMode = nextMode;
     for (const btn of modeButtons) {
@@ -245,7 +250,7 @@
     inputEl.focus();
   }
 
-  function applyContext(ctx) {
+  function applyContext(ctx: any): void {
     if (!ctx || typeof ctx !== "object") return;
     cancelAutoHide();
     applyTheme(ctx.themeSource, ctx.shouldUseDarkColors);
@@ -259,28 +264,28 @@
     applyLocale();
   }
 
-  function replayCardEntrance() {
+  function replayCardEntrance(): void {
     if (!dialogEl) return;
     dialogEl.classList.remove("qc-enter");
     void dialogEl.offsetWidth;
     dialogEl.classList.add("qc-enter");
   }
 
-  function focusInput() {
+  function focusInput(): void {
     window.requestAnimationFrame(() => {
       inputEl.focus();
     });
     inputEl.focus();
   }
 
-  function hideWindow() {
+  function hideWindow(): void {
     cancelAutoHide();
     if (api && typeof api.hide === "function") {
       void api.hide();
     }
   }
 
-  async function handlePasteClipboard() {
+  async function handlePasteClipboard(): Promise<void> {
     if (!api || typeof api.readClipboard !== "function" || submitting) return;
     const copy = t();
     try {
@@ -319,7 +324,7 @@
     }
   }
 
-  async function handleSubmit() {
+  async function handleSubmit(): Promise<void> {
     if (!api || typeof api.submit !== "function" || submitting) return;
     const text = inputEl.value;
     const includeImage = Boolean(attachedImageDataUrl);
@@ -447,7 +452,7 @@
 
   if (api) {
     if (typeof api.onOpen === "function") {
-      api.onOpen((ctx) => {
+      api.onOpen((ctx: unknown) => {
         clearToast();
         applyContext(ctx);
         replayCardEntrance();
@@ -457,7 +462,7 @@
     if (typeof api.getContext === "function") {
       void api
         .getContext()
-        .then((ctx) => {
+        .then((ctx: unknown) => {
           applyContext(ctx);
           replayCardEntrance();
           focusInput();

@@ -20,8 +20,8 @@ use edge_core::discovery::{
 };
 use edge_core::error::EdgeError;
 use edge_core::ipc::{
-    IpcAppState, IpcHandshake, build_ipc_router, load_persisted_bindings, load_persisted_servers,
-    verify_ipc_token_ct,
+    EdgeEventReplayRing, IpcAppState, IpcHandshake, build_ipc_router, load_persisted_bindings,
+    load_persisted_servers, verify_ipc_token_ct,
 };
 use edge_core::lifecycle::{ShutdownController, ShutdownReason};
 use edge_core::task_executor::{
@@ -429,6 +429,7 @@ async fn ipc_full_routes_auth_headers_persistence_and_shutdown() {
 
     let state = Arc::new(IpcAppState {
         data_dir: Some(dir.path().to_path_buf()),
+        file_cache_dir: None,
         ipc_token: Zeroizing::new(token.clone()),
         app_version: "0.3.0".to_string(),
         shutdown: shutdown.clone(),
@@ -443,6 +444,7 @@ async fn ipc_full_routes_auth_headers_persistence_and_shutdown() {
         servers: Arc::new(RwLock::new(Vec::new())),
         active_runs: Mutex::new(HashMap::new()),
         events_tx,
+        event_replay: Arc::new(EdgeEventReplayRing::default()),
     });
     let app = build_ipc_router(state.clone(), None);
 

@@ -6,6 +6,7 @@
 
 pub mod compute_node;
 pub mod credentials;
+pub mod desktop_ops;
 pub mod diagnostics;
 pub mod discovery;
 pub mod error;

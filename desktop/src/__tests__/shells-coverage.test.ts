@@ -781,6 +781,8 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
       setTitle() {} setBackgroundColor() {} on() { return this; }
     }
 
+    const cacheMap = new Map<string, string>();
+    const cacheRoot = path.join(userDataDir, "file-cache");
     const fakeEdge = {
       isRunning: true,
       sidecarVersion: "0.3.0",
@@ -788,6 +790,23 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
       addServer: async () => ({}),
       deleteServer: async () => ({ deleted: true }),
       inspectCert: async (u: string) => ({ origin: u, sha256: "a".repeat(64) }),
+      resolveServerUiRoute: async () => ({ route: "/workspace/meetings", pluginSlug: "workspace-meetings", installed: true }),
+      submitQuickCapture: async (i: { mode: string }) =>
+        i.mode === "note"
+          ? (notePostOk ? { ok: true, code: "SAVED" } : { ok: true, code: "OPENED", route: "/spaces" })
+          : { ok: true, code: "OPENED", route: i.mode === "agent" ? "/workspace/hub-chat" : "/workspace/projects" },
+      downloadCachedFile: async (i: { url: string; filename: string }) => {
+        if (i.url.includes("/files/fail")) return { ok: false, errorCode: "DOWNLOAD_FAILED" };
+        const hit = cacheMap.get(i.url);
+        if (hit && fs.existsSync(hit)) return { ok: true, localPath: hit, fromCache: true, sizeBytes: 10 };
+        fs.mkdirSync(cacheRoot, { recursive: true });
+        const dst = path.join(cacheRoot, `${cacheMap.size + 1}-${i.filename}`);
+        fs.writeFileSync(dst, "cached-doc");
+        cacheMap.set(i.url, dst);
+        return { ok: true, localPath: dst, fromCache: false, sizeBytes: 10 };
+      },
+      getFileCacheStats: async () => ({ fileCount: cacheMap.size, totalBytes: cacheMap.size * 10, maxBytes: 512 * 1024 * 1024, cacheDir: cacheRoot }),
+      clearFileCache: async () => { const n = cacheMap.size; cacheMap.clear(); return { ok: true, clearedFiles: n, freedBytes: n * 10 }; },
       setLocalCapabilities: async (c: unknown) => ({ ok: true, localCapabilities: c }),
       setAllowedRoots: async (r: string[]) => ({ ok: true, allowedRoots: r }),
       getNodeStatus: async () => ({ taskExecutor: {}, computeNode: { state: "running", enabled: true, maxSlots: 4, activeSlots: 1 } }),
@@ -811,6 +830,7 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
       startNativeRecording: async () => ({ active: true, sessionId: "rec-1" }),
       stopNativeRecording: async () => ({ ok: true, sessionId: "rec-1" }),
       listSpooledAudio: async () => ({ entries: [] }),
+      retrySpooledAudio: async (_sid: string, id: string) => ({ ok: true, id }),
       deleteSpooledAudio: async () => ({ deleted: true }),
       onEvent: (cb: (ev: any) => void) => { hooks.edgeEventCb = cb; return () => {}; },
       onAudioLevel: (cb: (f: any) => void) => { hooks.audioLevelCb = cb; return () => {}; },
@@ -976,8 +996,8 @@ test("main.ts: SemVer prerelease, single-instance lock, fdb-app:// protocol, dee
     assert.equal(firstOpen.fromCache, false);
     const secondOpen = (await cacheOpen(remoteEv, { url: "http://127.0.0.1:8080/files/ok.pdf", filename: "ok.pdf" })) as { ok: boolean; fromCache: boolean };
     assert.equal(secondOpen.fromCache, true);
-    assert.equal((handlers.get(SHELL_IPC_CHANNELS.GET_FILE_CACHE_STATS)!(shellEv) as { fileCount: number }).fileCount, 1);
-    assert.equal((handlers.get(SHELL_IPC_CHANNELS.CLEAR_FILE_CACHE)!(shellEv) as { clearedFiles: number }).clearedFiles, 1);
+    assert.equal(((await handlers.get(SHELL_IPC_CHANNELS.GET_FILE_CACHE_STATS)!(shellEv)) as { fileCount: number }).fileCount, 1);
+    assert.equal(((await handlers.get(SHELL_IPC_CHANNELS.CLEAR_FILE_CACHE)!(shellEv)) as { clearedFiles: number }).clearedFiles, 1);
 
     // G. Chrome actions, preferences, diagnostics, notifications, watch folders, companion, audio, local run IPCs
     for (const action of ["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs"] as const) {

@@ -19,12 +19,14 @@ function readLauncher(relPath: string): string {
   return fs.readFileSync(path.join(launcherDir, relPath), "utf8");
 }
 
-function listJsFilesRecursive(dir: string, prefix = ""): string[] {
+function listFilesWithExtRecursive(dir: string, ext: ".js" | ".ts", prefix = ""): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...listJsFilesRecursive(path.join(dir, entry.name), rel));
-    else if (entry.isFile() && entry.name.endsWith(".js")) out.push(rel);
+    if (entry.isDirectory()) out.push(...listFilesWithExtRecursive(path.join(dir, entry.name), ext, rel));
+    else if (entry.isFile() && entry.name.endsWith(ext) && !(ext === ".ts" && entry.name.endsWith(".d.ts"))) {
+      out.push(rel);
+    }
   }
   return out.sort();
 }
@@ -124,17 +126,17 @@ test("HCI guardrail: launcher.css obeys Tone UI v1.3 surface, typography, and mo
     );
   }
 
-  // CJK IME Enter guard across all 3 desktop JS surfaces (P1-11)
-  for (const jsFile of ["launcher.js", "chrome.js", "quick-capture.js"]) {
-    const js = readLauncher(jsFile);
-    assert.ok(js.includes("isComposing"), `${jsFile} must guard Enter with e.isComposing (P1-11)`);
-    assert.ok(js.includes("keyCode === 229"), `${jsFile} must guard legacy CJK IME keyCode === 229 (P1-11)`);
+  // CJK IME Enter guard across all 3 desktop TS surfaces (P1-11)
+  for (const tsFile of ["launcher.ts", "chrome.ts", "quick-capture.ts"]) {
+    const js = readLauncher(tsFile);
+    assert.ok(js.includes("isComposing"), `${tsFile} must guard Enter with e.isComposing (P1-11)`);
+    assert.ok(js.includes("keyCode === 229"), `${tsFile} must guard legacy CJK IME keyCode === 229 (P1-11)`);
   }
 });
 
-test("HCI guardrail: chrome.js & quick-capture.js have zero runtime style injection, zero idle pill noise, and humanized errors", () => {
-  const chromeJs = readLauncher("chrome.js");
-  const qcJs = readLauncher("quick-capture.js");
+test("HCI guardrail: chrome.ts & quick-capture.ts have zero runtime style injection, zero idle pill noise, and humanized errors", () => {
+  const chromeJs = readLauncher("chrome.ts");
+  const qcJs = readLauncher("quick-capture.ts");
 
   assert.equal(chromeJs.includes('createElement("style")'), false, "chrome.js must not inject <style> tags at runtime");
   assert.equal(qcJs.includes('createElement("style")'), false, "quick-capture.js must not inject <style> tags at runtime");
@@ -215,14 +217,15 @@ test("HCI guardrail: oidc-loopback.ts uses natural human copy without technical 
 });
 
 test("HCI guardrail: launcher ESM modules enforce L0 zero-jargon dictionary, error boundary, L2 disclosure, and valid switch", () => {
-  const allLauncherJsFiles = listJsFilesRecursive(launcherDir);
-  assert.ok(allLauncherJsFiles.includes("launcher.js"));
-  assert.ok(allLauncherJsFiles.includes("modules/i18n.js"));
-  assert.ok(allLauncherJsFiles.includes("modules/error-humanizer.js"));
-  assert.ok(allLauncherJsFiles.includes("modules/disclosure.js"));
-  assert.ok(allLauncherJsFiles.includes("modules/prefs-view.js"));
+  const allLauncherJsFiles = listFilesWithExtRecursive(launcherDir, ".ts");
+  assert.equal(listFilesWithExtRecursive(launcherDir, ".js").length, 0, "src/launcher must have zero legacy .js files");
+  assert.ok(allLauncherJsFiles.includes("launcher.ts"));
+  assert.ok(allLauncherJsFiles.includes("modules/i18n.ts"));
+  assert.ok(allLauncherJsFiles.includes("modules/error-humanizer.ts"));
+  assert.ok(allLauncherJsFiles.includes("modules/disclosure.ts"));
+  assert.ok(allLauncherJsFiles.includes("modules/prefs-view.ts"));
 
-  const i18nJs = readLauncher("modules/i18n.js");
+  const i18nJs = readLauncher("modules/i18n.ts");
   const dictStart = i18nJs.indexOf("export const DICT = {");
   const dictEnd = i18nJs.indexOf("export function tr()", dictStart);
   assert.ok(dictStart > 0 && dictEnd > dictStart, "Could not locate DICT block in modules/i18n.js");
@@ -277,9 +280,9 @@ test("HCI guardrail: launcher ESM modules enforce L0 zero-jargon dictionary, err
     );
   }
 
-  assert.ok(readLauncher("modules/error-humanizer.js").includes("export function humanizeError("));
-  assert.ok(readLauncher("modules/disclosure.js").includes("export function createL2Disclosure("));
-  assert.ok(readLauncher("modules/prefs-view.js").includes("navGroupDaily") && readLauncher("modules/prefs-view.js").includes("navGroupAdvanced"));
+  assert.ok(readLauncher("modules/error-humanizer.ts").includes("export function humanizeError("));
+  assert.ok(readLauncher("modules/disclosure.ts").includes("export function createL2Disclosure("));
+  assert.ok(readLauncher("modules/prefs-view.ts").includes("navGroupDaily") && readLauncher("modules/prefs-view.ts").includes("navGroupAdvanced"));
 });
 
 test("HCI guardrail: Preferences v1.3 shell enforces seamless sidebar, 660px width, pure-token theme cards & zero #hex", () => {
@@ -302,8 +305,8 @@ test("HCI guardrail: Preferences v1.3 shell enforces seamless sidebar, 660px wid
   assert.ok(overrideCss.includes('[data-theme="light"]'), "tone-theme-override.css must scope [data-theme=\"light\"] accent tokens");
 
   // Issue #17 extreme Tone UI v1.3 polish invariants
-  const i18nJs = readLauncher("modules/i18n.js");
-  const prefsJs = readLauncher("modules/prefs-view.js");
+  const i18nJs = readLauncher("modules/i18n.ts");
+  const prefsJs = readLauncher("modules/prefs-view.ts");
   const qcHtml = readLauncher("quick-capture.html");
   assert.equal(/topbarPair:\s*""/.test(i18nJs) && /topbarOffline:\s*""/.test(i18nJs), true, "Split-stage pair/offline views must keep #topbar-title empty");
   assert.ok(css.includes(".topbar-title:empty"), "Empty #topbar-title must collapse completely");
@@ -329,7 +332,7 @@ test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled with
   );
 
   // Verify every relative ESM import in dist/launcher/ resolves to a real file on disk
-  const distFiles = listJsFilesRecursive(distLauncherDir);
+  const distFiles = listFilesWithExtRecursive(distLauncherDir, ".js");
   assert.ok(distFiles.includes("launcher.js"), "dist/launcher/launcher.js must exist");
   assert.ok(distFiles.includes("modules/i18n.js"), "dist/launcher/modules/i18n.js must exist");
   const importRe = /\bfrom\s+["'](\.[^"']+)["']/g;
@@ -431,7 +434,7 @@ test("Security & ESM integrity: fdb-app:// supports same-origin corsEnabled with
 test("HCI guardrail: main/oidc/preload IPC uses structured errorCode & zero hardcoded English UI strings", async () => {
   const mainTs = fs.readFileSync(path.join(desktopRoot, "src/main.ts"), "utf8");
   const oidcTs = fs.readFileSync(path.join(desktopRoot, "src/oidc-loopback.ts"), "utf8");
-  const qcJs = readLauncher("quick-capture.js");
+  const qcJs = readLauncher("quick-capture.ts");
 
   const forbiddenMainLiterals = [
     '"No active server configured"',

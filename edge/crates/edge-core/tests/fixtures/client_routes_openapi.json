@@ -1,0 +1,89 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FDBase Desktop & Edge Sidecar Client Route Contract",
+    "version": "1.0.0",
+    "description": "Pinned OpenAPI 3.1 subset of server /api/v1/* routes called by FDBase Desktop (Electron) and fdbase-edge (Rust). Validated on every PR by scripts/check-client-routes-openapi.py."
+  },
+  "x-forbidden-paths": [
+    "/api/v1/auth/oidc/desktop/exchange"
+  ],
+  "paths": {
+    "/api/v1/health": {
+      "get": { "operationId": "getHealth", "summary": "Server health probe" }
+    },
+    "/api/v1/capabilities": {
+      "get": { "operationId": "getCapabilities", "summary": "Server capabilities, brand, and version skew metadata" }
+    },
+    "/api/v1/auth/oidc/{provider}/login": {
+      "get": { "operationId": "startOidcLogin", "summary": "Initiate enterprise OIDC PKCE loopback login" }
+    },
+    "/api/v1/auth/desktop/exchange": {
+      "post": { "operationId": "exchangeDesktopOidcCode", "summary": "Exchange OIDC PKCE authorization code for desktop bearer token" }
+    },
+    "/api/v1/auth/pair-codes/preview": {
+      "post": { "operationId": "previewPairCode", "summary": "Preview fdb://pair code metadata" }
+    },
+    "/api/v1/auth/pair-codes/redeem": {
+      "post": { "operationId": "redeemPairCode", "summary": "Redeem fdb://pair code for desktop bearer token" }
+    },
+    "/api/v1/auth/web-ticket": {
+      "post": { "operationId": "mintWebSessionTicket", "summary": "Mint one-time web session ticket from desktop bearer token" }
+    },
+    "/api/v1/auth/web-ticket/exchange": {
+      "post": { "operationId": "exchangeWebSessionTicket", "summary": "Exchange web session ticket for HttpOnly session cookie" }
+    },
+    "/api/v1/extensions/ui-manifest": {
+      "get": { "operationId": "getUiManifest", "summary": "Discover installed workspace-* plugins and UI routes" }
+    },
+    "/api/v1/ext/routes/workspace-meetings/meetings": {
+      "post": { "operationId": "createWorkspaceMeeting", "summary": "Create workspace-meetings record" }
+    },
+    "/api/v1/ext/routes/workspace-meetings/meetings/{id}/audio/ticket": {
+      "post": { "operationId": "issueMeetingAudioUploadTicket", "summary": "Mint scoped VFS stream ticket for meeting audio upload" }
+    },
+    "/api/v1/ext/routes/workspace-meetings/meetings/{id}/transcribe": {
+      "post": { "operationId": "transcribeWorkspaceMeeting", "summary": "Trigger ASR transcription for uploaded meeting audio segment" }
+    },
+    "/api/v1/ext/vfs-stream/{ticket}": {
+      "put": { "operationId": "uploadVfsStreamByTicket", "summary": "Stream audio/file bytes to scoped VFS ticket endpoint" }
+    },
+    "/api/v1/spaces/{slug}/file": {
+      "put": { "operationId": "putSpaceFile", "summary": "Write Quick Capture note or file into Space VFS" }
+    },
+    "/api/v1/spaces/{slug}/files/scoped-ticket": {
+      "post": { "operationId": "issueSpaceScopedTicket", "summary": "Host fallback to mint scoped VFS ticket for plugin upload" }
+    },
+    "/api/v1/spaces/{slug}/meetings/transcribe": {
+      "post": {
+        "operationId": "legacyTranscribeMeeting",
+        "summary": "Legacy pre-Stage-3 builtin meetings multipart transcribe endpoint",
+        "deprecated": true
+      }
+    },
+    "/api/v1/spaces/{slug}/uploads/init": {
+      "post": { "operationId": "initMultipartSpaceUpload", "summary": "Initialize resumable multipart Space VFS upload" }
+    },
+    "/api/v1/spaces/{slug}/uploads/{upload_id}/parts/{part}": {
+      "put": { "operationId": "uploadMultipartSpacePart", "summary": "Upload a single part of a multipart Space VFS upload" }
+    },
+    "/api/v1/spaces/{slug}/uploads/{upload_id}/complete": {
+      "post": { "operationId": "completeMultipartSpaceUpload", "summary": "Finalize a multipart Space VFS upload" }
+    },
+    "/api/v1/compute-nodes": {
+      "get": { "operationId": "listComputeNodes", "summary": "List compute nodes or probe compute-node endpoint" }
+    },
+    "/api/v1/compute-nodes/heartbeat": {
+      "post": { "operationId": "heartbeatComputeNode", "summary": "Legacy HTTP compute-node heartbeat fallback" }
+    },
+    "/api/v1/compute-nodes/{slug}/ws": {
+      "get": { "operationId": "connectComputeNodeWs", "summary": "Establish outbound mTLS/Bearer WebSocket for local compute node" }
+    },
+    "/api/v1/conversations/{conversation_id}/runs/{run_id}/sync": {
+      "post": { "operationId": "syncConversationRun", "summary": "Replay spooled local harness run events for a conversation" }
+    },
+    "/api/v1/agent/runs/{run_id}/sync": {
+      "post": { "operationId": "syncHeadlessAgentRun", "summary": "Replay spooled headless local harness run events" }
+    }
+  }
+}
