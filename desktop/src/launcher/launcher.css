@@ -2779,6 +2779,17 @@ body.platform-nonmac .prefs-sidebar {
   background: var(--tone-bg-card);
 }
 
+.l2-disclosure-body .workspace-cert-bar {
+  margin-top: 8px;
+}
+
+.extra-pin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 /* --- Tactile Miniature Theme Preview Cards (Pure --tone-* Tokens, Zero #hex) --- */
 
 .theme-cards-grid {

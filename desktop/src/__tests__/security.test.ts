@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,11 +15,13 @@ import { SHELL_IPC_CHANNELS } from "../preload-shell.js";
 import {
   buildSecureWebPreferences,
   classifyFDBDeepLink,
+  computeCertSpkiSha256,
   extractFDBDeepLinkFromArgv,
   FDBDeepLinkError,
   isAllowedNavigation,
   isSafeExternalUrl,
   isShellAppOrigin,
+  normalizePinnedOrigin,
   normalizeServerOrigin,
   normalizeSpkiFingerprint,
   parseFDBDeepLink,
@@ -27,6 +30,7 @@ import {
   SECURE_WEB_PREFERENCES,
   SHELL_APP_ORIGIN,
   SHELL_APP_SCHEME,
+  verifyPinnedCertificate,
 } from "../security.js";
 
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -179,6 +183,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   isPackaged?: boolean;
 }) {
   const handlers = new Map<string, (ev: IpcMainInvokeEventLike, ...args: unknown[]) => unknown>();
+  const certVerifyProcs = new Map<string, ((req: { hostname: string; port?: number | string; certificate: { data: string } }, cb: (r: number) => void) => void) | null>();
   const permRequestHandlers = new Map<string, (wc: unknown, perm: string, cb: (ok: boolean) => void, d?: { requestingUrl?: string }) => void>();
   const permCheckHandlers = new Map<string, (wc: unknown, perm: string, origin: string, d?: { requestingUrl?: string }) => boolean>();
   const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
@@ -268,6 +273,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
       fromPartition: (part: string) => ({
         protocol: { handle: () => {} },
         fetch: opts?.fetchResp ? ((u: string, init?: RequestInit) => opts.fetchResp!(u, init)) : undefined,
+        setCertificateVerifyProc: (proc: any) => { certVerifyProcs.set(part, proc); },
         setPermissionRequestHandler: (h: any) => { if (h) permRequestHandlers.set(part, h); },
         setPermissionCheckHandler: (h: any) => { if (h) permCheckHandlers.set(part, h); },
       }),
@@ -293,6 +299,7 @@ function createHardeningMockRuntime(userDataDir: string, opts?: {
   return {
     runtime,
     handlers,
+    certVerifyProcs,
     protocolHandlers,
     permRequestHandlers,
     permCheckHandlers,
@@ -1264,5 +1271,156 @@ test("Issue #20: Quick Capture & Tray meetings route via ui-manifest discovery a
     assert.equal(loadedUrls.at(-1), "http://127.0.0.1:8080/workspace/meetings");
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});
+
+function generateSelfSignedCertPem(tmpDir: string, name: string, cn: string): { certPem: string; spkiSha256: string } {
+  const keyPath = path.join(tmpDir, `${name}.key.pem`);
+  const certPath = path.join(tmpDir, `${name}.cert.pem`);
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", keyPath, "-out", certPath, "-days", "1", "-nodes", "-subj", `/CN=${cn}`],
+    { stdio: "ignore" },
+  );
+  const certPem = fs.readFileSync(certPath, "utf8");
+  return { certPem, spkiSha256: computeCertSpkiSha256(certPem) };
+}
+
+test("P2 TLS Pinning: strict host:port + SPKI match allowlist, fail-closed rejections, and zero default HTTPS degradation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-wopi-pin-"));
+  try {
+    // 0. Static redline: zero global TLS relaxation anywhere in desktop/src/*.ts
+    const srcDir = path.join(desktopRoot, "src");
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".ts")) continue;
+      const src = fs.readFileSync(path.join(srcDir, entry.name), "utf8");
+      assert.equal(/rejectUnauthorized\s*:\s*false|ignore-certificate-errors/i.test(src), false, `${entry.name} must never globally relax TLS`);
+    }
+
+    const wopi = generateSelfSignedCertPem(tmpDir, "wopi", "wopi.corp.internal");
+    const extUi = generateSelfSignedCertPem(tmpDir, "extui", "plugins.corp.internal");
+    const attacker = generateSelfSignedCertPem(tmpDir, "evil", "wopi.corp.internal");
+    assert.notEqual(wopi.spkiSha256, extUi.spkiSha256);
+    assert.notEqual(wopi.spkiSha256, attacker.spkiSha256);
+
+    // 1. normalizePinnedOrigin accepts strict https:// origins and rejects http://, wildcards, credentials
+    assert.equal(normalizePinnedOrigin("https://WOPI.corp.internal:9980/cool.html"), "https://wopi.corp.internal:9980");
+    assert.equal(normalizePinnedOrigin("https://docs.corp.internal:443/"), "https://docs.corp.internal");
+    for (const bad of ["", "http://wopi.corp.internal:9980", "https://*.corp.internal", "https://u:p@wopi.corp.internal", "file:///etc/passwd"]) {
+      assert.throws(() => normalizePinnedOrigin(bad), `should reject invalid pinned origin ${bad}`);
+    }
+
+    // 2. Pure verifyPinnedCertificate matrix
+    const pins = [
+      { origin: "https://wopi.corp.internal:9980", spkiSha256: `sha256:${wopi.spkiSha256.toUpperCase()}` },
+      { origin: "https://plugins.corp.internal", spkiSha256: Buffer.from(extUi.spkiSha256, "hex").toString("base64") },
+    ];
+    // Exact host:port + SPKI match -> allow (0)
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://wopi.corp.internal:9980/cool/index.html", certData: wopi.certPem }), 0);
+    assert.equal(verifyPinnedCertificate(pins, { url: "wss://wopi.corp.internal:9980/cool/ws", certData: wopi.certPem }), 0);
+    assert.equal(verifyPinnedCertificate(pins, { hostname: "wopi.corp.internal", port: 9980, certData: wopi.certPem }), 0);
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://plugins.corp.internal:443/app", certData: extUi.certPem }), 0);
+    // Same host:port, WRONG SPKI -> fail-closed (-2)
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://wopi.corp.internal:9980/cool/index.html", certData: attacker.certPem }), -2);
+    assert.equal(verifyPinnedCertificate(pins, { hostname: "wopi.corp.internal", port: 9980, certData: extUi.certPem }), -2);
+    // Same host, DIFFERENT port, SAME SPKI -> NOT trusted (-3 -> default CA chain rejects self-signed)
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://wopi.corp.internal:443/cool/index.html", certData: wopi.certPem }), -3);
+    assert.equal(verifyPinnedCertificate(pins, { hostname: "wopi.corp.internal", port: 8443, certData: wopi.certPem }), -3);
+    // DIFFERENT host, SAME SPKI -> NOT trusted (-3 -> default CA chain rejects self-signed)
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://other.corp.internal:9980/cool/index.html", certData: wopi.certPem }), -3);
+    assert.equal(verifyPinnedCertificate(pins, { hostname: "other.corp.internal", certData: wopi.certPem }), -3);
+    // Empty / invalid SPKI pin -> fail-closed (-2)
+    assert.equal(verifyPinnedCertificate([{ origin: "https://wopi.corp.internal:9980", spkiSha256: "" }], { url: "https://wopi.corp.internal:9980/", certData: wopi.certPem }), -2);
+    assert.equal(verifyPinnedCertificate([{ origin: "https://wopi.corp.internal:9980", spkiSha256: "not-a-valid-pin" }], { url: "https://wopi.corp.internal:9980/", certData: wopi.certPem }), -2);
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://wopi.corp.internal:9980/", certData: "corrupt-cert" }), -2);
+    assert.equal(verifyPinnedCertificate(pins, { url: "http://wopi.corp.internal:9980/", certData: wopi.certPem }), -2);
+    // Zero degradation of default HTTPS CA chain when unpinned
+    assert.equal(verifyPinnedCertificate([], { url: "https://github.com/", certData: wopi.certPem }), -3);
+    assert.equal(verifyPinnedCertificate(pins, { url: "https://github.com/", certData: wopi.certPem }), -3);
+
+    // 3. End-to-end FDBaseDesktopApp partition verifyProc, certificate-error, input validation & disk persistence
+    const userDataDir = path.join(tmpDir, "userdata");
+    const mock = createHardeningMockRuntime(userDataDir);
+    const app = new FDBaseDesktopApp(mock.runtime, { userDataDir, disableEdgeSidecar: true, autoUpdater: { quitAndInstall: () => {} } });
+    app.start();
+    mock.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Reject invalid extraPinnedOrigins inputs (fail-closed)
+    await assert.rejects(() => app.addServer({ name: "Bad1", url: "https://box.corp.internal", extraPinnedOrigins: [{ origin: "http://wopi.corp.internal:9980", spkiSha256: wopi.spkiSha256 }] }), /INVALID_URL/);
+    await assert.rejects(() => app.addServer({ name: "Bad2", url: "https://box.corp.internal", extraPinnedOrigins: [{ origin: "https://wopi.corp.internal:9980", spkiSha256: "" }] }), /INVALID_INPUT/);
+    await assert.rejects(() => app.addServer({ name: "Bad3", url: "https://box.corp.internal", extraPinnedOrigins: [{ origin: "https://wopi.corp.internal:9980", spkiSha256: "short-hex" }] }), /INVALID_INPUT/);
+
+    // Enterprise workspace with public-CA primary URL (no pinnedCertSpkiSha256) + self-signed cross-origin WOPI pin
+    const srv = await app.addServer({
+      id: "corp-wopi",
+      name: "Corp Box",
+      url: "https://box.corp.internal",
+      extraPinnedOrigins: [
+        { origin: "https://WOPI.corp.internal:9980/cool", spkiSha256: `sha256:${wopi.spkiSha256}` },
+        { origin: "https://plugins.corp.internal:8443", spkiSha256: extUi.spkiSha256 },
+      ],
+      setActive: true,
+    });
+    assert.deepEqual(srv.extraPinnedOrigins, [
+      { origin: "https://wopi.corp.internal:9980", spkiSha256: wopi.spkiSha256 },
+      { origin: "https://plugins.corp.internal:8443", spkiSha256: extUi.spkiSha256 },
+    ]);
+    await app.switchServer(srv.id);
+
+    const verifyProc = mock.certVerifyProcs.get("persist:fdbase-srv-corp-wopi");
+    assert.ok(verifyProc, "setCertificateVerifyProc must be registered on server partition");
+    const runVerify = (req: { hostname: string; port?: number | string; certificate: { data: string } }) =>
+      new Promise<number>((res) => verifyProc!(req, res));
+
+    assert.equal(await runVerify({ hostname: "wopi.corp.internal", port: 9980, certificate: { data: wopi.certPem } }), 0);
+    assert.equal(await runVerify({ hostname: "wopi.corp.internal", certificate: { data: wopi.certPem } }), 0);
+    assert.equal(await runVerify({ hostname: "wopi.corp.internal", port: 9980, certificate: { data: attacker.certPem } }), -2);
+    assert.equal(await runVerify({ hostname: "wopi.corp.internal", port: 443, certificate: { data: wopi.certPem } }), -3);
+    assert.equal(await runVerify({ hostname: "evil.corp.internal", port: 9980, certificate: { data: wopi.certPem } }), -3);
+    assert.equal(await runVerify({ hostname: "github.com", certificate: { data: wopi.certPem } }), -3);
+
+    // webContents certificate-error enforces exact host:port + SPKI
+    const srvView = mock.createdViews.find((v) => v.wc.getURL() === "https://box.corp.internal");
+    assert.ok(srvView, "expected server WebContentsView");
+    const certErrListener = srvView.listeners.get("certificate-error")?.[0];
+    assert.ok(certErrListener, "certificate-error handler must be attached to server WebContentsView");
+    const runCertErr = (url: string, certData: string) => {
+      let prevented = false;
+      let trusted = false;
+      certErrListener!({ preventDefault: () => { prevented = true; } }, url, "ERR_CERT_AUTHORITY_INVALID", { data: certData }, (ok: boolean) => { trusted = ok; });
+      return { prevented, trusted };
+    };
+    assert.deepEqual(runCertErr("https://wopi.corp.internal:9980/cool.html", wopi.certPem), { prevented: true, trusted: true });
+    assert.deepEqual(runCertErr("https://plugins.corp.internal:8443/embed", extUi.certPem), { prevented: true, trusted: true });
+    assert.deepEqual(runCertErr("https://wopi.corp.internal:9980/cool.html", attacker.certPem), { prevented: false, trusted: false });
+    assert.deepEqual(runCertErr("https://wopi.corp.internal:443/cool.html", wopi.certPem), { prevented: false, trusted: false });
+    assert.deepEqual(runCertErr("https://evil.corp.internal:9980/cool.html", wopi.certPem), { prevented: false, trusted: false });
+    assert.deepEqual(runCertErr("https://github.com/", wopi.certPem), { prevented: false, trusted: false });
+
+    // Tampered shell-state.json on disk drops malformed/empty/http pins on reload while keeping valid ones
+    const statePath = path.join(userDataDir, "shell-state.json");
+    const persisted = JSON.parse(fs.readFileSync(statePath, "utf8")) as any;
+    persisted.servers[0].extraPinnedOrigins.push(
+      { origin: "https://tampered.corp.internal", spkiSha256: "" },
+      { origin: "http://insecure.corp.internal", spkiSha256: wopi.spkiSha256 },
+    );
+    fs.writeFileSync(statePath, JSON.stringify(persisted, null, 2));
+
+    const mock2 = createHardeningMockRuntime(userDataDir);
+    const app2 = new FDBaseDesktopApp(mock2.runtime, { userDataDir, disableEdgeSidecar: true, autoUpdater: { quitAndInstall: () => {} } });
+    app2.start();
+    mock2.resolveReady();
+    await new Promise((r) => setTimeout(r, 25));
+    const listServers = mock2.handlers.get(SHELL_IPC_CHANNELS.LIST_SERVERS)!;
+    const reloaded = listServers({ senderFrame: { url: `${SHELL_APP_ORIGIN}/` } }) as Array<{ extraPinnedOrigins?: Array<{ origin: string; spkiSha256: string }> }>;
+    assert.deepEqual(reloaded[0]?.extraPinnedOrigins, [
+      { origin: "https://wopi.corp.internal:9980", spkiSha256: wopi.spkiSha256 },
+      { origin: "https://plugins.corp.internal:8443", spkiSha256: extUi.spkiSha256 },
+    ]);
+    await app.shutdown();
+    await app2.shutdown();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

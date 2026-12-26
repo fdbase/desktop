@@ -34,6 +34,8 @@ const reqStr = (v: unknown, n: string): string => {
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
 const CHROME_ACTIONS = new Set<string>(["back", "forward", "reload", "force-reload", "open-launcher", "open-prefs", "open-quick-capture", "open-feedback", "switch-server"]);
+const pickExtraPins = (raw: unknown): T.PinnedOriginEntry[] | null | undefined =>
+  raw === null ? null : Array.isArray(raw) ? raw.filter(isObj).map((p) => ({ origin: typeof p["origin"] === "string" ? p["origin"].trim() : "", spkiSha256: typeof p["spkiSha256"] === "string" ? p["spkiSha256"].trim() : "" })) : undefined;
 const pickUpdateServer = (raw: unknown): T.UpdateServerInput => {
   if (!isObj(raw)) return {};
   return {
@@ -43,6 +45,7 @@ const pickUpdateServer = (raw: unknown): T.UpdateServerInput => {
     ...(raw["envColor"] === null || typeof raw["envColor"] === "string" ? { envColor: raw["envColor"] as T.ServerEnvColor | null } : {}),
     ...(typeof raw["trustLevel"] === "string" ? { trustLevel: raw["trustLevel"] as T.ServerTrustLevel } : {}),
     ...(raw["pinnedCertSpkiSha256"] === null || typeof raw["pinnedCertSpkiSha256"] === "string" ? { pinnedCertSpkiSha256: raw["pinnedCertSpkiSha256"] as string | null } : {}),
+    ...(raw["extraPinnedOrigins"] === null || Array.isArray(raw["extraPinnedOrigins"]) ? { extraPinnedOrigins: pickExtraPins(raw["extraPinnedOrigins"]) } : {}),
   };
 };
 const pickProbeOpts = (raw: unknown): T.ProbeServerOptions | undefined => !isObj(raw) ? undefined : {
@@ -94,6 +97,7 @@ export function createShellPreloadBridge(ipc: T.IpcRendererLike) {
         ...(typeof i?.envColor === "string" ? { envColor: i.envColor } : {}),
         ...(typeof i?.trustLevel === "string" ? { trustLevel: i.trustLevel } : {}),
         ...(optStr(i?.pinnedCertSpkiSha256) ? { pinnedCertSpkiSha256: optStr(i?.pinnedCertSpkiSha256) } : {}),
+        ...(Array.isArray(i?.extraPinnedOrigins) ? { extraPinnedOrigins: pickExtraPins(i.extraPinnedOrigins) ?? [] } : {}),
         ...(optStr(i?.brandName) ? { brandName: optStr(i?.brandName) } : {}),
         ...(optStr(i?.serverVersion) ? { serverVersion: optStr(i?.serverVersion) } : {}),
         ...(i?.setActive !== undefined ? { setActive: Boolean(i.setActive) } : {}),

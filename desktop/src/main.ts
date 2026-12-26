@@ -18,11 +18,11 @@ import { QUICK_CAPTURE_IPC_CHANNELS } from "./preload-quick-capture.js";
 import { REMOTE_IPC_CHANNELS } from "./preload-remote.js";
 import { SHELL_IPC_CHANNELS } from "./preload-shell.js";
 import {
-  buildSecureWebPreferences, classifyFDBDeepLink, computeCertSpkiSha256, CONTROL_CHAR_RE,
-  extractFDBDeepLinkFromArgv, isAllowedNavigation, isAllowedServerFeedUrl, isPathWithinRoot,
-  isSafeExternalUrl, isSafeOpenableFilename, isShellAppOrigin, isTrustedReleaseFeedUrl,
-  normalizeServerOrigin, normalizeSpkiFingerprint, normalizeUpdateFeedUrl, resolveDeepLinkUrl,
-  SHA256_HEX_RE, SHELL_APP_ORIGIN, SHELL_APP_SCHEME, type ParsedFDBDeepLink,
+  buildSecureWebPreferences, classifyFDBDeepLink, CONTROL_CHAR_RE, extractFDBDeepLinkFromArgv,
+  isAllowedNavigation, isAllowedServerFeedUrl, isPathWithinRoot, isSafeExternalUrl, isSafeOpenableFilename,
+  isShellAppOrigin, isTrustedReleaseFeedUrl, normalizePinnedOrigin, normalizeServerOrigin,
+  normalizeSpkiFingerprint, normalizeUpdateFeedUrl, resolveDeepLinkUrl, SHA256_HEX_RE,
+  SHELL_APP_ORIGIN, SHELL_APP_SCHEME, verifyPinnedCertificate, type ParsedFDBDeepLink,
 } from "./security.js";
 import { DesktopTrayController, type MenuApiLike, type NativeImageLike, type TrayLike } from "./tray.js";
 
@@ -99,10 +99,16 @@ const reqCleanStr = (v: unknown, maxLen: number, label: string): string => {
   if (!t || t.length > maxLen || CONTROL_CHAR_RE.test(t)) throw ipcErr("INVALID_INPUT", label);
   return t;
 };
-const sanitizePin = (raw: string): string => {
-  const fp = normalizeSpkiFingerprint(raw);
-  if (!SHA256_HEX_RE.test(fp)) throw ipcErr("INVALID_INPUT", "invalid_spki_pin");
-  return fp;
+const sanitizePin = (raw: string): string => { const fp = normalizeSpkiFingerprint(raw); if (!SHA256_HEX_RE.test(fp)) throw ipcErr("INVALID_INPUT", "invalid_spki_pin"); return fp; };
+const sanitizeExtraPins = (raw: unknown, strict: boolean): T.PinnedOriginEntry[] => {
+  if (!Array.isArray(raw)) { if (strict) throw ipcErr("INVALID_INPUT", "extra_pinned_origins"); return []; }
+  if (strict && raw.length > 32) throw ipcErr("INVALID_INPUT", "too_many_pinned_origins");
+  const byOrigin = new Map<string, T.PinnedOriginEntry>();
+  for (const item of raw.slice(0, 32)) {
+    if (!isPlainObj(item) || typeof item["origin"] !== "string" || typeof item["spkiSha256"] !== "string") { if (strict) throw ipcErr("INVALID_INPUT", "invalid_pinned_origin"); continue; }
+    try { const origin = normalizePinnedOrigin(item["origin"]); byOrigin.set(origin, { origin, spkiSha256: sanitizePin(item["spkiSha256"]) }); } catch (err) { if (strict) throw err; }
+  }
+  return [...byOrigin.values()];
 };
 const sanitizeCapabilities = (raw: unknown): T.LocalCapabilitiesPatch => !isPlainObj(raw) ? {} : {
   ...(typeof raw["localFiles"] === "boolean" ? { localFiles: raw["localFiles"] } : {}),
@@ -165,7 +171,7 @@ const wcGoForward = (wc?: WebContentsLike): void => { if (wc?.navigationHistory?
 export interface SessionPartitionLike {
   readonly protocol?: { handle?(scheme: string, handler: (req: Request) => Response | Promise<Response>): void };
   clearStorageData?(): Promise<void>; fetch?(input: string, init?: RequestInit): Promise<Response>;
-  setCertificateVerifyProc?(proc: ((req: { readonly hostname: string; readonly certificate: { readonly data: string } }, cb: (r: number) => void) => void) | null): void;
+  setCertificateVerifyProc?(proc: ((req: { readonly hostname: string; readonly port?: number | string; readonly certificate: { readonly data: string } }, cb: (r: number) => void) => void) | null): void;
   setPermissionRequestHandler?(h: ((wc: unknown, perm: string, cb: (ok: boolean) => void, details?: { readonly requestingUrl?: string }) => void) | null): void;
   setPermissionCheckHandler?(h: ((wc: unknown, perm: string, origin: string, details?: { readonly requestingUrl?: string }) => boolean) | null): void;
 }
@@ -551,18 +557,10 @@ export class FDBaseDesktopApp {
   private ensureShellView(): WebContentsView { return this.liveWc(this.shellView) ? this.shellView! : (this.shellView = this.createShellView("/")); }
   private ensureChromeView(): WebContentsView | null { return this.state.preferences.showTopChrome === false ? null : (this.liveWc(this.chromeView) ? this.chromeView! : (this.chromeView = this.createShellView("/chrome.html"))); }
 
+  private collectServerPins(srv: T.ServerSummary): T.PinnedOriginEntry[] { return [...(srv.pinnedCertSpkiSha256 ? [{ origin: srv.url, spkiSha256: srv.pinnedCertSpkiSha256 }] : []), ...(srv.extraPinnedOrigins ?? [])]; }
   private attachPartitionTlsPinning(server: T.ServerSummary): void {
-    const part = this.electron.session?.fromPartition(serverPartitionForId(server.id));
-    if (!part?.setCertificateVerifyProc) return;
-    const sid = server.id;
-    part.setCertificateVerifyProc((req, cb) => {
-      const cur = this.state.servers.find((s) => s.id === sid);
-      if (!cur?.pinnedCertSpkiSha256) { cb(-3); return; }
-      let host = "";
-      try { host = new URL(cur.url).hostname.toLowerCase(); } catch { cb(-3); return; }
-      if (req.hostname.toLowerCase() !== host) { cb(-3); return; }
-      try { cb(computeCertSpkiSha256(req.certificate.data) === normalizeSpkiFingerprint(cur.pinnedCertSpkiSha256) ? 0 : -2); } catch { cb(-2); }
-    });
+    const part = this.electron.session?.fromPartition(serverPartitionForId(server.id)), sid = server.id;
+    part?.setCertificateVerifyProc?.((req, cb) => { const cur = this.state.servers.find((s) => s.id === sid); cb(cur ? verifyPinnedCertificate(this.collectServerPins(cur), { hostname: req.hostname, port: req.port, certData: req.certificate?.data ?? "" }) : -3); });
   }
 
   private disposeServerView(serverId: string, view: WebContentsView): void {
@@ -597,6 +595,10 @@ export class FDBaseDesktopApp {
     const wc = view.webContents as WebContentsLike;
     if (typeof wc.id === "number") this.wcToServerId.set(wc.id, server.id);
     this.hardenWebContents(wc, (u) => isAllowedNavigation(u, server.url));
+    wc.on("certificate-error", (ev: ElectronEvent, url: string, _err: string, cert: { readonly data?: string }, cb: (ok: boolean) => void) => {
+      const cur = this.state.servers.find((s) => s.id === server.id), ok = Boolean(cur && cert?.data && verifyPinnedCertificate(this.collectServerPins(cur), { url, certData: cert.data }) === 0);
+      if (ok) ev.preventDefault(); cb(ok);
+    });
     wc.on("did-fail-load", (_e: unknown, code: number, desc: string, _u: string, main: boolean) => {
       if (main && code !== -3) { this.offlineState = { serverId: server.id, serverName: this.serverTitle(server), serverUrl: server.url, errorCode: code, errorDescription: desc, failedAt: new Date().toISOString() }; this.openShellRoute("/offline"); }
     });
@@ -971,7 +973,7 @@ export class FDBaseDesktopApp {
     sh(Q.SUBMIT, (i) => this.handleQuickCaptureSubmit(i as T.QuickCaptureSubmitInput));
     sh(Q.HIDE, () => { this.quickCaptureWindow?.hide(); return true; });
 
-    rm(R.GET_SERVER_META, (srv): T.ServerMetaIPC => ({ serverId: srv.id, serverOrigin: srv.url, serverAlias: this.serverTitle(srv), ...(srv.envColor ? { envColor: srv.envColor } : {}), trustLevel: srv.trustLevel, hasPinnedCert: Boolean(srv.pinnedCertSpkiSha256) }));
+    rm(R.GET_SERVER_META, (srv): T.ServerMetaIPC => ({ serverId: srv.id, serverOrigin: srv.url, serverAlias: this.serverTitle(srv), ...(srv.envColor ? { envColor: srv.envColor } : {}), trustLevel: srv.trustLevel, hasPinnedCert: Boolean(srv.pinnedCertSpkiSha256 || srv.extraPinnedOrigins?.length) }));
     rm(R.START_OIDC_LOGIN, (srv, slug): Promise<T.OidcLoginResult> => this.oidcManager.startLogin({
       serverId: srv.id, origin: srv.url, providerSlug: String(slug),
       openExternal: async (u) => { if (!(await this.openExternalSafe(u))) throw ipcErr("INVALID_URL", "unsafe_external_url"); },
@@ -1062,10 +1064,11 @@ export class FDBaseDesktopApp {
     if (!isPlainObj(input)) throw ipcErr("INVALID_INPUT", "server");
     const url = normalizeServerOrigin(input.url), now = new Date().toISOString(), id = input.id?.trim() || crypto.randomUUID();
     const pin = input.pinnedCertSpkiSha256 ? sanitizePin(input.pinnedCertSpkiSha256) : undefined;
+    const extraPins = input.extraPinnedOrigins !== undefined ? sanitizeExtraPins(input.extraPinnedOrigins, true) : undefined;
     const srv: T.ServerSummary = {
       id, name: input.name.trim() || new URL(url).host, url, trustLevel: input.trustLevel && VALID_TRUST_LEVELS.has(input.trustLevel) ? input.trustLevel : "standard",
       hasToken: Boolean(input.apiToken), ...(input.alias ? { alias: input.alias.trim() } : {}),
-      ...(input.envColor && VALID_ENV_COLORS.has(input.envColor) ? { envColor: input.envColor } : {}), ...(pin ? { pinnedCertSpkiSha256: pin } : {}),
+      ...(input.envColor && VALID_ENV_COLORS.has(input.envColor) ? { envColor: input.envColor } : {}), ...(pin ? { pinnedCertSpkiSha256: pin } : {}), ...(extraPins?.length ? { extraPinnedOrigins: extraPins } : {}),
       ...(input.brandName ? { brandName: input.brandName } : {}), ...(input.serverVersion ? { serverVersion: input.serverVersion } : {}), createdAt: now, updatedAt: now,
     };
     if (this.edgeSupervisor) {
@@ -1082,12 +1085,14 @@ export class FDBaseDesktopApp {
     const idx = this.state.servers.findIndex((s) => s.id === serverId);
     if (idx < 0) throw ipcErr("SERVER_NOT_FOUND", serverId);
     const cur = this.state.servers[idx]!;
+    const nextExtra = patch.extraPinnedOrigins === undefined ? undefined : patch.extraPinnedOrigins ? sanitizeExtraPins(patch.extraPinnedOrigins, true) : [];
     const next: T.ServerSummary = {
       ...cur, ...(patch.name ? { name: patch.name.trim() } : {}), ...(patch.alias !== undefined ? { alias: patch.alias.trim() || undefined } : {}),
       ...(patch.url ? { url: normalizeServerOrigin(patch.url) } : {}),
       ...(patch.envColor !== undefined ? { envColor: patch.envColor && VALID_ENV_COLORS.has(patch.envColor) ? patch.envColor : undefined } : {}),
       ...(patch.trustLevel && VALID_TRUST_LEVELS.has(patch.trustLevel) ? { trustLevel: patch.trustLevel } : {}),
       ...(patch.pinnedCertSpkiSha256 !== undefined ? { pinnedCertSpkiSha256: patch.pinnedCertSpkiSha256 ? sanitizePin(patch.pinnedCertSpkiSha256) : undefined } : {}),
+      ...(nextExtra !== undefined ? { extraPinnedOrigins: nextExtra.length ? nextExtra : undefined } : {}),
       updatedAt: new Date().toISOString(),
     };
     this.state.servers[idx] = next; this.saveState(); this.attachPartitionTlsPinning(next);
@@ -1388,7 +1393,7 @@ export class FDBaseDesktopApp {
   private buildTrayState() { return { brandName: "FDBase", servers: this.state.servers, activeServerId: this.state.activeServerId, computeNode: this.computeSnapshot, updateState: this.updateState, locale: this.electron.app.getLocale?.() ?? "en" }; }
   private buildChromeState(): T.ChromeStateIPC {
     const a = this.getActiveServer(), wc = this.activeServerWc();
-    return { serverId: a?.id ?? null, serverTitle: a ? this.serverTitle(a) : "FDBase", serverOrigin: a?.url ?? null, ...(a?.envColor ? { envColor: a.envColor } : {}), hasPinnedCert: Boolean(a?.pinnedCertSpkiSha256), canGoBack: wcCanGoBack(wc), canGoForward: wcCanGoForward(wc), isLoading: Boolean(wc?.isLoading?.()), computeEnabled: this.computeSnapshot.enabled, wsState: this.resolveChromeWsState(), activeSlots: this.computeSnapshot.activeSlots, ...this.uiThemeMeta(), platform: process.platform };
+    return { serverId: a?.id ?? null, serverTitle: a ? this.serverTitle(a) : "FDBase", serverOrigin: a?.url ?? null, ...(a?.envColor ? { envColor: a.envColor } : {}), hasPinnedCert: Boolean(a?.pinnedCertSpkiSha256 || a?.extraPinnedOrigins?.length), canGoBack: wcCanGoBack(wc), canGoForward: wcCanGoForward(wc), isLoading: Boolean(wc?.isLoading?.()), computeEnabled: this.computeSnapshot.enabled, wsState: this.resolveChromeWsState(), activeSlots: this.computeSnapshot.activeSlots, ...this.uiThemeMeta(), platform: process.platform };
   }
   private pushChromeState(): void { this.sendTo(this.chromeView, SHELL_IPC_CHANNELS.EVENT_CHROME_STATE, this.buildChromeState()); }
 
@@ -1421,7 +1426,7 @@ export class FDBaseDesktopApp {
     try {
       const r = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as unknown;
       if (!isPlainObj(r)) throw new Error("corrupt_state");
-      const servers = Array.isArray(r["servers"]) ? r["servers"].filter((s): s is T.ServerSummary => isPlainObj(s) && typeof s["id"] === "string" && Boolean(s["id"].trim()) && typeof s["url"] === "string" && Boolean(s["url"].trim())) : [];
+      const servers = Array.isArray(r["servers"]) ? r["servers"].filter((s): s is T.ServerSummary => isPlainObj(s) && typeof s["id"] === "string" && Boolean(s["id"].trim()) && typeof s["url"] === "string" && Boolean(s["url"].trim())).map((s) => { const { extraPinnedOrigins: rawExtra, ...rest } = s as T.ServerSummary & { extraPinnedOrigins?: unknown }; const extra = sanitizeExtraPins(rawExtra, false); return extra.length ? { ...rest, extraPinnedOrigins: extra } : rest; }) : [];
       const activeServerId = typeof r["activeServerId"] === "string" && servers.some((s) => s.id === r["activeServerId"]) ? r["activeServerId"] : null;
       const allowedRoots = Array.isArray(r["allowedRoots"]) ? r["allowedRoots"].filter((x): x is string => typeof x === "string" && Boolean(x.trim())) : [];
       return { deviceId: typeof r["deviceId"] === "string" && r["deviceId"].trim() ? r["deviceId"] : crypto.randomBytes(8).toString("hex"), activeServerId, servers, preferences: { ...defPrefs, ...sanitizePreferencesPatch(r["preferences"], this.allowLoopbackFeed()) }, capabilities: { ...DEFAULT_LOCAL_CAPABILITY_FLAGS, ...sanitizeCapabilities(r["capabilities"]) }, allowedRoots, companionMode: r["companionMode"] === "locked" ? "locked" : r["companionMode"] === "follow_active" ? "follow_active" : undefined, companionLockedServerId: typeof r["companionLockedServerId"] === "string" ? r["companionLockedServerId"] : null };

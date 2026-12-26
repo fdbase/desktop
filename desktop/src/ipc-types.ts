@@ -25,15 +25,16 @@ export interface DesktopAppInfo {
   readonly serverId?: string | null; readonly serverAlias?: string | null; readonly serverOrigin?: string | null; readonly trustLevel?: ServerTrustLevel;
   readonly hasTopChrome?: boolean; readonly isFullScreen?: boolean; readonly edgeSidecarVersion?: string;
 }
+export interface PinnedOriginEntry { readonly origin: string; readonly spkiSha256: string; }
 export interface ServerSummary {
   readonly id: string; readonly name: string; readonly alias?: string; readonly url: string; readonly envColor?: ServerEnvColor; readonly trustLevel: ServerTrustLevel;
-  readonly pinnedCertSpkiSha256?: string; readonly hasToken: boolean; readonly brandName?: string; readonly serverVersion?: string; readonly createdAt: string; readonly updatedAt: string;
+  readonly pinnedCertSpkiSha256?: string; readonly extraPinnedOrigins?: readonly PinnedOriginEntry[]; readonly hasToken: boolean; readonly brandName?: string; readonly serverVersion?: string; readonly createdAt: string; readonly updatedAt: string;
 }
 export interface AddServerInput {
   readonly id?: string; readonly name: string; readonly alias?: string; readonly url: string; readonly apiToken?: string; readonly envColor?: ServerEnvColor;
-  readonly trustLevel?: ServerTrustLevel; readonly pinnedCertSpkiSha256?: string; readonly brandName?: string; readonly serverVersion?: string; readonly setActive?: boolean;
+  readonly trustLevel?: ServerTrustLevel; readonly pinnedCertSpkiSha256?: string; readonly extraPinnedOrigins?: readonly PinnedOriginEntry[]; readonly brandName?: string; readonly serverVersion?: string; readonly setActive?: boolean;
 }
-export interface UpdateServerInput { readonly name?: string; readonly alias?: string; readonly url?: string; readonly envColor?: ServerEnvColor | null; readonly trustLevel?: ServerTrustLevel; readonly pinnedCertSpkiSha256?: string | null; }
+export interface UpdateServerInput { readonly name?: string; readonly alias?: string; readonly url?: string; readonly envColor?: ServerEnvColor | null; readonly trustLevel?: ServerTrustLevel; readonly pinnedCertSpkiSha256?: string | null; readonly extraPinnedOrigins?: readonly PinnedOriginEntry[] | null; }
 export interface ServerMetaIPC { readonly serverId: string; readonly serverOrigin: string; readonly serverAlias: string; readonly envColor?: ServerEnvColor; readonly trustLevel: ServerTrustLevel; readonly hasPinnedCert: boolean; }
 
 export interface DesktopUpdateState {

@@ -959,6 +959,20 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     aliasInput.dispatchEvent({ type: "change" });
     await waitUntil(() => calls.some((c) => c.fn === "updateServer" && c.args[0] === "srv-1"));
 
+    // L2 extra pinned certificates disclosure inside workspace editor is collapsed by default and saves via updateServer
+    const extraDetails = serversPanel.querySelector(".l2-disclosure")!;
+    assert.ok(extraDetails && extraDetails.tagName === "DETAILS", "Workspace editor must expose collapsed L2 extra pinned certificates disclosure");
+    assert.equal(extraDetails.getAttribute("open"), null, "Extra pinned certificates must remain collapsed in L2 by default");
+    const extraInputs = extraDetails.querySelectorAll("input");
+    assert.equal(extraInputs.length, 2, "Extra pinned certificates L2 drawer must expose origin and fingerprint inputs");
+    extraInputs[0]!.value = "https://wopi.corp.internal:9980";
+    extraInputs[1]!.value = "cd".repeat(32);
+    calls.length = 0;
+    extraDetails.querySelector(".primary")!.click();
+    await waitUntil(() => calls.some((c) => c.fn === "updateServer" && Array.isArray((c.args[1] as any)?.extraPinnedOrigins)));
+    const pinCall = calls.find((c) => c.fn === "updateServer" && Array.isArray((c.args[1] as any)?.extraPinnedOrigins));
+    assert.deepEqual((pinCall?.args[1] as any).extraPinnedOrigins, [{ origin: "https://wopi.corp.internal:9980", spkiSha256: "cd".repeat(32) }]);
+
     calls.length = 0;
     doc.dispatchEvent({ type: "keydown", key: "Escape" });
     await waitUntil(() => serversPanel.querySelectorAll(".workspace-editor").length === 0);
