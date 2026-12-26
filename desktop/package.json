@@ -10,8 +10,8 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && tsc -p tsconfig.launcher.json && node scripts/copy-assets.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.launcher.json --noEmit",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && tsc -p tsconfig.launcher.json && tsc -p tsconfig.launcher-scripts.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.launcher.json --noEmit && tsc -p tsconfig.launcher-scripts.json --noEmit",
     "test": "pnpm run build && node --test dist/__tests__/*.test.js",
     "test:unit": "pnpm run build && node scripts/run-tests.mjs unit",
     "test:e2e": "pnpm run build && node scripts/run-tests.mjs e2e",

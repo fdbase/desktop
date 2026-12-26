@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 // Lightweight, strict in-memory DOM shim with a hard XSS sink trap (any write to
 // innerHTML / outerHTML / insertAdjacentHTML immediately throws an AssertionError).
@@ -1127,5 +1132,90 @@ test("Preferences Redesign DOM E2E: live search, compact L0 workspaces, visual t
     else (globalThis as Record<string, unknown>)["document"] = prevDoc;
     if (prevRaf === undefined) delete (globalThis as Record<string, unknown>)["requestAnimationFrame"];
     else (globalThis as Record<string, unknown>)["requestAnimationFrame"] = prevRaf;
+  }
+});
+
+test("Launcher HTML <script> loading contract: classic scripts parse in vm.Script without export {}; and ES modules resolve ./modules/*.js", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const distLauncherDir = path.resolve(__dirname, "../launcher");
+  const srcLauncherDir = path.resolve(__dirname, "../../src/launcher");
+
+  const htmlFiles = fs.readdirSync(srcLauncherDir).filter((f) => f.endsWith(".html")).sort();
+  assert.ok(
+    htmlFiles.includes("index.html") && htmlFiles.includes("chrome.html") && htmlFiles.includes("quick-capture.html"),
+    `Expected index.html, chrome.html, and quick-capture.html in ${srcLauncherDir}`,
+  );
+
+  const classicScripts = new Set<string>();
+  const moduleScripts = new Set<string>();
+  const scriptTagRe = /<script\b([^>]*)>/gi;
+
+  for (const htmlFile of htmlFiles) {
+    const html = fs.readFileSync(path.join(srcLauncherDir, htmlFile), "utf8");
+    for (const match of html.matchAll(scriptTagRe)) {
+      const attrs = match[1] ?? "";
+      const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+      if (!srcMatch?.[1]) continue;
+
+      const relSrc = srcMatch[1].replace(/^\/+/, "");
+      const distFile = path.resolve(distLauncherDir, relSrc);
+      assert.ok(fs.existsSync(distFile), `${htmlFile} references missing compiled script: ${relSrc}`);
+
+      const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
+      const code = fs.readFileSync(distFile, "utf8");
+
+      if (isModule) {
+        moduleScripts.add(relSrc);
+        // Verify V8 ES module syntax check succeeds.
+        execFileSync(process.execPath, ["--check", distFile], { stdio: "pipe" });
+
+        // Verify every relative ES module import keeps an explicit .js extension and exists on disk.
+        const importRe = /\b(?:import|export)\b[^;]*?\bfrom\s*["'](\.\/[^"']+)["']/g;
+        const visited = new Set<string>([distFile]);
+        const queue: Array<{ file: string; source: string }> = [{ file: distFile, source: code }];
+        while (queue.length > 0) {
+          const current = queue.shift()!;
+          for (const imp of current.source.matchAll(importRe)) {
+            const spec = imp[1]!;
+            assert.ok(spec.endsWith(".js"), `${path.relative(distLauncherDir, current.file)} relative import must end with .js: ${spec}`);
+            const resolved = path.resolve(path.dirname(current.file), spec);
+            assert.ok(fs.existsSync(resolved), `${path.relative(distLauncherDir, current.file)} imports missing file: ${spec}`);
+            if (!visited.has(resolved)) {
+              visited.add(resolved);
+              execFileSync(process.execPath, ["--check", resolved], { stdio: "pipe" });
+              queue.push({ file: resolved, source: fs.readFileSync(resolved, "utf8") });
+            }
+          }
+        }
+      } else {
+        classicScripts.add(relSrc);
+        assert.equal(
+          /\bexport\s*\{\s*\}\s*;?/.test(code),
+          false,
+          `Classic <script> ${relSrc} (loaded by ${htmlFile}) must NOT contain export {};`,
+        );
+        assert.doesNotThrow(
+          () => new vm.Script(code, { filename: distFile }),
+          `Classic <script> ${relSrc} (loaded by ${htmlFile}) must parse cleanly in V8 classic script mode`,
+        );
+      }
+    }
+  }
+
+  for (const expectedClassic of ["theme-init.js", "chrome.js", "quick-capture.js"]) {
+    assert.ok(classicScripts.has(expectedClassic), `Expected classic script ${expectedClassic} to be verified`);
+  }
+  assert.ok(moduleScripts.has("launcher.js"), "Expected ES module script launcher.js to be verified");
+
+  // Also verify every src/launcher/modules/*.ts compiled into dist/launcher/modules/*.js and parses cleanly.
+  const srcModulesDir = path.join(srcLauncherDir, "modules");
+  const distModulesDir = path.join(distLauncherDir, "modules");
+  const tsModules = fs.readdirSync(srcModulesDir).filter((f) => f.endsWith(".ts"));
+  assert.ok(tsModules.length > 0, "Expected launcher ES modules in src/launcher/modules");
+  for (const tsFile of tsModules) {
+    const jsFile = tsFile.replace(/\.ts$/, ".js");
+    const distMod = path.join(distModulesDir, jsFile);
+    assert.ok(fs.existsSync(distMod), `Missing compiled ES module: modules/${jsFile}`);
+    execFileSync(process.execPath, ["--check", distMod], { stdio: "pipe" });
   }
 });
