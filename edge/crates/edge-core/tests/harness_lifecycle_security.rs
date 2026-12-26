@@ -181,6 +181,7 @@ mod unix_lifecycle_tests {
         let sess = PiRpcAdapter::start(AdapterStartContext {
             request: base_req("run-env-scrub", "pi", dir.path(), Some(5_000)),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: script,
             env: extra_env,
             home_dir: Some(dir.path().to_path_buf()),
@@ -237,6 +238,7 @@ mod unix_lifecycle_tests {
         let sess = PiRpcAdapter::start(AdapterStartContext {
             request: base_req("run-timeout-pg", "pi", dir.path(), Some(350)),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: script,
             env: HashMap::new(),
             home_dir: Some(dir.path().to_path_buf()),
@@ -391,6 +393,7 @@ mod unix_lifecycle_tests {
         let s1 = PiRpcAdapter::start(AdapterStartContext {
             request: base_req("run-exit42", "pi", dir.path(), Some(5_000)),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: exit42,
             env: HashMap::new(),
             home_dir: Some(dir.path().to_path_buf()),
@@ -420,6 +423,7 @@ mod unix_lifecycle_tests {
         let s2 = ClaudeByokAdapter::start(AdapterStartContext {
             request: base_req("run-exit17", "claude", dir.path(), Some(5_000)),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: exit17,
             env: claude_env,
             home_dir: Some(dir.path().to_path_buf()),
@@ -448,6 +452,7 @@ mod unix_lifecycle_tests {
         let s3 = PiRpcAdapter::start(AdapterStartContext {
             request: base_req("run-sigkill", "pi", dir.path(), Some(5_000)),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: sigkill,
             env: HashMap::new(),
             home_dir: Some(dir.path().to_path_buf()),

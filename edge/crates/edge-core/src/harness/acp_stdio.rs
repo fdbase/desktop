@@ -169,8 +169,15 @@ impl AcpStdioAdapter {
         let state_machine = Arc::new(Mutex::new(RunRaceStateMachine::new()));
         state_machine.lock().await.mark_starting()?;
 
-        let spawned =
-            ManagedProcess::spawn_async(&ctx.binary_path, &args, &ctx.resolved_cwd, &env).await?;
+        let sandbox = ctx.sandbox_config();
+        let spawned = ManagedProcess::spawn_async_sandboxed(
+            &ctx.binary_path,
+            &args,
+            &ctx.resolved_cwd,
+            &env,
+            &sandbox,
+        )
+        .await?;
         let pid = spawned.process.pid();
         let done_token = CancellationToken::new();
         let stdin_tx = spawn_stdin_json_writer_with_shutdown(spawned.stdin, done_token.clone());

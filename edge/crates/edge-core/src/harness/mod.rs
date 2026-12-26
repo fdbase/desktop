@@ -6,6 +6,7 @@ pub mod acp_stdio;
 pub mod claude_byok;
 pub mod codex_app_server;
 pub mod pi_rpc;
+pub mod sandbox;
 pub mod spool;
 pub mod sync_replayer;
 pub mod types;
@@ -74,6 +75,7 @@ pub async fn start_harness_session(
         env: request.env.clone(),
         request,
         resolved_cwd,
+        allowed_roots: allowed_roots.to_vec(),
         binary_path,
         home_dir: home_dir_fallback(),
         kill_grace: Duration::from_millis(DEFAULT_KILL_GRACE_MS),
