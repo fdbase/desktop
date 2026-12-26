@@ -76,6 +76,7 @@ fn macos_plan_wraps_binary_with_sandbox_exec_and_preserves_args() {
 #[test]
 fn linux_confinement_plans_bind_only_allowed_roots_and_hide_credentials() {
     let workspace = tempdir().unwrap();
+    let scoped_tmp = tempdir().unwrap();
     let outside = tempdir().unwrap();
     let fake_home = tempdir().unwrap();
     for rel in [".ssh", ".aws", ".gnupg", ".config/gh", "notes"] {
@@ -85,7 +86,7 @@ fn linux_confinement_plans_bind_only_allowed_roots_and_hide_credentials() {
     let cfg = SandboxConfig {
         allowed_roots: vec![workspace.path().to_path_buf()],
         home_dir: Some(fake_home.path().to_path_buf()),
-        temp_dir: Some(PathBuf::from("/tmp")),
+        temp_dir: Some(scoped_tmp.path().to_path_buf()),
         disabled: false,
         allow_fallback_if_unavailable: false,
         limits: SandboxResourceLimits::default(),

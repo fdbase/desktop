@@ -1208,15 +1208,18 @@ mod tests {
     #[test]
     fn linux_bwrap_skips_missing_credential_dirs_under_readonly_home_and_masks_regular_files() {
         let workspace = tempdir().unwrap();
+        let scoped_tmp = tempdir().unwrap();
         let fake_home = tempdir().unwrap();
         // `.ssh` exists as a dir; `.aws` exists as a regular file; `.gnupg` & `.config/gh` do NOT exist.
         std::fs::create_dir_all(fake_home.path().join(".ssh")).unwrap();
         std::fs::write(fake_home.path().join(".aws"), "secret-file").unwrap();
 
+        // Use a dedicated `scoped_tmp` (not `/tmp`) so `fake_home` is strictly outside all writable
+        // bind roots on both Linux (where `tempdir()` lives under `/tmp`) and macOS.
         let cfg = SandboxConfig {
             allowed_roots: vec![workspace.path().to_path_buf()],
             home_dir: Some(fake_home.path().to_path_buf()),
-            temp_dir: Some(PathBuf::from("/tmp")),
+            temp_dir: Some(scoped_tmp.path().to_path_buf()),
             disabled: false,
             allow_fallback_if_unavailable: false,
             limits: SandboxResourceLimits::default(),
@@ -1265,11 +1268,29 @@ mod tests {
             );
         }
 
+        // Also verify an explicit non-existent home path outside `/tmp` is skipped cleanly even when
+        // `temp_dir` is `/tmp`.
+        let cfg_ro_home = SandboxConfig {
+            allowed_roots: vec![workspace.path().to_path_buf()],
+            home_dir: Some(PathBuf::from("/var/empty/fdbase-ro-home")),
+            temp_dir: Some(PathBuf::from("/tmp")),
+            disabled: false,
+            allow_fallback_if_unavailable: false,
+            limits: SandboxResourceLimits::default(),
+        };
+        let bwrap_ro =
+            build_linux_bwrap_args(Path::new("/usr/bin/env"), &["sh".to_string()], &cfg_ro_home)
+                .unwrap();
+        assert!(
+            !bwrap_ro.iter().any(|arg| arg.contains("fdbase-ro-home")),
+            "non-existent credential dirs under read-only home must not emit --tmpfs: {bwrap_ro:?}"
+        );
+
         // If `allowed_roots` happens to include `home_dir` (writable bind), missing `.gnupg` IS masked.
         let cfg_home_writable = SandboxConfig {
             allowed_roots: vec![fake_home.path().to_path_buf()],
             home_dir: Some(fake_home.path().to_path_buf()),
-            temp_dir: Some(PathBuf::from("/tmp")),
+            temp_dir: Some(scoped_tmp.path().to_path_buf()),
             disabled: false,
             allow_fallback_if_unavailable: false,
             limits: SandboxResourceLimits::default(),
