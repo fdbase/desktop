@@ -1,25 +1,26 @@
 (() => {
   const shellApi = window.fdbaseShell;
+  const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-  const backBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("chrome-back-btn"));
-  const fwdBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("chrome-fwd-btn"));
-  const reloadBtn = document.getElementById("chrome-reload-btn");
-  const serverBtn = document.getElementById("chrome-server-btn");
-  const envDot = document.getElementById("chrome-env-dot");
-  const serverTitleEl = document.getElementById("chrome-server-title");
-  const lockIcon = document.getElementById("chrome-lock-icon");
-  const computeBtn = document.getElementById("chrome-compute-btn");
-  const computeDot = document.getElementById("chrome-compute-dot");
-  const computeLabel = document.getElementById("chrome-compute-label");
-  const prefsBtn = document.getElementById("chrome-prefs-btn");
+  const backBtn = $<HTMLButtonElement>("chrome-back-btn");
+  const fwdBtn = $<HTMLButtonElement>("chrome-fwd-btn");
+  const reloadBtn = $<HTMLButtonElement>("chrome-reload-btn");
+  const serverBtn = $<HTMLButtonElement>("chrome-server-btn");
+  const envDot = $("chrome-env-dot");
+  const serverTitleEl = $("chrome-server-title");
+  const lockIcon = $("chrome-lock-icon");
+  const computeBtn = $<HTMLButtonElement>("chrome-compute-btn");
+  const computeDot = $("chrome-compute-dot");
+  const computeLabel = $("chrome-compute-label");
+  const prefsBtn = $<HTMLButtonElement>("chrome-prefs-btn");
 
   let imeComposing = false;
 
-  function isImeActive(e) {
+  function isImeActive(e?: KeyboardEvent | null): boolean {
     return Boolean(imeComposing || (e && (e.isComposing || e.keyCode === 229)));
   }
 
-  function applyTheme(themeSource, shouldUseDark) {
+  function applyTheme(themeSource?: string, shouldUseDark?: boolean): void {
     if (themeSource === "light" || themeSource === "dark") {
       document.documentElement.setAttribute("data-theme", themeSource);
       document.documentElement.classList.toggle("dark", themeSource === "dark");
@@ -32,7 +33,7 @@
     }
   }
 
-  function resolveServerTitle(rawTitle, isZh) {
+  function resolveServerTitle(rawTitle: unknown, isZh: boolean): string {
     const trimmed = String(rawTitle || "").trim();
     if (!trimmed) return "FDBase";
     if (/^(local fdbase|127\.0\.0\.1|localhost)/i.test(trimmed)) {
@@ -41,7 +42,7 @@
     return trimmed;
   }
 
-  function renderState(state) {
+  function renderState(state: any): void {
     if (!state) return;
     const isZh = typeof state.locale === "string" && state.locale.toLowerCase().startsWith("zh");
     const isMac = !state.platform || state.platform === "darwin";
@@ -97,7 +98,7 @@
     }
   }
 
-  function sendAction(action) {
+  function sendAction(action: "back" | "forward" | "reload" | "force-reload" | "open-launcher" | "open-prefs"): void {
     if (shellApi && typeof shellApi.sendChromeAction === "function") {
       void shellApi.sendChromeAction({ action }).catch(() => {});
     }
@@ -135,7 +136,7 @@
 
   if (shellApi) {
     if (typeof shellApi.onChromeState === "function") {
-      shellApi.onChromeState((state) => renderState(state));
+      shellApi.onChromeState((state: unknown) => renderState(state));
     }
     if (typeof shellApi.getChromeState === "function") {
       void shellApi.getChromeState().then(renderState).catch(() => {});

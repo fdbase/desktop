@@ -4,19 +4,21 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "allowJs": true,
-    "checkJs": true,
-    "noEmit": true,
-    "strict": false,
-    "alwaysStrict": true,
-    "noImplicitThis": true,
-    "strictBindCallApply": true,
-    "strictFunctionTypes": true,
+    "rootDir": "src/launcher",
+    "outDir": "dist/launcher",
+    "strict": true,
     "noUnusedLocals": true,
     "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "declaration": false,
+    "sourceMap": false,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/launcher/**/*.js", "src/launcher/**/*.d.ts"],
+  "include": [
+    "src/launcher/launcher.ts",
+    "src/launcher/modules/**/*.ts",
+    "src/launcher/**/*.d.ts"
+  ],
   "exclude": ["dist", "node_modules"]
 }

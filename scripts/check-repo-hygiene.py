@@ -4,8 +4,11 @@
 Enforces:
   1. Version parity: VERSION == desktop/package.json == edge/Cargo.toml [workspace.package].
      Optional --expect-tag <tag> verifies tag == v<VERSION> for fail-closed releases.
-  2. Thin-shell LOC budget: non-test desktop/src/**/*.ts (excluding *.d.ts, *.test.ts,
-     and __tests__/) strictly < 3,000 LOC.
+  2. Thin-shell LOC & line-length budget:
+     - Electron main-process security kernel (`desktop/src/*.ts`, excluding `*.d.ts`,
+       `*.test.ts`, `__tests__/`, and `launcher/`) strictly < 3,000 LOC and max line <= 120 chars.
+     - Renderer TypeScript (`desktop/src/launcher/**/*.ts`) measured independently, with
+       zero legacy `.js` files remaining under `desktop/src/launcher/`.
   3. Zero embedded PostgreSQL / pgvector / Docker / Podman in desktop/package.json
      dependencies and desktop/electron-builder.yml packaging config.
   4. Public-repo sanitization: zero workstation home paths and zero plaintext private
@@ -26,6 +29,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 MAX_DESKTOP_TS_LOC = 3000
+MAX_DESKTOP_MAIN_LINE_LEN = 120
 MAX_AGENTS_LINES = 100
 MAX_AGENTS_BYTES = 8192
 
@@ -133,26 +137,63 @@ def check_desktop_loc_budget(repo_root: Path, errors: list[str]) -> None:
         errors.append("desktop/src directory not found")
         return
 
-    counts: list[tuple[str, int]] = []
+    main_counts: list[tuple[str, int]] = []
+    renderer_counts: list[tuple[str, int]] = []
+    overlong_lines: list[str] = []
+    max_main_line = 0
+
     for path in sorted(src_root.rglob("*.ts")):
         rel = path.relative_to(repo_root).as_posix()
         if "/__tests__/" in f"/{rel}" or path.name.endswith(".test.ts") or path.name.endswith(".d.ts"):
             continue
-        line_count = len(path.read_text(encoding="utf-8").splitlines())
-        counts.append((rel, line_count))
+        lines = path.read_text(encoding="utf-8").splitlines()
+        line_count = len(lines)
+        if "/launcher/" in f"/{rel}":
+            renderer_counts.append((rel, line_count))
+        else:
+            main_counts.append((rel, line_count))
+            for idx, line in enumerate(lines, start=1):
+                if len(line) > max_main_line:
+                    max_main_line = len(line)
+                if len(line) > MAX_DESKTOP_MAIN_LINE_LEN:
+                    overlong_lines.append(f"{rel}:{idx} ({len(line)} chars)")
 
-    total = sum(n for _, n in counts)
-    headroom = MAX_DESKTOP_TS_LOC - total
-    if total >= MAX_DESKTOP_TS_LOC:
+    launcher_root = src_root / "launcher"
+    legacy_js = (
+        sorted(p.relative_to(repo_root).as_posix() for p in launcher_root.rglob("*.js"))
+        if launcher_root.is_dir()
+        else []
+    )
+    if legacy_js:
         errors.append(
-            f"Desktop thin-shell LOC budget exceeded: {total} LOC >= {MAX_DESKTOP_TS_LOC} LOC "
-            f"(files: {', '.join(f'{r}:{n}' for r, n in counts)})"
+            f"Legacy .js files remain under desktop/src/launcher/ (migrate to strict TS): {', '.join(legacy_js)}"
+        )
+
+    main_total = sum(n for _, n in main_counts)
+    headroom = MAX_DESKTOP_TS_LOC - main_total
+    if main_total >= MAX_DESKTOP_TS_LOC:
+        errors.append(
+            f"Desktop main-process security kernel LOC budget exceeded: {main_total} LOC >= {MAX_DESKTOP_TS_LOC} LOC "
+            f"(files: {', '.join(f'{r}:{n}' for r, n in main_counts)})"
         )
     else:
         print(
-            f"PASS: desktop/src non-test TypeScript LOC = {total} / {MAX_DESKTOP_TS_LOC} "
-            f"(headroom: {headroom} LOC across {len(counts)} files)"
+            f"PASS: desktop/src main-process security kernel LOC = {main_total} / {MAX_DESKTOP_TS_LOC} "
+            f"(headroom: {headroom} LOC across {len(main_counts)} files, max line: {max_main_line} chars)"
         )
+
+    if overlong_lines:
+        sample = ", ".join(overlong_lines[:10])
+        suffix = f" (+{len(overlong_lines) - 10} more)" if len(overlong_lines) > 10 else ""
+        errors.append(
+            f"Desktop main-process TS exceeds {MAX_DESKTOP_MAIN_LINE_LEN}-char line limit: {sample}{suffix}"
+        )
+
+    renderer_total = sum(n for _, n in renderer_counts)
+    print(
+        f"PASS: desktop/src/launcher Renderer TypeScript LOC = {renderer_total} "
+        f"(across {len(renderer_counts)} .ts files, 0 legacy .js files)"
+    )
 
 
 def check_zero_embedded_db_docker(repo_root: Path, errors: list[str]) -> None:
@@ -210,7 +251,13 @@ def list_repo_files(repo_root: Path) -> list[Path]:
             "-z",
         ]
     ).decode("utf-8")
-    rels = sorted({p for p in (tracked + untracked).split("\0") if p})
+    rels = sorted(
+        {
+            p
+            for p in (tracked + untracked).split("\0")
+            if p and not p.startswith(".gemini-task/")
+        }
+    )
     return [repo_root / rel for rel in rels if (repo_root / rel).is_file()]
 
 

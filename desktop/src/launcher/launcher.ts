@@ -33,10 +33,11 @@ import { createPrefsController } from "./modules/prefs-view.js";
 import { mountPendingCrashBanner, openFeedbackDialog } from "./modules/diagnostics-ui.js";
 
 const shellApi = window.fdbaseShell;
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 // --- DOM References ---
 
-const shellMain = document.getElementById("shell-main");
+const shellMain = $("shell-main");
 const stagePane = document.getElementById("stage-pane");
 const brandPanelEl = document.getElementById("brand-panel");
 const brandFdbaseMark = document.getElementById("brand-fdbase-mark");
@@ -44,22 +45,22 @@ const cardFdbaseMark = document.getElementById("card-fdbase-mark");
 const brandStageLabelEl = document.getElementById("brand-stage-label");
 const brandVersionBtn = document.getElementById("brand-version-btn");
 const brandVersionEl = document.getElementById("brand-version");
-const topbarTitle = document.getElementById("topbar-title");
-const topbarReturnBtn = document.getElementById("topbar-return-btn");
-const topbarPrefsBtn = document.getElementById("topbar-prefs-btn");
-const topbarLauncherBtn = document.getElementById("topbar-launcher-btn");
-const topbarDoneBtn = document.getElementById("topbar-done-btn");
+const topbarTitle = $("topbar-title");
+const topbarReturnBtn = $<HTMLButtonElement>("topbar-return-btn");
+const topbarPrefsBtn = $<HTMLButtonElement>("topbar-prefs-btn");
+const topbarLauncherBtn = $<HTMLButtonElement>("topbar-launcher-btn");
+const topbarDoneBtn = $<HTMLButtonElement>("topbar-done-btn");
 
-const viewLauncher = document.getElementById("view-launcher");
-const viewPair = document.getElementById("view-pair");
-const viewOffline = document.getElementById("view-offline");
-const viewPreferences = document.getElementById("view-preferences");
+const viewLauncher = $("view-launcher");
+const viewPair = $("view-pair");
+const viewOffline = $("view-offline");
+const viewPreferences = $("view-preferences");
 
 const connectFormStage = document.getElementById("connect-form-stage");
 const connectRitualEl = document.getElementById("connect-ritual");
 const ritualTitleEl = document.getElementById("ritual-title");
 const ritualHostEl = document.getElementById("ritual-host");
-const ritualCancelBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("ritual-cancel-btn"));
+const ritualCancelBtn = document.getElementById("ritual-cancel-btn") as HTMLButtonElement | null;
 const ritualStepsEl = document.getElementById("ritual-steps");
 
 const modeSegEl = document.getElementById("launcher-mode-seg");
@@ -71,24 +72,24 @@ const personalPanelEl = document.getElementById("personal-panel");
 const connectFieldLabel = document.getElementById("connect-field-label");
 const connectInputShell = document.getElementById("connect-input-shell");
 const connectInputIcon = document.getElementById("connect-input-icon");
-const urlInput = /** @type {HTMLInputElement | null} */ (document.getElementById("server-url"));
+const urlInput = $<HTMLInputElement>("server-url");
 const urlClearBtn = document.getElementById("server-url-clear");
-const connectForm = document.getElementById("connect-form");
-const connectBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("connect-btn"));
+const connectForm = $<HTMLFormElement>("connect-form");
+const connectBtn = $<HTMLButtonElement>("connect-btn");
 const connectBtnIcon = document.getElementById("connect-btn-icon");
 const connectBtnLabel = document.getElementById("connect-btn-label");
-const probeStatus = document.getElementById("probe-status");
-const probeDot = document.getElementById("probe-dot");
-const probeText = document.getElementById("probe-text");
+const probeStatus = $("probe-status");
+const probeDot = $("probe-dot");
+const probeText = $("probe-text");
 const probeMeta = document.getElementById("probe-meta");
-const probeDiagnostic = document.getElementById("probe-diagnostic");
-const localSection = document.getElementById("local-section");
-const localSectionLabel = document.getElementById("local-section-label");
-const localSectionHint = document.getElementById("local-section-hint");
-const localCandidatesEl = document.getElementById("local-candidates");
-const serversSection = document.getElementById("servers-section");
-const emptyGuideEl = document.getElementById("empty-guide");
-const toastHost = document.getElementById("toast-host");
+const probeDiagnostic = $("probe-diagnostic");
+const localSection = $("local-section");
+const localSectionLabel = $("local-section-label");
+const localSectionHint = $("local-section-hint");
+const localCandidatesEl = $("local-candidates");
+const serversSection = $("servers-section");
+const emptyGuideEl = $("empty-guide");
+const toastHost = $("toast-host");
 
 // --- State ---
 
@@ -96,36 +97,36 @@ let currentView = "launcher";
 let launcherMode = "url";
 let connectBtnStatus = "idle";
 let ritualSeq = 0;
-let probeTimer = null;
+let probeTimer: ReturnType<typeof setTimeout> | null = null;
 let probeSeq = 0;
-let lastProbe = null;
-let savedServers = [];
-let activeServerId = null;
+let lastProbe: any = null;
+let savedServers: any[] = [];
+let activeServerId: string | null = null;
 const serverLiveProbes = new Map();
 let serverComputeMap = new Map();
 let selectedServerIdx = -1;
-let pendingDeleteServerId = null;
+let pendingDeleteServerId: string | null = null;
 
 let currentThemeSource = "system";
-let cachedAppInfo = null;
-let cachedUpdateState = null;
-let hardBlockedProbe = null;
+let cachedAppInfo: any = null;
+let cachedUpdateState: any = null;
+let hardBlockedProbe: any = null;
 let imeComposing = false;
 let hasMountedView = false;
 
-let pairCountdownTimer = null;
-let offlineCountdownTimer = null;
+let pairCountdownTimer: ReturnType<typeof setInterval> | null = null;
+let offlineCountdownTimer: ReturnType<typeof setInterval> | null = null;
 let offlineCountdownSec = 3;
 let offlinePaused = false;
 let offlineProbeInFlight = false;
-let personalPollTimer = null;
+let personalPollTimer: ReturnType<typeof setInterval> | null = null;
 let personalPollAttempts = 0;
-let personalEnvState = null;
+let personalEnvState: any = null;
 let personalEnvChecking = false;
 let personalProbeTimedOut = false;
-let toastTimer = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-function isImeActive(e) {
+function isImeActive(e?: any): boolean {
   return Boolean(imeComposing || (e && (e.isComposing || e.keyCode === 229)));
 }
 
@@ -139,7 +140,7 @@ function syncResolvedThemeAttr() {
   document.documentElement.classList.toggle("dark", isDark);
 }
 
-function applyTheme(source) {
+function applyTheme(source?: string): void {
   currentThemeSource = source === "light" || source === "dark" ? source : "system";
   try {
     window.localStorage?.setItem("fdbase_shell_theme", currentThemeSource);
@@ -156,7 +157,7 @@ if (colorSchemeMql && typeof colorSchemeMql.addEventListener === "function") {
   });
 }
 
-function setBrandStageState(state, hostText) {
+function setBrandStageState(state?: string, hostText?: string | null): void {
   const t = tr();
   const resolvedState = state || "idle";
   const markState =
@@ -188,7 +189,7 @@ function setBrandStageState(state, hostText) {
 
 // --- Toast & Clipboard ---
 
-function showToast(text, opts) {
+function showToast(text: string, opts?: any): void {
   if (toastTimer !== null) {
     clearTimeout(toastTimer);
     toastTimer = null;
@@ -236,7 +237,7 @@ function showToast(text, opts) {
   }, duration);
 }
 
-async function copyToClipboard(text) {
+async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
@@ -326,7 +327,7 @@ function clearActiveTimers() {
   }
 }
 
-function showOnly(target, name) {
+function showOnly(target: HTMLElement, name: string): void {
   clearActiveTimers();
   currentView = name;
   const animate = hasMountedView;
@@ -364,22 +365,22 @@ const prefsCtrl = createPrefsController({
   updateTopbar,
   initLauncherView: () => initLauncherView(),
   getAppInfo: () => cachedAppInfo,
-  setAppInfo: (info) => {
+  setAppInfo: (info: any) => {
     cachedAppInfo = info;
   },
   getUpdateState: () => cachedUpdateState,
-  setUpdateState: (st) => {
+  setUpdateState: (st: any) => {
     cachedUpdateState = st;
   },
-  setSavedServers: (servers) => {
+  setSavedServers: (servers: any[]) => {
     savedServers = servers;
   },
   getActiveServerId: () => activeServerId,
-  setActiveServerId: (id) => {
+  setActiveServerId: (id: string | null) => {
     activeServerId = id;
   },
   getPendingDeleteServerId: () => pendingDeleteServerId,
-  setPendingDeleteServerId: (id) => {
+  setPendingDeleteServerId: (id: string | null) => {
     pendingDeleteServerId = id;
   },
 });
@@ -389,7 +390,7 @@ function syncClearBtnVisibility() {
   urlClearBtn.classList.toggle("hidden", !urlInput.value);
 }
 
-function triggerShake(el) {
+function triggerShake(el: HTMLElement | null): void {
   if (!el) return;
   el.classList.remove("is-error-shake");
   void el.offsetWidth;
@@ -412,7 +413,7 @@ function syncSegmentedThumb() {
   modeThumbEl.style.opacity = "1";
 }
 
-function setConnectBtnStatus(status, opts) {
+function setConnectBtnStatus(status?: string, opts?: { shake?: boolean }): void {
   const t = tr();
   connectBtnStatus = status || "idle";
   connectBtn.setAttribute("data-status", connectBtnStatus);
@@ -442,7 +443,7 @@ function setConnectBtnStatus(status, opts) {
   else connectBtn.textContent = nextLabel;
 }
 
-function setRitualStepState(idx, state) {
+function setRitualStepState(idx: number, state: string): void {
   if (!ritualStepsEl) return;
   const item = ritualStepsEl.querySelector(`.ritual-step[data-step="${idx}"]`);
   if (!item) return;
@@ -461,7 +462,7 @@ function setRitualStepState(idx, state) {
   }
 }
 
-function openConnectRitual(hostLabel) {
+function openConnectRitual(hostLabel?: string): number {
   const t = tr();
   if (!connectFormStage || !connectRitualEl) return ++ritualSeq;
   const seq = ++ritualSeq;
@@ -487,7 +488,7 @@ function openConnectRitual(hostLabel) {
   return seq;
 }
 
-function updateConnectRitualStep(stepIdx, successAll) {
+function updateConnectRitualStep(stepIdx: number, successAll?: boolean): void {
   const t = tr();
   for (let i = 0; i < 3; i++) {
     if (successAll || i < stepIdx) setRitualStepState(i, "done");
@@ -513,11 +514,11 @@ function closeConnectRitual() {
   requestAnimationFrame(syncSegmentedThumb);
 }
 
-function sleepMs(ms) {
+function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function setLauncherMode(mode, opts) {
+function setLauncherMode(mode: string, opts?: { focus?: boolean }): void {
   const t = tr();
   launcherMode = mode === "pair" ? "pair" : mode === "personal" ? "personal" : "url";
   const isPair = launcherMode === "pair";
@@ -559,7 +560,7 @@ function setLauncherMode(mode, opts) {
   if (opts && opts.focus && !isPersonal) urlInput.focus();
 }
 
-function setSegButtonLabel(btn, text) {
+function setSegButtonLabel(btn: HTMLElement | null, text: string): void {
   if (!btn) return;
   const sizer = btn.querySelector(".seg-label-sizer");
   const label = btn.querySelector(".seg-label-text");
@@ -574,7 +575,7 @@ function setSegButtonLabel(btn, text) {
 function applyStaticLocale() {
   const t = tr();
   document.documentElement.lang = getCurrentLocale() === "zh" ? "zh-CN" : "en";
-  document.getElementById("launcher-title").textContent = t.launcherTitle;
+  $("launcher-title").textContent = t.launcherTitle;
   if (modeSegEl) modeSegEl.setAttribute("aria-label", t.launcherModeAria);
   setSegButtonLabel(modeUrlBtn, t.launcherModeServer);
   if (modePersonalBtn) setSegButtonLabel(modePersonalBtn, t.launcherModePersonal);
@@ -586,15 +587,15 @@ function applyStaticLocale() {
   }
   if (viewPreferences) viewPreferences.setAttribute("aria-label", t.prefsAria);
   setLauncherMode(launcherMode);
-  document.getElementById("pair-title").textContent = t.pairTitle;
-  document.getElementById("pair-subtitle").textContent = t.pairSubtitle;
-  document.getElementById("pair-cancel-btn").textContent = t.cancel;
-  document.getElementById("pair-confirm-btn").textContent = t.trustAndConnect;
-  document.getElementById("offline-title").textContent = t.offlineTitle;
-  document.getElementById("offline-subtitle").textContent = t.offlineSubtitle;
-  document.getElementById("offline-prefs-btn").textContent = t.preferences;
-  document.getElementById("offline-switch-btn").textContent = t.switchServer;
-  document.getElementById("offline-retry-btn").textContent = t.retry;
+  $("pair-title").textContent = t.pairTitle;
+  $("pair-subtitle").textContent = t.pairSubtitle;
+  $("pair-cancel-btn").textContent = t.cancel;
+  $("pair-confirm-btn").textContent = t.trustAndConnect;
+  $("offline-title").textContent = t.offlineTitle;
+  $("offline-subtitle").textContent = t.offlineSubtitle;
+  $("offline-prefs-btn").textContent = t.preferences;
+  $("offline-switch-btn").textContent = t.switchServer;
+  $("offline-retry-btn").textContent = t.retry;
   const addSrvBtn = document.getElementById("prefs-add-server-btn");
   if (addSrvBtn) addSrvBtn.textContent = t.connectWorkspace;
   updateTopbar();
@@ -602,7 +603,7 @@ function applyStaticLocale() {
   setBrandStageState(brandPanelEl ? brandPanelEl.getAttribute("data-state") || "idle" : "idle");
 }
 
-function setLocalePreference(nextPref) {
+function setLocalePreference(nextPref: string): void {
   setLocalePrefState(nextPref);
   applyStaticLocale();
   if (currentView === "launcher") {
@@ -620,7 +621,7 @@ function setLocalePreference(nextPref) {
 
 // --- Launcher View ---
 
-function setProbeState(kind, text, metaText) {
+function setProbeState(kind: string, text: string, metaText?: string): void {
   if (!text) {
     probeStatus.classList.add("hidden");
     probeStatus.classList.remove("is-verified", "is-warn");
@@ -666,7 +667,7 @@ function syncConnectBtnDemotion() {
   connectBtn.classList.toggle("is-demoted", hasDiagPrimary);
 }
 
-function renderHardBlockedCard(probe) {
+function renderHardBlockedCard(probe: any): void {
   const t = tr();
   hardBlockedProbe = probe;
   probeDiagnostic.textContent = "";
@@ -719,12 +720,12 @@ function renderHardBlockedCard(probe) {
   syncConnectBtnDemotion();
 }
 
-function renderErrorDiagnosticCard(message, actions) {
+function renderErrorDiagnosticCard(message: string, actions: Array<{ label: string; primary?: boolean; onClick: () => void }>): void {
   probeDiagnostic.textContent = "";
   probeDiagnostic.classList.remove("hidden");
   urlInput.setAttribute("aria-invalid", "true");
 
-  const mkBtn = (act) => el("button", { type: "button", className: act.primary ? "compact primary" : "compact", text: act.label, onClick: act.onClick });
+  const mkBtn = (act: { label: string; primary?: boolean; onClick: () => void }) => el("button", { type: "button", className: act.primary ? "compact primary" : "compact", text: act.label, onClick: act.onClick });
   const lead = el("div", { className: "tone-alert-lead" },
     el("span", { className: "tone-alert-icon" }, createSvgIcon("alert-circle")),
     el("div", { className: "tone-alert-copy" },
@@ -743,7 +744,7 @@ function renderErrorDiagnosticCard(message, actions) {
   syncConnectBtnDemotion();
 }
 
-function renderCertTrustCard(origin, certInfo) {
+function renderCertTrustCard(origin: string, certInfo: any): void {
   const t = tr();
   probeDiagnostic.textContent = "";
   probeDiagnostic.classList.remove("hidden");
@@ -759,7 +760,7 @@ function renderCertTrustCard(origin, certInfo) {
     ),
     createL2Disclosure(t.l2CertDetails, (body) => {
       const kv = el("div", { className: "diag-kv" });
-      const addRow = (kText, vText) => { if (vText) kv.appendChild(el("div", { className: "diag-kv-row" }, el("span", { className: "diag-kv-key", text: kText }), el("span", { className: "diag-kv-val tabular", text: vText }))); };
+      const addRow = (kText: string, vText?: string) => { if (vText) kv.appendChild(el("div", { className: "diag-kv-row" }, el("span", { className: "diag-kv-key", text: kText }), el("span", { className: "diag-kv-val tabular", text: vText }))); };
       addRow(t.certHost, `${certInfo.hostname}:${certInfo.port}`);
       addRow(t.certSubject, certInfo.subject);
       addRow(t.certIssuer, certInfo.issuer);
@@ -937,14 +938,14 @@ function renderEmptyGuide() {
   ));
 }
 
-function resolveLocalRunningCopy(index, total) {
+function resolveLocalRunningCopy(index: number, total: number): string {
   const t = tr();
   const isMac = !cachedAppInfo || !cachedAppInfo.platform || cachedAppInfo.platform === "darwin";
-  const base = !isMac && t.localRunningSubGeneric ? t.localRunningSubGeneric : t.localRunningSub;
+  const base = !isMac && (t as Record<string, string>).localRunningSubGeneric ? (t as Record<string, string>).localRunningSubGeneric : t.localRunningSub;
   return total > 1 ? `${base} #${index + 1}` : base;
 }
 
-function renderServers(servers) {
+function renderServers(servers: any[]): void {
   const t = tr();
   savedServers = Array.isArray(servers) ? servers : [];
   serversSection.textContent = "";
@@ -1022,7 +1023,7 @@ function renderServers(servers) {
     mainBtn.title = buildInstanceTooltip(
       srv.url,
       ver,
-      live && live.reachable && live.healthy ? live.latencyMs : null,
+      live && live.reachable && live.healthy ? live.latencyMs : undefined,
     );
     mainBtn.appendChild(createInstanceGlyph(liveStatus));
 
@@ -1162,7 +1163,7 @@ function renderServers(servers) {
   serversSection.appendChild(surface);
 }
 
-async function probeSavedServersSilently(servers) {
+async function probeSavedServersSilently(servers: any[]): Promise<void> {
   if (!shellApi || !Array.isArray(servers) || servers.length === 0) return;
   await Promise.all(
     servers.slice(0, 9).map(async (srv) => {
@@ -1179,7 +1180,7 @@ async function probeSavedServersSilently(servers) {
   );
 }
 
-async function runProbe(rawUrl, options) {
+async function runProbe(rawUrl: string, options?: any): Promise<any> {
   const t = tr();
   if (!shellApi) return null;
   const trimmed = String(rawUrl || "").trim();
@@ -1286,7 +1287,7 @@ async function runProbe(rawUrl, options) {
   }
 }
 
-async function connectTarget(rawUrl, knownProbe) {
+async function connectTarget(rawUrl: string, knownProbe?: any): Promise<void> {
   const t = tr();
   if (!shellApi) return;
   const trimmed = String(rawUrl || "").trim();
@@ -1410,7 +1411,7 @@ async function refreshLauncherData() {
 
   localCandidatesEl.textContent = "";
   const unsavedLocals = (Array.isArray(localCandidates) ? localCandidates : []).filter(
-    (cand) => cand && !servers.some((s) => s.url === cand.url),
+    (cand: any) => cand && !servers.some((s: any) => s.url === cand.url),
   );
   if (unsavedLocals.length > 0) {
     localSection.classList.remove("hidden");
@@ -1480,12 +1481,12 @@ async function initPairView() {
   if (!shellApi) return;
 
   const pending = await shellApi.getPendingPair().catch(() => null);
-  const kv = document.getElementById("pair-kv");
-  const fpWrap = document.getElementById("pair-fp-wrap");
-  const statusEl = document.getElementById("pair-status");
-  const dotEl = document.getElementById("pair-dot");
-  const textEl = document.getElementById("pair-text");
-  const confirmBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("pair-confirm-btn"));
+  const kv = $("pair-kv");
+  const fpWrap = $("pair-fp-wrap");
+  const statusEl = $("pair-status");
+  const dotEl = $("pair-dot");
+  const textEl = $("pair-text");
+  const confirmBtn = $<HTMLButtonElement>("pair-confirm-btn");
 
   kv.textContent = "";
   fpWrap.textContent = "";
@@ -1506,7 +1507,7 @@ async function initPairView() {
     appendKvRow(kv, t.pairUser, userText);
   }
 
-  let expiresValEl = null;
+  let expiresValEl: HTMLSpanElement | null = null;
   if (pending.preview && pending.preview.expiresAt) {
     expiresValEl = appendKvRow(kv, t.pairExpires, formatDateShort(pending.preview.expiresAt));
   }
@@ -1580,7 +1581,7 @@ async function initPairView() {
     }
   }
 
-  document.getElementById("pair-cancel-btn").onclick = async () => {
+  $("pair-cancel-btn").onclick = async () => {
     try {
       await shellApi.cancelPair();
     } catch {
@@ -1612,13 +1613,13 @@ async function initOfflineView() {
   if (!shellApi) return;
 
   const state = await shellApi.getOfflineState().catch(() => null);
-  const kv = document.getElementById("offline-kv");
-  const reasonWrap = document.getElementById("offline-reason-wrap");
-  const extraActions = document.getElementById("offline-extra-actions");
-  const offlineDot = document.getElementById("offline-dot");
-  const offlineText = document.getElementById("offline-text");
-  const pauseBtn = document.getElementById("offline-pause-btn");
-  const retryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById("offline-retry-btn"));
+  const kv = $("offline-kv");
+  const reasonWrap = $("offline-reason-wrap");
+  const extraActions = $("offline-extra-actions");
+  const offlineDot = $("offline-dot");
+  const offlineText = $("offline-text");
+  const pauseBtn = $<HTMLButtonElement>("offline-pause-btn");
+  const retryBtn = $<HTMLButtonElement>("offline-retry-btn");
 
   kv.textContent = "";
   reasonWrap.textContent = "";
@@ -1784,8 +1785,8 @@ async function initOfflineView() {
     }
   };
 
-  document.getElementById("offline-switch-btn").onclick = () => void initLauncherView();
-  document.getElementById("offline-prefs-btn").onclick = () => void prefsCtrl.initPreferencesView("servers");
+  $("offline-switch-btn").onclick = () => void initLauncherView();
+  $("offline-prefs-btn").onclick = () => void prefsCtrl.initPreferencesView("servers");
 
   renderCountdownText();
   offlineCountdownTimer = setInterval(() => {
@@ -2062,7 +2063,7 @@ connectForm.addEventListener("submit", (e) => {
 });
 
 if (shellApi && typeof shellApi.onUpdateState === "function") {
-  shellApi.onUpdateState((nextState) => {
+  shellApi.onUpdateState((nextState: any) => {
     cachedUpdateState = nextState;
     prefsCtrl.syncUpdateRowDom();
     if (hardBlockedProbe && currentView === "launcher") {
@@ -2072,7 +2073,7 @@ if (shellApi && typeof shellApi.onUpdateState === "function") {
 }
 
 if (shellApi && typeof shellApi.onShellRoute === "function") {
-  shellApi.onShellRoute((route) => {
+  shellApi.onShellRoute((route: any) => {
     if (!route || typeof route.path !== "string") return;
     if (route.modal === "feedback") {
       openFeedbackDialog(shellApi, getCurrentLocale() === "zh", showToast);

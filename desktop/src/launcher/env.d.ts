@@ -1,11 +1,8 @@
-import type { FDBaseQuickCaptureBridge } from "../preload-quick-capture.js";
-import type { FDBaseShellBridge } from "../preload-shell.js";
-
 declare global {
   interface Window {
-    fdbaseShell?: FDBaseShellBridge;
-    fdbaseQuickCapture?: FDBaseQuickCaptureBridge;
-    fdbaseChrome?: FDBaseShellBridge;
+    fdbaseShell?: Record<string, any>;
+    fdbaseQuickCapture?: Record<string, any>;
+    fdbaseChrome?: Record<string, any>;
   }
 }
 

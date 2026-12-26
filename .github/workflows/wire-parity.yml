@@ -1,6 +1,8 @@
-name: Upstream Wire Protocol Parity
+name: Wire & OpenAPI Route Parity
 
 on:
+  pull_request:
+    branches: [main]
   schedule:
     # Weekly Monday 06:00 UTC drift check against upstream github.com/fdbase/fdbase
     - cron: "0 6 * * 1"
@@ -20,8 +22,19 @@ permissions:
   contents: read
 
 jobs:
+  client-route-openapi:
+    name: Validate Client /api/v1/* Routes vs OpenAPI Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Validate Desktop & Edge client routes against OpenAPI 3.1 contract
+        run: python3 scripts/check-client-routes-openapi.py
+
   wire-parity:
     name: Check Golden Wire Contract vs fdbase/fdbase
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

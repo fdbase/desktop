@@ -2,17 +2,31 @@ import { humanizeError } from "./error-humanizer.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-export function createSvgEl(tag, attrs) {
-  const el = document.createElementNS(SVG_NS, tag);
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      el.setAttribute(k, String(v));
-    }
-  }
-  return el;
+export type ToastFn = (msg: string, opts?: { kind?: string; actionLabel?: string; onAction?: () => void }) => void;
+
+export interface ElOpts {
+  className?: string;
+  text?: string | number;
+  type?: string;
+  title?: string;
+  placeholder?: string;
+  value?: string | number;
+  disabled?: boolean;
+  attrs?: Record<string, string | number | boolean | null | undefined>;
+  onClick?: (ev: MouseEvent) => void | Promise<void>;
 }
 
-export function createSvgIcon(kind, extraClass) {
+export function createSvgEl(tag: string, attrs?: Record<string, string | number>): SVGElement {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+  }
+  return node;
+}
+
+export function createSvgIcon(kind: string, extraClass?: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
@@ -23,10 +37,10 @@ export function createSvgIcon(kind, extraClass) {
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("class", extraClass ? `svg-icon ${extraClass}` : "svg-icon");
 
-  const addEl = (tag, attrs) => {
-    const el = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-    svg.appendChild(el);
+  const addEl = (tag: string, attrs: Record<string, string>) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.appendChild(node);
   };
 
   switch (kind) {
@@ -134,7 +148,7 @@ export function createSvgIcon(kind, extraClass) {
   return svg;
 }
 
-export function createInstanceGlyph(status) {
+export function createInstanceGlyph(status?: string): HTMLSpanElement {
   const wrap = document.createElement("span");
   wrap.className = "instance-glyph";
   wrap.setAttribute("aria-hidden", "true");
@@ -176,22 +190,26 @@ export function createInstanceGlyph(status) {
   return wrap;
 }
 
-export function el(tag, opts, ...children) {
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  opts?: ElOpts | null,
+  ...children: Array<Node | string | null | undefined | false>
+): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (opts) {
     if (opts.className) node.className = opts.className;
     if (opts.text !== undefined) node.textContent = String(opts.text);
-    if (opts.type) /** @type {any} */ (node).type = opts.type;
+    if (opts.type) (node as any).type = opts.type;
     if (opts.title) node.title = opts.title;
-    if (opts.placeholder) /** @type {any} */ (node).placeholder = opts.placeholder;
-    if (opts.value !== undefined) /** @type {any} */ (node).value = opts.value;
-    if (opts.disabled) /** @type {any} */ (node).disabled = true;
+    if (opts.placeholder) (node as any).placeholder = opts.placeholder;
+    if (opts.value !== undefined) (node as any).value = opts.value;
+    if (opts.disabled) (node as any).disabled = true;
     if (opts.attrs) {
       for (const [k, v] of Object.entries(opts.attrs)) {
         if (v !== undefined && v !== null) node.setAttribute(k, String(v));
       }
     }
-    if (opts.onClick) node.addEventListener("click", opts.onClick);
+    if (opts.onClick) node.addEventListener("click", opts.onClick as EventListener);
   }
   for (const c of children) {
     if (c === null || c === undefined || c === false) continue;
@@ -200,7 +218,11 @@ export function el(tag, opts, ...children) {
   return node;
 }
 
-export function createL2Disclosure(summaryText, buildBody, opts) {
+export function createL2Disclosure(
+  summaryText: string,
+  buildBody: (body: HTMLDivElement) => void,
+  opts?: { sectionId?: string },
+): HTMLDetailsElement {
   const details = document.createElement("details");
   details.className = opts && opts.sectionId ? "l2-disclosure pref-section" : "l2-disclosure";
   if (opts && opts.sectionId) details.setAttribute("data-pref-section", opts.sectionId);
@@ -215,7 +237,12 @@ export function createL2Disclosure(summaryText, buildBody, opts) {
   return details;
 }
 
-export function createToneSwitch(checked, ariaLabel, onToggle, showToast) {
+export function createToneSwitch(
+  checked: boolean,
+  ariaLabel: string,
+  onToggle: (next: boolean, btn: HTMLButtonElement) => void | Promise<void>,
+  showToast?: ToastFn,
+): HTMLButtonElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "tone-switch";
@@ -243,7 +270,12 @@ export function createToneSwitch(checked, ariaLabel, onToggle, showToast) {
   return btn;
 }
 
-export function createSegmentedControl(options, activeValue, onSelect, showToast) {
+export function createSegmentedControl<T extends string>(
+  options: Array<{ value: T; label: string; dotClass?: string }>,
+  activeValue: T,
+  onSelect: (val: T) => void | Promise<void>,
+  showToast?: ToastFn,
+): HTMLDivElement {
   const group = document.createElement("div");
   group.className = "segmented";
   group.setAttribute("role", "group");
@@ -276,7 +308,14 @@ export function createSegmentedControl(options, activeValue, onSelect, showToast
   return group;
 }
 
-export function createSettingsToggleRow(title, desc, checked, onToggle, showToast, extraBadge) {
+export function createSettingsToggleRow(
+  title: string,
+  desc: string | undefined,
+  checked: boolean,
+  onToggle: (next: boolean, btn: HTMLButtonElement) => void | Promise<void>,
+  showToast?: ToastFn,
+  extraBadge?: Node,
+): { row: HTMLDivElement; sw: HTMLButtonElement } {
   const row = document.createElement("div");
   row.className = "settings-row";
 
@@ -302,7 +341,12 @@ export function createSettingsToggleRow(title, desc, checked, onToggle, showToas
   return { row, sw };
 }
 
-export function appendKvRow(container, key, value, opts) {
+export function appendKvRow(
+  container: HTMLElement,
+  key: string,
+  value: string,
+  opts?: { multiline?: boolean; mono?: boolean; valueId?: string },
+): HTMLSpanElement {
   const row = document.createElement("div");
   row.className = opts && opts.multiline ? "kv-row multiline" : "kv-row";
   const k = document.createElement("span");
@@ -318,7 +362,7 @@ export function appendKvRow(container, key, value, opts) {
   return v;
 }
 
-export function createPaneHeader(titleText, descText, rightEl) {
+export function createPaneHeader(titleText: string, descText?: string, rightEl?: Node): HTMLDivElement {
   const hdr = document.createElement("div");
   hdr.className = "pane-header";
   const left = document.createElement("div");

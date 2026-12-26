@@ -7,11 +7,12 @@
 //! authenticated by a 256-bit random IPC token read from the first JSON line of `stdin` with
 //! constant-time comparison and `app_version` handshake verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
@@ -40,6 +41,11 @@ use crate::compute_node::{
     ComputeNodeClient, ComputeNodeConfig, LocalCapabilities, normalize_node_slug,
 };
 use crate::credentials::{CredentialStore, atomic_write_private_file, ensure_private_dir};
+use crate::desktop_ops::{
+    FileCacheDownloadRequest, FileCacheStatsQuery, QuickCaptureSubmitRequest,
+    ResolveUiRouteRequest, clear_file_cache, download_and_cache_file, get_file_cache_stats,
+    lookup_server_bearer, resolve_server_ui_route, submit_quick_capture,
+};
 use crate::diagnostics::{
     DiagnosticsManager, DiagnosticsPreferencesPatch, FeedbackRequest, RecordCrashInput,
     SubmitCrashInput, TelemetryFlushRequest,
@@ -75,6 +81,8 @@ pub const IPC_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 64;
 /// Maximum HTTP/1.1 read buffer per IPC connection (256 KiB).
 const IPC_HTTP1_MAX_BUF_BYTES: usize = 256 * 1024;
+/// Bounded replay ring capacity for `/v1/events` SSE `Last-Event-ID` / `?after_seq=` recovery.
+pub const SSE_REPLAY_RING_CAPACITY: usize = 512;
 
 /// First-line JSON handshake read from `stdin` when launched as a desktop sidecar.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -147,10 +155,16 @@ pub fn verify_ipc_token_ct(expected: &str, provided: &str) -> bool {
     bool::from(expected_hash.as_slice().ct_eq(provided_hash.as_slice()))
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Event pushed over `/v1/events` SSE stream to desktop clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EdgeEvent {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub event_seq: u64,
     pub kind: String,
     pub timestamp: String,
     pub payload: serde_json::Value,
@@ -159,10 +173,90 @@ pub struct EdgeEvent {
 impl EdgeEvent {
     pub fn new(kind: impl Into<String>, payload: serde_json::Value) -> Self {
         Self {
+            event_seq: 0,
             kind: kind.into(),
             timestamp: Utc::now().to_rfc3339(),
             payload,
         }
+    }
+}
+
+/// Monotonic sequence generator and bounded replay ring for `/v1/events` SSE reconnects.
+pub struct EdgeEventReplayRing {
+    next_seq: AtomicU64,
+    ring: std::sync::Mutex<VecDeque<EdgeEvent>>,
+    capacity: usize,
+}
+
+impl Default for EdgeEventReplayRing {
+    fn default() -> Self {
+        Self::new(SSE_REPLAY_RING_CAPACITY)
+    }
+}
+
+impl EdgeEventReplayRing {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(8);
+        Self {
+            next_seq: AtomicU64::new(1),
+            ring: std::sync::Mutex::new(VecDeque::with_capacity(cap)),
+            capacity: cap,
+        }
+    }
+
+    pub fn allocate_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Assigns the next monotonic `event_seq`, records the event in the bounded replay ring
+    /// (coalescing ephemeral `audio_level` meter frames so they never evict control events),
+    /// and broadcasts it to active subscribers.
+    pub fn emit(
+        &self,
+        tx: &broadcast::Sender<EdgeEvent>,
+        kind: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> EdgeEvent {
+        let kind_str = kind.into();
+        let timestamp = Utc::now().to_rfc3339();
+        let ev = if let Ok(mut guard) = self.ring.lock() {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let ev = EdgeEvent {
+                event_seq: seq,
+                kind: kind_str,
+                timestamp,
+                payload,
+            };
+            if ev.kind == "audio_level" {
+                guard.retain(|existing| existing.kind != "audio_level");
+            }
+            while guard.len() >= self.capacity {
+                guard.pop_front();
+            }
+            guard.push_back(ev.clone());
+            ev
+        } else {
+            let seq = self.allocate_seq();
+            EdgeEvent {
+                event_seq: seq,
+                kind: kind_str,
+                timestamp,
+                payload,
+            }
+        };
+        let _ = tx.send(ev.clone());
+        ev
+    }
+
+    pub fn events_after(&self, after_seq: u64) -> Vec<EdgeEvent> {
+        let Ok(guard) = self.ring.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter(|ev| ev.event_seq > after_seq)
+            .cloned()
+            .collect()
     }
 }
 
@@ -415,6 +509,7 @@ impl WatchUploader for ServerBackedWatchUploader {
 /// Shared state mounted inside the local IPC `axum::Router`.
 pub struct IpcAppState {
     pub data_dir: Option<PathBuf>,
+    pub file_cache_dir: Option<PathBuf>,
     pub ipc_token: Zeroizing<String>,
     pub app_version: String,
     pub shutdown: ShutdownController,
@@ -429,11 +524,18 @@ pub struct IpcAppState {
     pub servers: Arc<RwLock<Vec<ServerProfile>>>,
     pub active_runs: Mutex<HashMap<String, Arc<LocalHarnessSession>>>,
     pub events_tx: broadcast::Sender<EdgeEvent>,
+    pub event_replay: Arc<EdgeEventReplayRing>,
 }
 
 impl IpcAppState {
     pub fn emit_event(&self, kind: impl Into<String>, payload: serde_json::Value) {
-        let _ = self.events_tx.send(EdgeEvent::new(kind, payload));
+        self.event_replay.emit(&self.events_tx, kind, payload);
+    }
+
+    pub fn resolve_file_cache_dir(&self) -> Option<PathBuf> {
+        self.file_cache_dir
+            .clone()
+            .or_else(|| self.data_dir.as_ref().map(|d| d.join("file-cache")))
     }
 
     pub fn resolve_diagnostics(&self) -> EdgeResult<Arc<DiagnosticsManager>> {
@@ -516,7 +618,15 @@ pub fn build_ipc_router(state: Arc<IpcAppState>, audio_router: Option<Router>) -
         .route("/shutdown", post(handle_shutdown))
         .route("/servers", get(handle_list_servers).post(handle_add_server))
         .route("/servers/{id}", delete(handle_delete_server))
+        .route(
+            "/servers/{id}/ui-route",
+            post(handle_resolve_server_ui_route),
+        )
         .route("/servers/inspect-cert", post(handle_inspect_cert))
+        .route("/quick-capture/submit", post(handle_quick_capture_submit))
+        .route("/file-cache/stats", get(handle_file_cache_stats))
+        .route("/file-cache/clear", post(handle_file_cache_clear))
+        .route("/file-cache/download", post(handle_file_cache_download))
         .route("/node/status", get(handle_node_status))
         .route("/node/bind", post(handle_node_bind))
         .route("/node/binding", get(handle_node_binding))
@@ -1686,16 +1796,71 @@ async fn handle_respond_local_permission(
     Json(serde_json::json!({ "ok": resolved })).into_response()
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct EventsSseQuery {
+    #[serde(default, alias = "afterSeq")]
+    after_seq: Option<u64>,
+}
+
+fn format_sse_edge_event(ev: EdgeEvent, fallback_ring: &EdgeEventReplayRing) -> (u64, bool, Event) {
+    let seq = if ev.event_seq > 0 {
+        ev.event_seq
+    } else {
+        fallback_ring.allocate_seq()
+    };
+    let mut normalized = ev;
+    normalized.event_seq = seq;
+    let is_shutdown = normalized.kind == "shutdown";
+    let kind = normalized.kind.clone();
+    let data = serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".to_string());
+    let event = Event::default().id(seq.to_string()).event(kind).data(data);
+    (seq, is_shutdown, event)
+}
+
 async fn handle_events_sse(
     State(state): State<Arc<IpcAppState>>,
+    headers: HeaderMap,
+    Query(query): Query<EventsSseQuery>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let header_after_seq = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let after_seq = match (header_after_seq, query.after_seq) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    // Subscribe to live broadcast BEFORE snapshotting replay ring so zero concurrent events are lost.
     let rx = state.events_tx.subscribe();
+    let replayed: VecDeque<EdgeEvent> = after_seq
+        .map(|seq| VecDeque::from(state.event_replay.events_after(seq)))
+        .unwrap_or_default();
     let shutdown_tok = state.shutdown.token();
+    let replay_ring = state.event_replay.clone();
+
     let stream = futures_util::stream::unfold(
-        (BroadcastStream::new(rx), shutdown_tok, false),
-        |(mut rx, tok, ended)| async move {
+        (
+            replayed,
+            BroadcastStream::new(rx),
+            shutdown_tok,
+            replay_ring,
+            after_seq.unwrap_or(0),
+            false,
+        ),
+        |(mut pending, mut rx, tok, ring, mut last_sent_seq, ended)| async move {
             if ended {
                 return None;
+            }
+            if let Some(ev) = pending.pop_front() {
+                let (seq, is_shutdown, item) = format_sse_edge_event(ev, &ring);
+                last_sent_seq = last_sent_seq.max(seq);
+                return Some((
+                    Ok(item),
+                    (pending, rx, tok, ring, last_sent_seq, is_shutdown),
+                ));
             }
             loop {
                 tokio::select! {
@@ -1703,10 +1868,12 @@ async fn handle_events_sse(
                     maybe_item = rx.next() => {
                         match maybe_item {
                             Some(Ok(ev)) => {
-                                let is_shutdown = ev.kind == "shutdown";
-                                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                                let item = Ok(Event::default().event(ev.kind).data(data));
-                                return Some((item, (rx, tok, is_shutdown)));
+                                if ev.event_seq > 0 && ev.event_seq <= last_sent_seq {
+                                    continue;
+                                }
+                                let (seq, is_shutdown, item) = format_sse_edge_event(ev, &ring);
+                                last_sent_seq = last_sent_seq.max(seq);
+                                return Some((Ok(item), (pending, rx, tok, ring, last_sent_seq, is_shutdown)));
                             }
                             Some(Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped))) => {
                                 warn!(
@@ -1724,6 +1891,130 @@ async fn handle_events_sse(
         },
     );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn handle_resolve_server_ui_route(
+    State(state): State<Arc<IpcAppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ResolveUiRouteRequest>,
+) -> Response {
+    let server = state
+        .servers
+        .read()
+        .await
+        .iter()
+        .find(|s| s.id == id)
+        .cloned();
+    let Some(server) = server else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "SERVER_NOT_FOUND",
+                "error": format!("server '{id}' is not registered")
+            })),
+        )
+            .into_response();
+    };
+    let bearer = lookup_server_bearer(state.credentials.as_ref(), &server.id);
+    let res = resolve_server_ui_route(
+        &server,
+        bearer.as_deref(),
+        req.cookie_header.as_deref(),
+        req.kind,
+    )
+    .await;
+    Json(res).into_response()
+}
+
+async fn handle_quick_capture_submit(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<QuickCaptureSubmitRequest>,
+) -> Response {
+    let server = state
+        .servers
+        .read()
+        .await
+        .iter()
+        .find(|s| s.id == req.server_id)
+        .cloned();
+    let Some(server) = server else {
+        return Json(serde_json::json!({
+            "ok": false,
+            "errorCode": "NO_ACTIVE_SERVER",
+        }))
+        .into_response();
+    };
+    let bearer = lookup_server_bearer(state.credentials.as_ref(), &server.id);
+    Json(submit_quick_capture(&server, bearer.as_deref(), req).await).into_response()
+}
+
+async fn handle_file_cache_stats(
+    State(state): State<Arc<IpcAppState>>,
+    Query(query): Query<FileCacheStatsQuery>,
+) -> Response {
+    let Some(cache_dir) = state.resolve_file_cache_dir() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "file cache directory not configured" })),
+        )
+            .into_response();
+    };
+    let max_bytes = query.max_bytes;
+    match tokio::task::spawn_blocking(move || get_file_cache_stats(&cache_dir, max_bytes)).await {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("file cache stats task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_file_cache_clear(State(state): State<Arc<IpcAppState>>) -> Response {
+    let Some(cache_dir) = state.resolve_file_cache_dir() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "file cache directory not configured" })),
+        )
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || clear_file_cache(&cache_dir)).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("file cache clear task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_file_cache_download(
+    State(state): State<Arc<IpcAppState>>,
+    Json(req): Json<FileCacheDownloadRequest>,
+) -> Response {
+    let Some(cache_dir) = state.resolve_file_cache_dir() else {
+        return Json(crate::desktop_ops::FileCacheDownloadResponse::fail(
+            "DOWNLOAD_FAILED",
+            Some("cache_dir_unavailable"),
+        ))
+        .into_response();
+    };
+    let server = state
+        .servers
+        .read()
+        .await
+        .iter()
+        .find(|s| s.id == req.server_id)
+        .cloned();
+    let Some(server) = server else {
+        return Json(crate::desktop_ops::FileCacheDownloadResponse::fail(
+            "SERVER_NOT_FOUND",
+            Some("server_not_registered"),
+        ))
+        .into_response();
+    };
+    let bearer = lookup_server_bearer(state.credentials.as_ref(), &server.id);
+    Json(download_and_cache_file(&cache_dir, &server, bearer.as_deref(), req).await).into_response()
 }
 
 fn diagnostics_error_response(err: EdgeError) -> Response {
@@ -2396,6 +2687,7 @@ mod tests {
 
         let state = Arc::new(IpcAppState {
             data_dir: Some(dir.path().to_path_buf()),
+            file_cache_dir: None,
             ipc_token: Zeroizing::new(token.clone()),
             app_version: "0.3.0".to_string(),
             shutdown,
@@ -2410,6 +2702,7 @@ mod tests {
             servers: Arc::new(RwLock::new(Vec::new())),
             active_runs: Mutex::new(HashMap::new()),
             events_tx: events_tx.clone(),
+            event_replay: Arc::new(EdgeEventReplayRing::default()),
         });
         let app = build_ipc_router(state.clone(), None);
 
@@ -2473,6 +2766,7 @@ mod tests {
 
         let state = Arc::new(IpcAppState {
             data_dir: Some(dir.path().to_path_buf()),
+            file_cache_dir: None,
             ipc_token: Zeroizing::new(token.clone()),
             app_version: "0.3.0".to_string(),
             shutdown: shutdown.clone(),
@@ -2487,6 +2781,7 @@ mod tests {
             servers: Arc::new(RwLock::new(Vec::new())),
             active_runs: Mutex::new(HashMap::new()),
             events_tx,
+            event_replay: Arc::new(EdgeEventReplayRing::default()),
         });
         let app = build_ipc_router(state, None);
 
@@ -2621,6 +2916,7 @@ mod tests {
 
         let state = Arc::new(IpcAppState {
             data_dir: Some(dir.path().to_path_buf()),
+            file_cache_dir: None,
             ipc_token: Zeroizing::new(token.clone()),
             app_version: "0.3.0".to_string(),
             shutdown,
@@ -2635,6 +2931,7 @@ mod tests {
             servers: Arc::new(RwLock::new(Vec::new())),
             active_runs: Mutex::new(HashMap::new()),
             events_tx,
+            event_replay: Arc::new(EdgeEventReplayRing::default()),
         });
         let app = build_ipc_router(state.clone(), None);
 
@@ -2784,6 +3081,7 @@ mod tests {
 
         let state = Arc::new(IpcAppState {
             data_dir: Some(dir.path().to_path_buf()),
+            file_cache_dir: None,
             ipc_token: Zeroizing::new(token.clone()),
             app_version: "0.3.0".to_string(),
             shutdown: ShutdownController::default(),
@@ -2798,6 +3096,7 @@ mod tests {
             servers: Arc::new(RwLock::new(Vec::new())),
             active_runs: Mutex::new(HashMap::new()),
             events_tx,
+            event_replay: Arc::new(EdgeEventReplayRing::default()),
         });
         let app = build_ipc_router(state, None);
 
@@ -2939,5 +3238,101 @@ mod tests {
         assert_eq!(tele["sent"], true);
 
         ingest_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ipc_events_sse_emits_monotonic_id_and_replays_after_seq_or_last_event_id() {
+        let dir = tempdir().unwrap();
+        let creds = Arc::new(EncryptedFileCredentialStore::open_in_dir(dir.path()).unwrap());
+        let exec = LocalTaskExecutor::new(&[], 2, None).unwrap();
+        let watch = WatchFolderManager::open(dir.path(), Arc::new(NoopUploader)).unwrap();
+        let (events_tx, _) = broadcast::channel(32);
+        let token = "a".repeat(64);
+        let state = Arc::new(IpcAppState {
+            data_dir: Some(dir.path().to_path_buf()),
+            file_cache_dir: None,
+            ipc_token: Zeroizing::new(token.clone()),
+            app_version: "0.3.0".to_string(),
+            shutdown: ShutdownController::default(),
+            credentials: creds,
+            task_executor: exec,
+            watch_manager: watch,
+            diagnostics: None,
+            compute_node: RwLock::new(None),
+            compute_node_cancel: Mutex::new(None),
+            local_capabilities: RwLock::new(LocalCapabilities::default()),
+            node_bindings: RwLock::new(HashMap::new()),
+            servers: Arc::new(RwLock::new(Vec::new())),
+            active_runs: Mutex::new(HashMap::new()),
+            events_tx,
+            event_replay: Arc::new(EdgeEventReplayRing::new(16)),
+        });
+        let app = build_ipc_router(state.clone(), None);
+
+        state.emit_event("compute_node_state", serde_json::json!({ "step": 1 }));
+        state.emit_event("local_run_event", serde_json::json!({ "step": 2 }));
+        state.emit_event("meeting_detected", serde_json::json!({ "step": 3 }));
+        state.emit_event("shutdown", serde_json::json!({ "reason": "test" }));
+
+        // Reconnect using Last-Event-ID: 1 -> replays events 2, 3, and 4 (shutdown ends stream)
+        let resp_hdr = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/events")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Last-Event-ID", "1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hdr.status(), StatusCode::OK);
+        let raw_hdr = String::from_utf8(
+            resp_hdr
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !raw_hdr.contains("id: 1\n"),
+            "event #1 must not be replayed: {raw_hdr}"
+        );
+        assert!(raw_hdr.contains("id: 2\n"), "missing id: 2 in {raw_hdr}");
+        assert!(raw_hdr.contains("id: 3\n"), "missing id: 3 in {raw_hdr}");
+        assert!(raw_hdr.contains("id: 4\n"), "missing id: 4 in {raw_hdr}");
+
+        // Reconnect using ?after_seq=2 -> replays only events 3 and 4
+        let resp_q = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/events?after_seq=2")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_q.status(), StatusCode::OK);
+        let raw_q = String::from_utf8(
+            resp_q
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !raw_q.contains("id: 2\n"),
+            "event #2 must not be replayed: {raw_q}"
+        );
+        assert!(raw_q.contains("id: 3\n"), "missing id: 3 in {raw_q}");
+        assert!(raw_q.contains("id: 4\n"), "missing id: 4 in {raw_q}");
     }
 }

@@ -1,7 +1,9 @@
 // FDBase Desktop Launcher — Crash Recovery Banner & Help/Feedback Modal (ADR-0009)
 import { el } from "./disclosure.js";
 
-export async function mountPendingCrashBanner(shellApi, isZh, showToast) {
+type ToastFn = (msg: string, opts?: { kind?: string; actionLabel?: string; onAction?: () => void }) => void;
+
+export async function mountPendingCrashBanner(shellApi: any, isZh: boolean, showToast: ToastFn): Promise<void> {
   if (!shellApi || typeof shellApi.listPendingCrashes !== "function") return;
   const crashes = await shellApi.listPendingCrashes().catch(() => []);
   if (!Array.isArray(crashes) || crashes.length === 0) return;
@@ -27,7 +29,7 @@ export async function mountPendingCrashBanner(shellApi, isZh, showToast) {
   document.body.appendChild(banner);
 }
 
-export function openFeedbackDialog(shellApi, isZh, showToast) {
+export function openFeedbackDialog(shellApi: any, isZh: boolean, showToast: ToastFn): void {
   if (!shellApi || typeof shellApi.submitFeedback !== "function") return;
   document.getElementById("fdb-feedback-dialog-backdrop")?.remove();
   const cat = el("select", { className: "fdb-diag-input" },
@@ -39,7 +41,9 @@ export function openFeedbackDialog(shellApi, isZh, showToast) {
   const inc = el("input", { attrs: { type: "checkbox" } });
   inc.checked = true;
   const status = el("div", { className: "fdb-diag-status" });
-  const close = () => backdrop.remove();
+  const close = (): void => {
+    backdrop.remove();
+  };
   const submit = el("button", {
     type: "button", className: "primary compact", text: isZh ? "提交反馈" : "Send feedback",
     onClick: async () => {
@@ -61,7 +65,7 @@ export function openFeedbackDialog(shellApi, isZh, showToast) {
     el("div", { className: "fdb-diag-title", text: isZh ? "帮助与问题反馈" : "Help & Feedback" }), cat, desc, contact,
     el("label", { className: "fdb-diag-check" }, inc, isZh ? "附带脱敏运行诊断信息（不含业务数据与密钥）" : "Include redacted diagnostics (zero secrets or user data)"),
     status, el("div", { className: "fdb-diag-actions" }, el("button", { type: "button", className: "compact", text: isZh ? "取消" : "Cancel", onClick: close }), submit));
-  const backdrop = el("div", { className: "fdb-feedback-backdrop", attrs: { id: "fdb-feedback-dialog-backdrop" }, onClick: (ev) => { if (ev.target === backdrop) close(); } }, modal);
+  const backdrop: HTMLDivElement = el("div", { className: "fdb-feedback-backdrop", attrs: { id: "fdb-feedback-dialog-backdrop" }, onClick: (ev: MouseEvent) => { if (ev.target === backdrop) close(); } }, modal);
   document.body.appendChild(backdrop);
   desc.focus();
 }

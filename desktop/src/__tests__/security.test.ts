@@ -119,13 +119,16 @@ test("Static redline audit: <3k LOC thin shell, zero embedded DB/Docker/node-gyp
   const srcDir = path.join(desktopRoot, "src");
   const tsFiles = fs
     .readdirSync(srcDir, { withFileTypes: true })
-    .filter((d) => d.isFile() && d.name.endsWith(".ts"))
+    .filter((d) => d.isFile() && d.name.endsWith(".ts") && !d.name.endsWith(".d.ts"))
     .map((d) => path.join(srcDir, d.name));
 
   let totalLines = 0;
   for (const file of tsFiles) {
     const content = fs.readFileSync(file, "utf8");
-    totalLines += content.split("\n").length;
+    const lines = content.split("\n");
+    totalLines += lines.length;
+    const maxLine = lines.reduce((m, l) => Math.max(m, l.length), 0);
+    assert.ok(maxLine <= 120, `${path.basename(file)} has line > 120 chars (max=${maxLine})`);
     assert.equal(
       /\b(postgres|postgresql|pgvector|embedded-postgres|pg-embed|pg_ctl|initdb|dockerd|docker-compose|podman-machine)\b/i.test(content),
       false,
@@ -319,13 +322,30 @@ test("Issue #16: cacheAndOpenFile rejects sha256 traversal, digest mismatch, and
   const payload = Buffer.from("hello-safe-pdf-content");
   const validSha = crypto.createHash("sha256").update(payload).digest("hex");
   const wrongSha = "a".repeat(64);
+  const cacheRoot = path.join(userDataDir, "file-cache");
   try {
-    const mock = createHardeningMockRuntime(userDataDir, {
-      fetchResp: async () => new Response(payload, { status: 200 }),
-    });
+    const fakeEdge = {
+      isRunning: true,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async () => ({}),
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      downloadCachedFile: async (i: { filename: string; sha256?: string }) => {
+        if (i.sha256 && i.sha256 !== validSha) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "sha256_mismatch" };
+        fs.mkdirSync(cacheRoot, { recursive: true });
+        const localPath = path.join(cacheRoot, `${(i.sha256 ?? validSha).slice(0, 12)}-${path.basename(i.filename)}`);
+        fs.writeFileSync(localPath, payload);
+        return { ok: true, localPath, fromCache: false, sizeBytes: payload.byteLength };
+      },
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+    const mock = createHardeningMockRuntime(userDataDir);
     const app = new FDBaseDesktopApp(mock.runtime, {
       userDataDir,
-      disableEdgeSidecar: true,
+      edgeSupervisor: fakeEdge,
       seedDefaultLocalServer: true,
       autoUpdater: { quitAndInstall: () => {} },
     });
@@ -760,19 +780,36 @@ test("Issue #85: cacheAndOpenFile enforces streaming/Content-Length byte cap & c
   try {
     const syncedServers: Array<{ id?: string; url: string; pinnedCertSpkiSha256?: string }> = [];
     const hooks: { edgeEventCb: ((ev: any) => void) | null } = { edgeEventCb: null };
+    let nextResp: () => Response = () => new Response("ok", { status: 200 });
+    const cacheRoot = path.join(userDataDir, "file-cache");
+    const cachedOrder: Array<{ p: string; sz: number }> = [];
     const fakeEdge = {
       isRunning: true,
       start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
       addServer: async (req: any) => { syncedServers.push(req); return {}; },
       setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
       setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      downloadCachedFile: async (i: { filename: string; maxFileBytes?: number; maxTotalBytes?: number }) => {
+        fs.mkdirSync(cacheRoot, { recursive: true });
+        const res = nextResp();
+        const cl = Number(res.headers.get("content-length") ?? "0");
+        if (i.maxFileBytes && cl > i.maxFileBytes) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" };
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (i.maxFileBytes && buf.byteLength > i.maxFileBytes) return { ok: false, errorCode: "DOWNLOAD_FAILED", rawDetail: "file_too_large" };
+        const dst = path.join(cacheRoot, `${Date.now()}-${path.basename(i.filename)}`);
+        fs.writeFileSync(dst, buf);
+        cachedOrder.push({ p: dst, sz: buf.byteLength });
+        while (i.maxTotalBytes && cachedOrder.reduce((s, x) => s + x.sz, 0) > i.maxTotalBytes && cachedOrder.length > 1) {
+          const old = cachedOrder.shift()!;
+          if (fs.existsSync(old.p)) fs.unlinkSync(old.p);
+        }
+        return { ok: true, localPath: dst, fromCache: false, sizeBytes: buf.byteLength };
+      },
       onEvent: (cb: (ev: any) => void) => { hooks.edgeEventCb = cb; return () => {}; },
       onAudioLevel: () => () => {},
       onLocalRunEvent: () => () => {},
       shutdown: async () => {},
     } as never;
-
-    let nextResp: () => Response = () => new Response("ok", { status: 200 });
     const mock = createHardeningMockRuntime(userDataDir, { fetchResp: async () => nextResp() });
     const app = new FDBaseDesktopApp(mock.runtime, {
       userDataDir,
@@ -852,7 +889,7 @@ test("Issue #85: cacheAndOpenFile enforces streaming/Content-Length byte cap & c
   }
 });
 
-test("Issue #135: desktop/src/launcher/**/*.{js,html,css} security ratchet & transparent JS LOC budget", () => {
+test("Issue #135: desktop/src/launcher/**/*.{ts,html,css} security ratchet & transparent Renderer TS LOC budget", () => {
   const launcherRoot = path.join(desktopRoot, "src/launcher");
   const walk = (dir: string): string[] => {
     const out: string[] = [];
@@ -865,29 +902,31 @@ test("Issue #135: desktop/src/launcher/**/*.{js,html,css} security ratchet & tra
   };
 
   const allFiles = walk(launcherRoot);
-  const jsFiles = allFiles.filter((f) => f.endsWith(".js"));
+  const legacyJsFiles = allFiles.filter((f) => f.endsWith(".js"));
+  const tsFiles = allFiles.filter((f) => f.endsWith(".ts") && !f.endsWith(".d.ts"));
   const htmlFiles = allFiles.filter((f) => f.endsWith(".html"));
   const cssFiles = allFiles.filter((f) => f.endsWith(".css"));
 
-  assert.ok(jsFiles.length >= 8, `Expected >= 8 launcher JS files, got ${jsFiles.length}`);
+  assert.equal(legacyJsFiles.length, 0, `desktop/src/launcher must have 0 legacy .js files, found ${legacyJsFiles.length}`);
+  assert.ok(tsFiles.length >= 8, `Expected >= 8 launcher TS files, got ${tsFiles.length}`);
   assert.ok(htmlFiles.length >= 3, `Expected >= 3 launcher HTML files, got ${htmlFiles.length}`);
   assert.ok(cssFiles.length >= 1, `Expected >= 1 launcher CSS files, got ${cssFiles.length}`);
 
-  let totalLauncherJsLines = 0;
-  const LAUNCHER_JS_MAX_LOC = 6100;
+  let totalLauncherTsLines = 0;
+  const LAUNCHER_TS_MAX_LOC = 6500;
 
-  for (const file of jsFiles) {
+  for (const file of tsFiles) {
     const content = fs.readFileSync(file, "utf8");
     const rel = path.relative(desktopRoot, file);
-    totalLauncherJsLines += content.split("\n").length;
+    totalLauncherTsLines += content.split("\n").length;
     assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(content), false, `${rel} must never use unsafe HTML sinks`);
     assert.equal(/\beval\s*\(/.test(content), false, `${rel} must never call eval()`);
     assert.equal(/\bnew\s+Function\b/.test(content), false, `${rel} must never invoke new Function()`);
   }
 
   assert.ok(
-    totalLauncherJsLines <= LAUNCHER_JS_MAX_LOC,
-    `desktop/src/launcher/**/*.js exceeded transparent LOC ceiling: ${totalLauncherJsLines} > ${LAUNCHER_JS_MAX_LOC}`,
+    totalLauncherTsLines <= LAUNCHER_TS_MAX_LOC,
+    `desktop/src/launcher/**/*.ts exceeded transparent LOC ceiling: ${totalLauncherTsLines} > ${LAUNCHER_TS_MAX_LOC}`,
   );
 
   for (const file of htmlFiles) {
@@ -954,28 +993,29 @@ test("Issue #135: registerShellProtocol rejects symlink escapes via realpathSync
   }
 });
 
-test("Issue #135: Quick Capture notes calls real PUT /api/v1/spaces/{slug}/file endpoint and preserves note content", async () => {
+test("Issue #135: Quick Capture notes offloads note persistence to fdbase-edge and preserves note content", async () => {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-qc-note-"));
-  const requests: Array<{ url: string; method: string; headers: Record<string, string>; body: string }> = [];
+  const submitted: Array<{ serverId: string; mode: string; spaceSlug?: string; title?: string; text: string }> = [];
   try {
-    const mock = createHardeningMockRuntime(userDataDir, {
-      fetchResp: async (url: string, init?: RequestInit) => {
-        const hdrs: Record<string, string> = {};
-        if (init?.headers && typeof init.headers === "object") {
-          for (const [k, v] of Object.entries(init.headers as Record<string, string>)) hdrs[k.toLowerCase()] = v;
-        }
-        requests.push({
-          url,
-          method: init?.method ?? "GET",
-          headers: hdrs,
-          body: typeof init?.body === "string" ? init.body : "",
-        });
-        return new Response(JSON.stringify({ name: "note.md", rel_path: "notes/note.md" }), { status: 200 });
+    const fakeEdge = {
+      isRunning: true,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async () => ({}),
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      submitQuickCapture: async (input: { serverId: string; mode: string; spaceSlug?: string; title?: string; text: string }) => {
+        submitted.push(input);
+        return { ok: true, code: "SAVED" };
       },
-    });
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+    const mock = createHardeningMockRuntime(userDataDir);
     const app = new FDBaseDesktopApp(mock.runtime, {
       userDataDir,
-      disableEdgeSidecar: true,
+      edgeSupervisor: fakeEdge,
       seedDefaultLocalServer: true,
       autoUpdater: { quitAndInstall: () => {} },
     });
@@ -993,64 +1033,37 @@ test("Issue #135: Quick Capture notes calls real PUT /api/v1/spaces/{slug}/file 
       text: noteBody,
     });
     assert.deepEqual(res, { ok: true, code: "SAVED" });
-    assert.equal(requests.length, 1);
-    const req = requests[0]!;
-    assert.equal(req.method, "PUT");
-    assert.equal(req.url, "http://127.0.0.1:8080/api/v1/spaces/eng-notes/file");
-    assert.equal(req.headers["origin"], "http://127.0.0.1:8080");
-    assert.equal(req.headers["content-type"], "application/json");
-    const parsed = JSON.parse(req.body) as { path: string; content: string };
-    assert.match(parsed.path, /^notes\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[A-Za-z0-9_-]+\.md$/);
-    assert.equal(parsed.path.includes(".."), false);
-    assert.ok(parsed.content.includes("# Architecture / Q4: Review.."));
-    assert.ok(parsed.content.includes(noteBody));
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0]!.serverId, "local");
+    assert.equal(submitted[0]!.mode, "note");
+    assert.equal(submitted[0]!.spaceSlug, "eng-notes");
+    assert.equal(submitted[0]!.title, "Architecture / Q4: Review..");
+    assert.equal(submitted[0]!.text, noteBody);
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });
 
-test("Issue #135 & #20: RETRY_SPOOLED_AUDIO discovers workspace-meetings via ui-manifest, uploads via scoped-ticket vfs-stream, handles missing plugin, and falls back to legacy builtin", async () => {
+test("Issue #135 & #20: RETRY_SPOOLED_AUDIO delegates to fdbase-edge and surfaces PLUGIN_NOT_INSTALLED, ORIGIN_MISMATCH, HTTP errors & success", async () => {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdbase-spool-retry-"));
-  const edgeDataDir = path.join(userDataDir, "edge");
-  const spoolDir = path.join(edgeDataDir, "recordings", "spool", "local");
-  fs.mkdirSync(spoolDir, { recursive: true });
-  const audioBytes = Buffer.from("RIFF0000WAVEfmt-real-spooled-audio");
-  fs.writeFileSync(path.join(spoolDir, "rec-123.wav"), audioBytes);
-
-  const deletedIds: Array<{ serverId: string; id: string }> = [];
-  const requests: Array<{ url: string; method: string; origin: string | undefined; body: unknown }> = [];
-  let manifestBody: Record<string, unknown> = { capabilities: {}, extensions: [], slots: [] };
-  let manifestStatus = 200;
-  let uploadStatus = 201;
-  let ticketStreamUrl = "/api/v1/ext/vfs-stream/fdft_v1.test-ticket";
+  const retryCalls: Array<{ serverId: string; id: string; chunkThresholdBytes?: number }> = [];
+  let mode: "missing" | "no_plugin" | "evil_stream" | "ext_ok" | "http_503" | "legacy_ok" = "missing";
 
   try {
     const fakeEdge = {
       isRunning: true,
-      dataDir: edgeDataDir,
       start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
       addServer: async () => ({}),
       setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
       setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
-      listSpooledAudio: async () => ({
-        entries: [
-          {
-            id: "rec-123",
-            serverId: "local",
-            title: "Weekly Sync",
-            spaceSlug: "product",
-            mimeType: "audio/wav",
-            filename: "rec-123.wav",
-            sizeBytes: audioBytes.byteLength,
-            durationMs: 4200,
-            captureMode: "mic",
-            createdAt: "2026-12-24T10:00:00Z",
-          },
-        ],
-      }),
-      deleteSpooledAudio: async (serverId: string, id: string) => {
-        deletedIds.push({ serverId, id });
-        return { deleted: true };
+      retrySpooledAudio: async (serverId: string, id: string, opts?: { chunkThresholdBytes?: number }) => {
+        retryCalls.push({ serverId, id, chunkThresholdBytes: opts?.chunkThresholdBytes });
+        if (id !== "rec-123" || mode === "missing") return { ok: false, id, errorCode: "SERVER_NOT_FOUND" };
+        if (mode === "no_plugin") return { ok: false, id, errorCode: "PLUGIN_NOT_INSTALLED", missingPluginSlug: "workspace-meetings" };
+        if (mode === "evil_stream") return { ok: false, id, errorCode: "ORIGIN_MISMATCH" };
+        if (mode === "ext_ok") return { ok: true, id, meeting: { id: "mtg-ext-1", title: "Weekly Sync", status: "transcribing" } };
+        if (mode === "http_503") return { ok: false, id, errorCode: "HTTP_503" };
+        return { ok: true, id, meeting: { id: "mtg-99", title: "Weekly Sync", status: "transcribing" } };
       },
       onEvent: () => () => {},
       onAudioLevel: () => () => {},
@@ -1058,31 +1071,7 @@ test("Issue #135 & #20: RETRY_SPOOLED_AUDIO discovers workspace-meetings via ui-
       shutdown: async () => {},
     } as never;
 
-    const mock = createHardeningMockRuntime(userDataDir, {
-      fetchResp: async (url: string, init?: RequestInit) => {
-        const hdrs = init?.headers as Record<string, string> | undefined;
-        requests.push({ url, method: init?.method ?? "GET", origin: hdrs?.["Origin"], body: init?.body });
-        if (url.endsWith("/api/v1/extensions/ui-manifest")) {
-          return new Response(JSON.stringify(manifestBody), { status: manifestStatus });
-        }
-        if (url.endsWith("/api/v1/ext/routes/workspace-meetings/meetings")) {
-          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
-          return new Response(JSON.stringify({ id: "mtg-ext-1", title: "Weekly Sync", status: "uploaded" }), { status: 201 });
-        }
-        if (url.includes("/api/v1/ext/routes/workspace-meetings/meetings/mtg-ext-1/audio/ticket")) {
-          return new Response(JSON.stringify({ ticket: "fdft_v1.test-ticket", stream_url: ticketStreamUrl }), { status: 200 });
-        }
-        if (url.includes("/api/v1/ext/vfs-stream/")) {
-          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        if (url.endsWith("/meetings/transcribe")) {
-          if (uploadStatus >= 400) return new Response("error", { status: uploadStatus });
-          return new Response(JSON.stringify({ id: "mtg-99", title: "Weekly Sync", status: "transcribing" }), { status: uploadStatus });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
+    const mock = createHardeningMockRuntime(userDataDir);
     const app = new FDBaseDesktopApp(mock.runtime, {
       userDataDir,
       edgeSupervisor: fakeEdge,
@@ -1101,67 +1090,38 @@ test("Issue #135 & #20: RETRY_SPOOLED_AUDIO discovers workspace-meetings via ui-
     assert.equal(missing.ok, false);
     assert.equal(missing.errorCode, "SERVER_NOT_FOUND");
 
-    // 2. Stage 3 / FDE server without meetings plugin surfaces PLUGIN_NOT_INSTALLED & preserves spool (no 404 call)
-    manifestStatus = 200;
-    manifestBody = { profile: "fde", capabilities: { "ext-tables": true }, extensions: [], slots: [] };
+    // 2. Missing plugin surfaces localized message containing workspace-meetings
+    mode = "no_plugin";
     const noPlugin = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string; message?: string };
     assert.equal(noPlugin.ok, false);
     assert.equal(noPlugin.errorCode, "PLUGIN_NOT_INSTALLED");
     assert.match(noPlugin.message ?? "", /workspace-meetings/i);
-    assert.equal(deletedIds.length, 0);
-    assert.equal(requests.some((r) => r.url.includes("/meetings/transcribe")), false);
 
-    // 3. External workspace-meetings plugin rejects cross-origin stream_url (SSRF defense)
-    manifestBody = {
-      profile: "fde",
-      capabilities: {},
-      extensions: [{ slug: "workspace-meetings", enabled: true, capabilities: ["cap.workspace.meetings/v1"] }],
-      slots: [{ slot: "view.route", extension: "workspace-meetings", path: "/workspace/meetings" }],
-    };
-    ticketStreamUrl = "https://evil.example/steal";
+    // 3. SSRF cross-origin stream_url returns ORIGIN_MISMATCH
+    mode = "evil_stream";
     const evilStream = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string };
     assert.equal(evilStream.ok, false);
     assert.equal(evilStream.errorCode, "ORIGIN_MISMATCH");
-    assert.equal(deletedIds.length, 0);
 
-    // 4. External workspace-meetings plugin succeeds via proxy + scoped-ticket PUT /api/v1/ext/vfs-stream/{ticket}
-    ticketStreamUrl = "/api/v1/ext/vfs-stream/fdft_v1.test-ticket";
-    uploadStatus = 200;
+    // 4. External workspace-meetings plugin succeeds and forwards chunkThresholdBytes
+    mode = "ext_ok";
     const extOk = (await retry(remoteEv, "rec-123")) as { ok: boolean; id: string; meeting?: { id: string } };
     assert.equal(extOk.ok, true);
     assert.equal(extOk.id, "rec-123");
     assert.equal(extOk.meeting?.id, "mtg-ext-1");
-    assert.deepEqual(deletedIds, [{ serverId: "local", id: "rec-123" }]);
-    const putReq = requests.find((r) => r.method === "PUT" && r.url.includes("/api/v1/ext/vfs-stream/fdft_v1.test-ticket"));
-    assert.ok(putReq, "expected PUT to scoped-ticket vfs-stream URL");
-    assert.equal(Buffer.from(await (putReq.body as Blob).arrayBuffer()).toString("utf8"), audioBytes.toString("utf8"));
+    assert.ok(retryCalls.every((c) => typeof c.chunkThresholdBytes === "number" && c.chunkThresholdBytes > 0));
 
-    // 5. Legacy built-in meetings advertised in ui-manifest: 503 preserves spool, 201 uploads multipart FormData
-    deletedIds.length = 0;
-    manifestBody = { profile: "enterprise", capabilities: { "ext-meetings": true }, extensions: [], slots: [] };
-    uploadStatus = 503;
+    // 5. Legacy 503 error & 201 success
+    mode = "http_503";
     const failed = (await retry(remoteEv, "rec-123")) as { ok: boolean; errorCode?: string };
     assert.equal(failed.ok, false);
     assert.equal(failed.errorCode, "HTTP_503");
-    assert.equal(deletedIds.length, 0);
 
-    uploadStatus = 201;
+    mode = "legacy_ok";
     const ok = (await retry(remoteEv, "rec-123")) as { ok: boolean; id: string; meeting?: { id: string; title: string } };
     assert.equal(ok.ok, true);
     assert.equal(ok.id, "rec-123");
     assert.equal(ok.meeting?.id, "mtg-99");
-    assert.deepEqual(deletedIds, [{ serverId: "local", id: "rec-123" }]);
-
-    const lastUpload = requests[requests.length - 1]!;
-    assert.equal(lastUpload.method, "POST");
-    assert.equal(lastUpload.url, "http://127.0.0.1:8080/api/v1/spaces/product/meetings/transcribe");
-    assert.equal(lastUpload.origin, "http://127.0.0.1:8080");
-    const form = lastUpload.body as FormData;
-    assert.equal(form.get("title"), "Weekly Sync");
-    assert.equal(form.get("consent_ack"), "true");
-    assert.equal(form.get("filename"), "rec-123.wav");
-    const uploadedFile = form.get("file") as Blob;
-    assert.equal(Buffer.from(await uploadedFile.arrayBuffer()).toString("utf8"), audioBytes.toString("utf8"));
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
@@ -1175,14 +1135,33 @@ test("Issue #20: Quick Capture & Tray meetings route via ui-manifest discovery a
   const shownNotifs: Array<{ title: string; body: string }> = [];
 
   try {
-    const mock = createHardeningMockRuntime(userDataDir, {
-      fetchResp: async (url: string) => {
-        if (url.endsWith("/api/v1/extensions/ui-manifest")) {
-          return new Response(JSON.stringify(manifestBody), { status: 200 });
-        }
-        return new Response("not found", { status: 404 });
+    const resolveFromManifest = (kind: "meetings" | "agent" | "task") => {
+      const slug = kind === "meetings" ? "workspace-meetings" : kind === "agent" ? "workspace-hub-chat" : "workspace-projects";
+      const slots = (manifestBody.slots as Array<{ extension: string; path: string }>) ?? [];
+      const slot = slots.find((s) => s.extension === slug);
+      return slot
+        ? { status: 200, route: slot.path, provider: "plugin" as const, missingPluginSlug: slug }
+        : { status: 200, route: null, provider: "none" as const, missingPluginSlug: slug };
+    };
+    const fakeEdge = {
+      isRunning: true,
+      start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
+      addServer: async () => ({}),
+      setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: false, localModelBridge: false } }),
+      setAllowedRoots: async () => ({ ok: true, allowedRoots: [] }),
+      resolveServerUiRoute: async (_sid: string, kind: "meetings" | "agent" | "task") => resolveFromManifest(kind),
+      submitQuickCapture: async (i: { mode: "note" | "agent" | "task"; text: string }) => {
+        const resolved = resolveFromManifest(i.mode === "agent" ? "agent" : "task");
+        if (!resolved.route) return { ok: true, code: "OPENED", route: "/spaces", missingPluginSlug: resolved.missingPluginSlug };
+        const q = i.mode === "agent" ? `prompt=${encodeURIComponent(i.text)}` : `quickTask=${encodeURIComponent(i.text)}`;
+        return { ok: true, code: "OPENED", route: `${resolved.route}?${q}` };
       },
-    });
+      onEvent: () => () => {},
+      onAudioLevel: () => () => {},
+      onLocalRunEvent: () => () => {},
+      shutdown: async () => {},
+    } as never;
+    const mock = createHardeningMockRuntime(userDataDir);
     const runtimeWithHooks = {
       ...mock.runtime,
       Menu: {
@@ -1199,7 +1178,7 @@ test("Issue #20: Quick Capture & Tray meetings route via ui-manifest discovery a
     };
     const app = new FDBaseDesktopApp(runtimeWithHooks, {
       userDataDir,
-      disableEdgeSidecar: true,
+      edgeSupervisor: fakeEdge,
       seedDefaultLocalServer: true,
       autoUpdater: { quitAndInstall: () => {} },
     });

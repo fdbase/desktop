@@ -235,6 +235,20 @@ test("100x hardening: strict IPC input validation, whitelist persistence, symlin
       setLocalCapabilities: async () => ({ ok: true, localCapabilities: { localFiles: false, browserAutomation: false, localCliAgents: true, localModelBridge: false } }),
       setAllowedRoots: async () => ({ ok: true, allowedRoots: [allowedDir] }),
       startLocalRun: async () => ({ runId: "ok", started: true }),
+      downloadCachedFile: async (input: { filename: string; sha256?: string }) => {
+        const cacheDir = path.join(tmpDir, "file-cache");
+        const candidate = path.join(cacheDir, `${(input.sha256 ?? "").slice(0, 16)}-${input.filename}`);
+        if (fs.existsSync(candidate) && fs.lstatSync(candidate).isSymbolicLink()) {
+          const realCache = fs.realpathSync(cacheDir);
+          const realTarget = fs.realpathSync(candidate);
+          return {
+            ok: false,
+            errorCode: "DOWNLOAD_FAILED" as const,
+            rawDetail: realTarget.startsWith(realCache + path.sep) ? "symlink_forbidden" : "path_traversal",
+          };
+        }
+        return { ok: true, localPath: candidate, fromCache: false, sizeBytes: 10 };
+      },
       onEvent: () => () => {},
       onAudioLevel: () => () => {},
       onLocalRunEvent: () => () => {},

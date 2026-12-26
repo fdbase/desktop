@@ -134,6 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check-repo-hygiene.py --require-yaml
+          python3 scripts/check-client-routes-openapi.py
           for script in scripts/*.sh; do
             if [[ -f "${script}" ]]; then
               echo "==> bash -n ${script}"

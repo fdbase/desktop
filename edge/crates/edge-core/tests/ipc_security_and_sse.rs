@@ -9,8 +9,8 @@ use axum::http::StatusCode;
 use edge_core::compute_node::LocalCapabilities;
 use edge_core::credentials::EncryptedFileCredentialStore;
 use edge_core::ipc::{
-    IpcAppState, MAX_CONCURRENT_IPC_CONNS, MAX_IPC_BODY_BYTES, build_ipc_router,
-    inspect_companion_targets_in_home, sync_companion_configs_in_home,
+    EdgeEventReplayRing, IpcAppState, MAX_CONCURRENT_IPC_CONNS, MAX_IPC_BODY_BYTES,
+    build_ipc_router, inspect_companion_targets_in_home, sync_companion_configs_in_home,
     unsync_companion_configs_in_home,
 };
 use edge_core::lifecycle::{ShutdownController, ShutdownReason};
@@ -41,6 +41,7 @@ fn make_ipc_state(
     let (events_tx, _) = broadcast::channel(sse_capacity);
     Arc::new(IpcAppState {
         data_dir: Some(dir.to_path_buf()),
+        file_cache_dir: None,
         ipc_token: Zeroizing::new(token.to_string()),
         app_version: "0.3.0".to_string(),
         shutdown,
@@ -55,6 +56,7 @@ fn make_ipc_state(
         servers: Arc::new(RwLock::new(Vec::new())),
         active_runs: Mutex::new(HashMap::new()),
         events_tx,
+        event_replay: Arc::new(EdgeEventReplayRing::default()),
     })
 }
 

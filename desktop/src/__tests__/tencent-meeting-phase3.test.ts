@@ -298,6 +298,11 @@ test("Phase 3 meeting detection: emits non-intrusive prompt ONLY and NEVER auto-
       },
       addServer: async () => ({}),
       setLocalCapabilities: async () => ({}),
+      resolveServerUiRoute: async (_serverId: string, kind: string) => ({
+        route: kind === "meetings" ? "/meetings" : "/spaces",
+        pluginSlug: "workspace-meetings",
+        installed: true,
+      }),
       startNativeRecording: async () => {
         recordingStarts += 1;
         return { active: true, sessionId: "forbidden", tccPermissionSuspected: false };
@@ -343,39 +348,22 @@ test("Phase 3 meeting detection: emits non-intrusive prompt ONLY and NEVER auto-
   }
 });
 
-test("Phase 3 streaming upload: replaces fs.readFileSync with openAsBlob + StreamingAudioChunker segments for >threshold files", async () => {
-  // Static check: retrySpooledAudio must never call fs.readFileSync
+test("Phase 3 streaming upload: delegates spooled audio chunked upload & transcribe to Rust fdbase-edge without readFileSync", async () => {
+  // Static check: retrySpooledAudio must never call fs.readFileSync and must offload to edge.retrySpooledAudio
   const mainTs = fs.readFileSync(path.join(desktopSrcDir, "main.ts"), "utf8");
   const retryStart = mainTs.indexOf("private async retrySpooledAudio(");
   const retryEnd = mainTs.indexOf("private async updateLocalCapabilities(", retryStart);
   assert.ok(retryStart > 0 && retryEnd > retryStart);
   const retryBody = mainTs.slice(retryStart, retryEnd);
   assert.equal(retryBody.includes("readFileSync"), false, "retrySpooledAudio must not buffer full audio via fs.readFileSync");
-  assert.ok(retryBody.includes("openAsBlob"), "retrySpooledAudio must stream audio via fs.openAsBlob");
+  assert.ok(retryBody.includes("edge.retrySpooledAudio("), "retrySpooledAudio must offload to Rust fdbase-edge");
 
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdb-p3-stream-"));
   try {
-    const edgeDataDir = path.join(userDataDir, "edge");
-    const spoolDir = path.join(edgeDataDir, "recordings", "spool", "local");
-    const chunksDir = path.join(edgeDataDir, "recordings", "chunks", "rec-big");
-    fs.mkdirSync(spoolDir, { recursive: true });
-    fs.mkdirSync(chunksDir, { recursive: true });
-
-    // Simulated large recording (> custom 1024-byte test threshold mimicking >64 MiB cap)
-    const bigWav = path.join(spoolDir, "rec-big.wav");
-    fs.writeFileSync(bigWav, Buffer.alloc(4096, 0x55));
-    const seg0 = path.join(chunksDir, "rec-big-seg-00000.flac");
-    const seg1 = path.join(chunksDir, "rec-big-seg-00001.flac");
-    fs.writeFileSync(seg0, Buffer.from("fLaC-segment-0"));
-    fs.writeFileSync(seg1, Buffer.from("fLaC-segment-1"));
-
-    const uploadedForms: FormData[] = [];
-    const uploadedBodies: string[] = [];
-    let chunkCalls = 0;
-    let deleted = false;
+    const retryCalls: Array<{ serverId: string; id: string; opts?: { chunkThresholdBytes?: number } }> = [];
     const fakeEdge = {
       isRunning: true,
-      dataDir: edgeDataDir,
+      dataDir: path.join(userDataDir, "edge"),
       start: async () => ({ status: "ok", protocol_version: 1, app_version: "0.3.0", sidecar_version: "0.3.0", tls_provider: "ring", credential_backend: "file" }),
       shutdown: async () => {},
       onAudioLevel: () => () => {},
@@ -383,48 +371,13 @@ test("Phase 3 streaming upload: replaces fs.readFileSync with openAsBlob + Strea
       onEvent: () => () => {},
       addServer: async () => ({}),
       setLocalCapabilities: async () => ({}),
-      listSpooledAudio: async () => ({
-        entries: [{
-          id: "rec-big",
-          serverId: "local",
-          title: "Long Strategy Meeting",
-          spaceSlug: "eng",
-          mimeType: "audio/wav",
-          filename: "rec-big.wav",
-          sizeBytes: 4096,
-          captureMode: "system_and_mic",
-          consentMode: "local_private",
-          enableCrossMeetingVoiceprint: false,
-          createdAt: new Date().toISOString(),
-        }],
-      }),
-      chunkSpooledAudio: async () => {
-        chunkCalls += 1;
-        return {
-          segments: [
-            { segmentSeq: 0, path: seg0, mimeType: "audio/flac", channelLayout: "dual_track_lr", sampleRate: 16000, channels: 2, startMs: 0, endMs: 30000, durationMs: 30000, sizeBytes: 14 },
-            { segmentSeq: 1, path: seg1, mimeType: "audio/flac", channelLayout: "dual_track_lr", sampleRate: 16000, channels: 2, startMs: 30000, endMs: 55000, durationMs: 25000, sizeBytes: 14 },
-          ],
-        };
-      },
-      deleteSpooledAudio: async () => {
-        deleted = true;
-        return { deleted: true };
+      retrySpooledAudio: async (serverId: string, id: string, opts?: { chunkThresholdBytes?: number }) => {
+        retryCalls.push({ serverId, id, opts });
+        return { ok: true, id, segmentsUploaded: 2, meeting: { id: "mtg-stream-1", status: "transcribing" } };
       },
     } as unknown as EdgeSupervisor;
 
-    const mock = createMockRuntime({
-      partitionFetch: async (url, init) => {
-        if (url.endsWith("/api/v1/extensions/ui-manifest")) {
-          return new Response(JSON.stringify({ capabilities: { meetings: true } }), { status: 200 });
-        }
-        const form = init?.body as FormData;
-        uploadedForms.push(form);
-        const blob = form.get("file") as Blob;
-        uploadedBodies.push(Buffer.from(await blob.arrayBuffer()).toString("utf8"));
-        return new Response(JSON.stringify({ id: "mtg-stream-1", status: "transcribing" }), { status: 201 });
-      },
-    });
+    const mock = createMockRuntime();
     const app = new FDBaseDesktopApp(mock.runtime, {
       userDataDir,
       edgeSupervisor: fakeEdge,
@@ -440,21 +393,10 @@ test("Phase 3 streaming upload: replaces fs.readFileSync with openAsBlob + Strea
     const res = (await retry(remoteEv, "rec-big")) as { ok: boolean; segmentsUploaded?: number };
     assert.equal(res.ok, true);
     assert.equal(res.segmentsUploaded, 2);
-    assert.equal(chunkCalls, 1, "must invoke StreamingAudioChunker endpoint when file exceeds threshold");
-    assert.equal(uploadedForms.length, 2, "must stream upload each FLAC segment individually");
-    assert.equal(deleted, true);
-
-    assert.equal(uploadedForms[0]!.get("segment_seq"), "0");
-    assert.equal(uploadedForms[0]!.get("total_segments"), "2");
-    assert.equal(uploadedForms[0]!.get("consent_ack"), "true");
-    assert.equal(uploadedForms[0]!.get("consent_mode"), "local_private");
-    assert.equal(uploadedForms[0]!.get("retention_policy"), "burn_24h");
-    assert.equal(uploadedForms[0]!.get("enable_cross_meeting_voiceprint"), "false");
-    assert.equal(uploadedForms[1]!.get("segment_seq"), "1");
-    assert.equal(uploadedForms[1]!.get("offset_start_ms"), "30000");
-    assert.deepEqual(uploadedBodies, ["fLaC-segment-0", "fLaC-segment-1"]);
-    assert.equal(fs.existsSync(seg0), false, "temporary segment files must be cleaned up after upload");
-    assert.equal(fs.existsSync(seg1), false);
+    assert.equal(retryCalls.length, 1);
+    assert.equal(retryCalls[0]!.serverId, "local");
+    assert.equal(retryCalls[0]!.id, "rec-big");
+    assert.equal(retryCalls[0]!.opts?.chunkThresholdBytes, 1024);
   } finally {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }

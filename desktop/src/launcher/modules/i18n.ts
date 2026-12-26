@@ -13,14 +13,14 @@ function detectSavedLocalePref() {
   return "auto";
 }
 
-let localePref = detectSavedLocalePref();
+let localePref: "zh" | "en" | "auto" = detectSavedLocalePref();
 
-function resolveEffectiveLocale() {
+function resolveEffectiveLocale(): "zh" | "en" {
   if (localePref === "zh" || localePref === "en") return localePref;
   return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-let currentLocale = resolveEffectiveLocale();
+let currentLocale: "zh" | "en" = resolveEffectiveLocale();
 
 export function getLocalePref() {
   return localePref;
@@ -30,7 +30,7 @@ export function getCurrentLocale() {
   return currentLocale;
 }
 
-export function setLocalePrefState(nextPref) {
+export function setLocalePrefState(nextPref: string): "zh" | "en" {
   localePref = nextPref === "zh" || nextPref === "en" ? nextPref : "auto";
   currentLocale = resolveEffectiveLocale();
   try {
@@ -873,15 +873,15 @@ export function tr() {
   return DICT[currentLocale] || DICT.en;
 }
 
-export function isHardBlockedSkew(skew) {
+export function isHardBlockedSkew(skew?: string | null): boolean {
   return skew === "hard_blocked" || skew === "upgrade_required";
 }
 
-export function isSoftSkew(skew) {
+export function isSoftSkew(skew?: string | null): boolean {
   return skew === "soft_update_recommended" || skew === "upgrade_recommended";
 }
 
-export function formatUpdateStatusText(st) {
+export function formatUpdateStatusText(st?: any): string {
   const t = tr();
   if (!st) return t.updateStatusIdle;
   const ver = st.availableVersion ? ` v${String(st.availableVersion).replace(/^v/i, "")}` : "";
@@ -915,7 +915,7 @@ export function formatUpdateStatusText(st) {
   }
 }
 
-export function normalizeInputUrl(raw) {
+export function normalizeInputUrl(raw: unknown): string {
   const trimmed = String(raw || "").trim();
   if (!trimmed || /[\u0000-\u001f\u007f-\u009f]/.test(trimmed)) return "";
   if (/^(?:javascript|data|file|vbscript|blob|smb|about):/i.test(trimmed)) return "";
@@ -933,11 +933,11 @@ export function normalizeInputUrl(raw) {
   }
 }
 
-export function isPairDeepLinkInput(raw) {
+export function isPairDeepLinkInput(raw: unknown): boolean {
   return /^fdb:\/\/pair\/?(?:\?|$)/i.test(String(raw || "").trim());
 }
 
-export function formatSpkiGroups(raw) {
+export function formatSpkiGroups(raw: unknown): string {
   const clean = String(raw || "")
     .trim()
     .replace(/^sha256:/i, "")
@@ -947,7 +947,7 @@ export function formatSpkiGroups(raw) {
   return clean.match(/.{1,4}/g)?.join(" ") || clean;
 }
 
-export function isLoopbackUrl(rawUrl) {
+export function isLoopbackUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
@@ -956,16 +956,16 @@ export function isLoopbackUrl(rawUrl) {
   }
 }
 
-export function formatCleanHost(rawUrl) {
+export function formatCleanHost(rawUrl: unknown): string {
   try {
-    const u = new URL(rawUrl);
+    const u = new URL(String(rawUrl));
     return u.hostname;
   } catch {
     return String(rawUrl || "").replace(/^https?:\/\//i, "");
   }
 }
 
-export function deriveName(url, probe) {
+export function deriveName(url: string, probe?: { brandName?: string } | null): string {
   if (probe && probe.brandName && probe.brandName !== "FDBase") return probe.brandName;
   try {
     return new URL(url).host;
@@ -974,11 +974,11 @@ export function deriveName(url, probe) {
   }
 }
 
-export function displayServerTitle(srv) {
+export function displayServerTitle(srv: { alias?: string; brandName?: string; name: string }): string {
   return srv.alias || (srv.brandName && srv.brandName !== "FDBase" ? srv.brandName : srv.name);
 }
 
-export function resolveLocalDisplayName(rawBrand) {
+export function resolveLocalDisplayName(rawBrand: unknown): string {
   const t = tr();
   const trimmed = String(rawBrand || "").trim();
   if (!trimmed || /^local\s+fdbase$/i.test(trimmed) || /^fdbase$/i.test(trimmed)) {
@@ -987,7 +987,7 @@ export function resolveLocalDisplayName(rawBrand) {
   return trimmed;
 }
 
-export function resolveFriendlyHostLabel(rawUrl, preferredName) {
+export function resolveFriendlyHostLabel(rawUrl?: string | null, preferredName?: string | null): string {
   const t = tr();
   const trimmedName = String(preferredName || "").trim();
   if (trimmedName && !/^(local fdbase|127\.0\.0\.1|localhost)/i.test(trimmedName)) {
@@ -1001,15 +1001,15 @@ export function resolveFriendlyHostLabel(rawUrl, preferredName) {
   return t.localDefaultName;
 }
 
-export function buildInstanceTooltip(url, version, latencyMs) {
-  const lines = [];
+export function buildInstanceTooltip(url?: string, version?: string, latencyMs?: number): string {
+  const lines: string[] = [];
   if (url) lines.push(url);
   if (version) lines.push(`v${String(version).replace(/^v/i, "")}`);
   if (typeof latencyMs === "number") lines.push(`${latencyMs}ms`);
   return lines.join("\n");
 }
 
-export function formatDateShort(iso) {
+export function formatDateShort(iso?: string | number | null): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
@@ -1025,7 +1025,7 @@ export function formatDateShort(iso) {
   }
 }
 
-export function formatDateWithYear(iso) {
+export function formatDateWithYear(iso?: string | number | null): string {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
@@ -1040,7 +1040,7 @@ export function formatDateWithYear(iso) {
   }
 }
 
-export function formatModelEngineName(engine) {
+export function formatModelEngineName(engine?: string): string {
   const key = String(engine || "").toLowerCase();
   if (key === "ollama") return "Ollama";
   if (key === "lmstudio" || key === "lm-studio" || key === "lm_studio") return "LM Studio";
@@ -1050,7 +1050,7 @@ export function formatModelEngineName(engine) {
   return engine ? engine.charAt(0).toUpperCase() + engine.slice(1) : "Local Model";
 }
 
-export function localizeWsState(wsState, bound) {
+export function localizeWsState(wsState?: string, bound?: boolean): { label: string; kind: string } {
   const t = tr();
   if (bound === false && wsState === "disconnected") return { label: t.wsUnbound, kind: "" };
   switch (wsState) {
@@ -1067,7 +1067,7 @@ export function localizeWsState(wsState, bound) {
   }
 }
 
-export function formatWatchFolderSyncToast(syncRes) {
+export function formatWatchFolderSyncToast(syncRes?: { uploaded?: number; failed?: number } | null): string {
   const t = tr();
   if (!syncRes) return t.watchFolderSyncResult;
   if (currentLocale === "zh") {
@@ -1080,14 +1080,14 @@ export function formatWatchFolderSyncToast(syncRes) {
   return `${t.watchFolderSyncResult}: ${syncRes.uploaded} ${t.watchFolderUploadedLabel}${failedPart}`;
 }
 
-export function formatBytesHuman(bytes) {
+export function formatBytesHuman(bytes?: number): string {
   if (!bytes) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function formatFileCacheStatsText(st) {
+export function formatFileCacheStatsText(st: { fileCount?: number; totalBytes?: number }): string {
   return tr()
     .localFileCacheStats.replace("{count}", String(st.fileCount || 0))
     .replace("{size}", formatBytesHuman(st.totalBytes || 0));
