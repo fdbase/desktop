@@ -270,24 +270,28 @@ test("Preload bridges: strict IPC channel allowlists, prototype-pollution key st
   await shell.updateServer("srv-1", polluted({ alias: "A", envColor: "dev", pinnedCertSpkiSha256: null }) as any);
   assertCleanPayload(invoked[1]?.args[1], ["alias", "envColor", "pinnedCertSpkiSha256"], "shell.updateServer");
 
+  await shell.updateServer("srv-1", polluted({ extraPinnedOrigins: [polluted({ origin: "https://wopi.corp.internal:9980", spkiSha256: "a".repeat(64) })] }) as any);
+  assertCleanPayload(invoked[2]?.args[1], ["extraPinnedOrigins"], "shell.updateServer(extraPinnedOrigins)");
+  assertCleanPayload(((invoked[2]?.args[1] as any).extraPinnedOrigins as unknown[])[0], ["origin", "spkiSha256"], "shell.updateServer(extraPinnedOrigins[0])");
+
   await shell.probeServer("https://s.example", polluted({ force: true, timeoutMs: 2000 }) as any);
-  assertCleanPayload(invoked[2]?.args[1], ["force", "timeoutMs"], "shell.probeServer");
+  assertCleanPayload(invoked[3]?.args[1], ["force", "timeoutMs"], "shell.probeServer");
 
   await shell.setServerLocalCapabilities("srv-1", polluted({ localFiles: true }) as any);
-  assertCleanPayload(invoked[3]?.args[1], ["localFiles"], "shell.setServerLocalCapabilities");
+  assertCleanPayload(invoked[4]?.args[1], ["localFiles"], "shell.setServerLocalCapabilities");
 
   await shell.setAppPreferences(polluted({ themeSource: "dark", minimizeToTray: false }) as any);
-  assertCleanPayload(invoked[4]?.args[0], ["themeSource", "minimizeToTray"], "shell.setAppPreferences");
+  assertCleanPayload(invoked[5]?.args[0], ["themeSource", "minimizeToTray"], "shell.setAppPreferences");
 
   await shell.addWatchFolder(polluted({ serverId: "srv-1", spaceSlug: "kb", remotePrefix: "in" }) as any);
-  assertCleanPayload(invoked[5]?.args[0], ["serverId", "spaceSlug", "remotePrefix"], "shell.addWatchFolder");
+  assertCleanPayload(invoked[6]?.args[0], ["serverId", "spaceSlug", "remotePrefix"], "shell.addWatchFolder");
 
   await shell.sendChromeAction(polluted({ action: "reload" }) as any);
-  assertCleanPayload(invoked[6]?.args[0], ["action"], "shell.sendChromeAction");
+  assertCleanPayload(invoked[7]?.args[0], ["action"], "shell.sendChromeAction");
   await assert.rejects(() => shell.sendChromeAction({ action: "exec-shell" as any }), /INVALID_INPUT/);
 
   await shell.checkForUpdates(polluted({ feedUrl: "https://fdbase.com/releases/" }) as any);
-  assertCleanPayload(invoked[7]?.args[0], ["feedUrl"], "shell.checkForUpdates");
+  assertCleanPayload(invoked[8]?.args[0], ["feedUrl"], "shell.checkForUpdates");
 
   // Remote bridge whitelisting
   invoked.length = 0;

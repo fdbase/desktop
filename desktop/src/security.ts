@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { WebPreferences } from "electron";
+import type { PinnedOriginEntry } from "./ipc-types.js";
 
 export const SHELL_APP_SCHEME = "fdb-app";
 export const SHELL_APP_HOST = "shell";
@@ -82,6 +83,34 @@ export function normalizeSpkiFingerprint(raw: string): string {
 
 export function computeCertSpkiSha256(certPemOrDer: string | Buffer): string {
   return crypto.createHash("sha256").update(new crypto.X509Certificate(certPemOrDer).publicKey.export({ type: "spki", format: "der" })).digest("hex");
+}
+
+const canonHost = (h: string): string => h.trim().replace(/^\[|\]$/g, "").toLowerCase();
+const parseHttpsHostPort = (raw: string): { host: string; port: string } | null => {
+  const u = parseStrictUrl(raw);
+  return u && (u.protocol === "https:" || u.protocol === "wss:") && !u.username && !u.password && u.hostname && !u.hostname.includes("*") ? { host: canonHost(u.hostname), port: u.port || "443" } : null;
+};
+export function normalizePinnedOrigin(rawOrigin: string): string {
+  const origin = normalizeServerOrigin(rawOrigin), u = new URL(origin);
+  if (u.protocol !== "https:" || u.hostname.includes("*")) throw new Error("[INVALID_URL] pinned origin requires https://");
+  return u.origin;
+}
+export function verifyPinnedCertificate(
+  pins: readonly PinnedOriginEntry[],
+  target: { readonly hostname?: string; readonly port?: number | string; readonly url?: string; readonly certData: string | Buffer },
+): 0 | -2 | -3 {
+  if (!pins.length) return -3;
+  const parsed = target.url !== undefined ? parseHttpsHostPort(target.url) : null;
+  if (target.url !== undefined && !parsed) return -2;
+  const host = parsed ? parsed.host : canonHost(target.hostname ?? "");
+  if (!host || CONTROL_CHAR_RE.test(host)) return -2;
+  let port = parsed?.port;
+  if (!parsed && target.port !== undefined && target.port !== "") { const n = Number(target.port); if (!Number.isInteger(n) || n < 1 || n > 65535) return -2; port = String(n); }
+  const matched = pins.filter((e) => { const ep = parseHttpsHostPort(e.origin); return Boolean(ep && ep.host === host && (port === undefined || ep.port === port)); });
+  if (!matched.length) return -3;
+  let actual: Buffer;
+  try { actual = Buffer.from(computeCertSpkiSha256(target.certData), "hex"); } catch { return -2; }
+  return matched.some((e) => { const fp = normalizeSpkiFingerprint(e.spkiSha256 ?? ""); if (!SHA256_HEX_RE.test(fp)) return false; const exp = Buffer.from(fp, "hex"); return actual.length === exp.length && crypto.timingSafeEqual(actual, exp); }) ? 0 : -2;
 }
 
 export class FDBDeepLinkError extends Error {

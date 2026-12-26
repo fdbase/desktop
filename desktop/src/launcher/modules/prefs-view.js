@@ -44,7 +44,7 @@ const PREF_NAV_GROUPS = [
 const PREF_NAV_ITEMS = PREF_NAV_GROUPS.flatMap((g) => g.items);
 
 const PREF_SEARCH_INDEX = [
-  { id: "section-workspaces", tab: "servers", titleKey: "searchItemWorkspaces", tabKey: "navServers", kw: "工作台 服务器 地址 别名 证书 信任 连接 workspace server url alias cert trust" },
+  { id: "section-workspaces", tab: "servers", titleKey: "searchItemWorkspaces", tabKey: "navServers", kw: "工作台 服务器 地址 别名 证书 信任 连接 指纹 扩展 域名 wopi workspace server url alias cert trust fingerprint" },
   { id: "section-appearance", tab: "general", titleKey: "searchItemAppearance", tabKey: "navGeneral", kw: "外观 主题 浅色 深色 跟随系统 暗黑 appearance theme light dark system" },
   { id: "section-language", tab: "general", titleKey: "searchItemLanguage", tabKey: "navGeneral", kw: "语言 中文 英文 界面语言 language locale chinese english" },
   { id: "section-behavior", tab: "general", titleKey: "searchItemStartup", tabKey: "navGeneral", kw: "启动 开机 托盘 菜单栏 导航条 速记 startup login tray chrome quick capture" },
@@ -584,48 +584,60 @@ export function createPrefsController(deps) {
           },
         });
 
-        const editor = el(
-          "div",
-          { className: "workspace-editor" },
-          el(
-            "div",
-            { className: "field-grid" },
+        const editor = el("div", { className: "workspace-editor" },
+          el("div", { className: "field-grid" },
             el("div", { className: "field-group" }, el("label", { className: "field-label", text: t.fieldAlias }), aliasInput),
             el("div", { className: "field-group" }, el("label", { className: "field-label", text: t.fieldUrl }), urlEdit),
             el("div", { className: "field-group full" }, el("span", { className: "field-label", text: t.fieldEnv }), envSeg),
-            el("div", { className: "field-group full" }, el("span", { className: "field-label", text: t.fieldTrust }), trustGrid),
-          ),
-          el("div", { className: "workspace-editor-foot" }, testBtn),
-        );
+            el("div", { className: "field-group full" }, el("span", { className: "field-label", text: t.fieldTrust }), trustGrid)),
+          el("div", { className: "workspace-editor-foot" }, testBtn));
 
         if (srv.pinnedCertSpkiSha256) {
           const rawFp = srv.pinnedCertSpkiSha256;
-          const clearPinBtn = el("button", {
-            type: "button",
-            className: "compact",
-            text: t.clearPin,
-            onClick: async () => {
-              clearPinBtn.disabled = true;
-              try {
-                await shellApi.updateServer(srv.id, { pinnedCertSpkiSha256: null });
-                showToast(tr().pinCleared, { kind: "ok" });
-                await renderPrefsServersPanel();
-              } catch (err) {
-                showToast(humanizeError(err), { kind: "err" });
-              } finally {
-                clearPinBtn.disabled = false;
-              }
-            },
-          });
-          editor.appendChild(
-            el(
-              "div",
-              { className: "workspace-cert-bar" },
-              el("div", { className: "row-copy" }, el("div", { className: "row-label" }, createSvgIcon("lock", "sm"), t.pinnedCert), el("div", { className: "row-sub mono", text: `${rawFp.slice(0, 16)}…${rawFp.slice(-12)}` })),
-              el("div", { className: "row-actions" }, el("button", { type: "button", className: "compact", text: t.copy, onClick: () => void copyToClipboard(`sha256:${rawFp}`) }), clearPinBtn),
-            ),
-          );
+          const clearPinBtn = el("button", { type: "button", className: "compact", text: t.clearPin, onClick: async () => {
+            clearPinBtn.disabled = true;
+            try { await shellApi.updateServer(srv.id, { pinnedCertSpkiSha256: null }); showToast(tr().pinCleared, { kind: "ok" }); await renderPrefsServersPanel(); }
+            catch (err) { showToast(humanizeError(err), { kind: "err" }); } finally { clearPinBtn.disabled = false; }
+          } });
+          editor.appendChild(el("div", { className: "workspace-cert-bar" },
+            el("div", { className: "row-copy" }, el("div", { className: "row-label" }, createSvgIcon("lock", "sm"), t.pinnedCert), el("div", { className: "row-sub mono", text: `${rawFp.slice(0, 16)}…${rawFp.slice(-12)}` })),
+            el("div", { className: "row-actions" }, el("button", { type: "button", className: "compact", text: t.copy, onClick: () => void copyToClipboard(`sha256:${rawFp}`) }), clearPinBtn)));
         }
+
+        const extraPins = Array.isArray(srv.extraPinnedOrigins) ? srv.extraPinnedOrigins : [];
+        const normHttps = (v) => { const s = v.trim(); return !s ? "" : /^https?:\/\//i.test(s) ? s : `https://${s}`; };
+        editor.appendChild(createL2Disclosure(extraPins.length ? `${t.extraCertsTitle} (${extraPins.length})` : t.extraCertsTitle, (body) => {
+          body.appendChild(el("div", { className: "row-sub", text: t.extraCertsDesc }));
+          for (const pin of extraPins) {
+            const rmBtn = el("button", { type: "button", className: "compact", text: t.clearPin, onClick: async () => {
+              rmBtn.disabled = true;
+              try { const rest = extraPins.filter((x) => x.origin !== pin.origin); await shellApi.updateServer(srv.id, { extraPinnedOrigins: rest.length ? rest : null }); showToast(tr().pinCleared, { kind: "ok" }); await renderPrefsServersPanel(); }
+              catch (err) { showToast(humanizeError(err), { kind: "err" }); rmBtn.disabled = false; }
+            } });
+            body.appendChild(el("div", { className: "workspace-cert-bar" },
+              el("div", { className: "row-copy" }, el("div", { className: "row-label mono", text: pin.origin }), el("div", { className: "row-sub mono", text: `${pin.spkiSha256.slice(0, 16)}…${pin.spkiSha256.slice(-12)}` })),
+              el("div", { className: "row-actions" }, el("button", { type: "button", className: "compact", text: t.copy, onClick: () => void copyToClipboard(`sha256:${pin.spkiSha256}`) }), rmBtn)));
+          }
+          const originIn = /** @type {HTMLInputElement} */ (el("input", { type: "url", placeholder: t.extraCertOriginPh, attrs: { "data-field": "extra-pin-origin" } }));
+          const fpIn = /** @type {HTMLInputElement} */ (el("input", { type: "text", placeholder: t.extraCertFpPh, attrs: { "data-field": "extra-pin-fp" } }));
+          const addPin = async () => {
+            const origin = normHttps(originIn.value), spkiSha256 = fpIn.value.trim();
+            if (!origin || !spkiSha256) { showToast(tr().errInvalidInput, { kind: "err" }); return; }
+            addPinBtn.disabled = true;
+            try { await shellApi.updateServer(srv.id, { extraPinnedOrigins: [...extraPins.filter((x) => x.origin !== origin), { origin, spkiSha256 }] }); showToast(tr().saved, { kind: "ok" }); await renderPrefsServersPanel(); }
+            catch (err) { showToast(humanizeError(err), { kind: "err" }); addPinBtn.disabled = false; }
+          };
+          const addPinBtn = el("button", { type: "button", className: "compact primary", text: t.extraCertAdd, onClick: () => void addPin() });
+          const inspectBtn = typeof shellApi.inspectServerCert === "function" ? el("button", { type: "button", className: "compact", text: t.extraCertInspect, onClick: async () => {
+            const origin = normHttps(originIn.value);
+            if (!origin) { showToast(tr().errInvalidUrl, { kind: "err" }); return; }
+            inspectBtn.disabled = true;
+            try { const info = await shellApi.inspectServerCert(origin); originIn.value = info.origin || origin; fpIn.value = info.spkiSha256 || ""; }
+            catch (err) { showToast(humanizeError(err), { kind: "err" }); } finally { inspectBtn.disabled = false; }
+          } }) : null;
+          for (const inp of [originIn, fpIn]) inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !isImeActive(e)) void addPin(); });
+          body.appendChild(el("div", { className: "extra-pin-form" }, originIn, fpIn, el("div", { className: "row-actions" }, inspectBtn, addPinBtn)));
+        }));
 
         item.appendChild(editor);
         if (focusTargetId && focusTargetId === srv.id) {
