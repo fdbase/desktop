@@ -332,19 +332,33 @@ pub fn build_linux_bwrap_args(
     ];
 
     let include_system_tmp = config.temp_dir.is_none();
+    let mut writable_binds: Vec<PathBuf> = Vec::new();
     for writable in config.writable_roots(include_system_tmp) {
         if writable.exists() {
             let s = path_to_clean_utf8(&writable)?;
             bwrap_args.push("--bind".to_string());
             bwrap_args.push(s.clone());
             bwrap_args.push(s);
+            writable_binds.push(writable);
         }
     }
 
-    // Mask sensitive credential paths (if the path or its parent exists) with empty tmpfs mounts.
+    // Mask sensitive credential paths without triggering `bwrap` mkdir failures on read-only `/`:
+    // - Existing directory -> `--tmpfs <denied>` (hides contents behind an empty tmpfs)
+    // - Existing regular file -> `--ro-bind /dev/null <denied>` (avoids ENOTDIR from --tmpfs)
+    // - Non-existent path -> only mask with `--tmpfs` when inside a writable `--bind` root
+    //   (under read-only `$HOME`, a non-existent path cannot be read or created anyway).
     for denied in config.denied_credential_paths(false) {
-        let should_mask = denied.exists() || denied.parent().is_some_and(|p| p.exists());
-        if should_mask {
+        if denied.is_dir() {
+            let s = path_to_clean_utf8(&denied)?;
+            bwrap_args.push("--tmpfs".to_string());
+            bwrap_args.push(s);
+        } else if denied.is_file() {
+            let s = path_to_clean_utf8(&denied)?;
+            bwrap_args.push("--ro-bind".to_string());
+            bwrap_args.push("/dev/null".to_string());
+            bwrap_args.push(s);
+        } else if writable_binds.iter().any(|w| denied.starts_with(w)) {
             let s = path_to_clean_utf8(&denied)?;
             bwrap_args.push("--tmpfs".to_string());
             bwrap_args.push(s);
@@ -600,6 +614,79 @@ pub fn build_linux_landlock_plan(binary: &Path, config: &SandboxConfig) -> Linux
     }
 }
 
+/// Linux Landlock ABI v1 filesystem access bitmask constants (kernel 5.13+).
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+
+/// File-valid read-only Landlock ABI v1 access rights (safe for regular files and devices).
+pub const LANDLOCK_FILE_READ_ACCESS: u64 =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
+/// File-valid read-write Landlock ABI v1 access rights (safe for `/dev/null` and regular files).
+pub const LANDLOCK_FILE_RW_ACCESS: u64 = LANDLOCK_FILE_READ_ACCESS | LANDLOCK_ACCESS_FS_WRITE_FILE;
+/// Directory-only Landlock ABI v1 access rights (passing these on a non-directory fd returns `-EINVAL`).
+pub const LANDLOCK_DIR_ONLY_ACCESS: u64 = LANDLOCK_ACCESS_FS_READ_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | LANDLOCK_ACCESS_FS_MAKE_CHAR
+    | LANDLOCK_ACCESS_FS_MAKE_DIR
+    | LANDLOCK_ACCESS_FS_MAKE_REG
+    | LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+    | LANDLOCK_ACCESS_FS_MAKE_SYM;
+/// Directory read-only Landlock ABI v1 access rights.
+pub const LANDLOCK_DIR_READ_ACCESS: u64 = LANDLOCK_FILE_READ_ACCESS | LANDLOCK_ACCESS_FS_READ_DIR;
+/// Full Landlock ABI v1 directory read-write access rights.
+pub const LANDLOCK_ALL_V1_ACCESS: u64 = LANDLOCK_FILE_RW_ACCESS | LANDLOCK_DIR_ONLY_ACCESS;
+
+/// Computes a kernel-valid Landlock ABI v1 access mask for a target inode, stripping
+/// directory-only flags when `is_dir == false` so `landlock_add_rule(2)` never fails
+/// with `-EINVAL` on non-directory paths (e.g. `/dev/null` or `~/.gitconfig`).
+pub const fn landlock_access_mask(writable: bool, is_dir: bool) -> u64 {
+    match (writable, is_dir) {
+        (true, true) => LANDLOCK_ALL_V1_ACCESS,
+        (true, false) => LANDLOCK_FILE_RW_ACCESS,
+        (false, true) => LANDLOCK_DIR_READ_ACCESS,
+        (false, false) => LANDLOCK_FILE_READ_ACCESS,
+    }
+}
+
+fn is_landlock_unsupported_errno(errno: i32) -> bool {
+    #[cfg(unix)]
+    {
+        errno == libc::ENOSYS || errno == libc::EOPNOTSUPP
+    }
+    #[cfg(not(unix))]
+    {
+        errno == 38 || errno == 95
+    }
+}
+
+/// Decides whether a Linux Landlock error should fail closed (`Err`) or fall back to
+/// `RLIMIT`-only execution (`Ok(())`) when the kernel lacks Landlock (`ENOSYS`/`EOPNOTSUPP`)
+/// AND the caller explicitly opted in (`allow_fallback == true`).
+pub fn resolve_landlock_error(err: std::io::Error, allow_fallback: bool) -> std::io::Result<()> {
+    let unsupported = err
+        .raw_os_error()
+        .is_some_and(is_landlock_unsupported_errno);
+    if allow_fallback && unsupported {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
 /// Applies Linux `RLIMIT` ceilings and Landlock LSM filesystem confinement inside `Command::pre_exec`.
 #[cfg(target_os = "linux")]
 pub fn install_linux_pre_exec_confinement(
@@ -632,21 +719,12 @@ pub fn install_linux_pre_exec_confinement(
     }
 
     // SAFETY: `pre_exec` executes only async-signal-safe syscalls (`setrlimit`, `prctl`,
-    // `open`, `close`, `syscall(SYS_landlock_*)`) using pre-allocated `CString` buffers.
+    // `open`, `fstat`, `close`, `syscall(SYS_landlock_*)`) using pre-allocated `CString` buffers.
     unsafe {
         cmd.pre_exec(move || {
             apply_linux_rlimits(limits)?;
             if let Err(err) = apply_linux_landlock(&rw_cstrings, &ro_cstrings) {
-                // ENOSYS (38) or EOPNOTSUPP (95): kernel lacks Landlock ABI v1+.
-                let raw = err.raw_os_error();
-                if allow_fallback && matches!(raw, Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
-                    return Ok(());
-                }
-                // Even on older Linux kernels without Landlock, RLIMITs are already active;
-                // fail closed only for unexpected Landlock errors unless fallback is opted in.
-                if !matches!(raw, Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
-                    return Err(err);
-                }
+                resolve_landlock_error(err, allow_fallback)?;
             }
             Ok(())
         });
@@ -692,34 +770,6 @@ fn apply_linux_landlock(
     rw_paths: &[std::ffi::CString],
     ro_paths: &[std::ffi::CString],
 ) -> std::io::Result<()> {
-    // Linux Landlock ABI v1 constants (kernel 5.13+).
-    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-    const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-    const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-    const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-    const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
-    const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
-    const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-    const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-
-    const READ_ACCESS: u64 =
-        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    const WRITE_ACCESS: u64 = LANDLOCK_ACCESS_FS_WRITE_FILE
-        | LANDLOCK_ACCESS_FS_REMOVE_DIR
-        | LANDLOCK_ACCESS_FS_REMOVE_FILE
-        | LANDLOCK_ACCESS_FS_MAKE_CHAR
-        | LANDLOCK_ACCESS_FS_MAKE_DIR
-        | LANDLOCK_ACCESS_FS_MAKE_REG
-        | LANDLOCK_ACCESS_FS_MAKE_SOCK
-        | LANDLOCK_ACCESS_FS_MAKE_FIFO
-        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-        | LANDLOCK_ACCESS_FS_MAKE_SYM;
-    const ALL_V1_ACCESS: u64 = READ_ACCESS | WRITE_ACCESS;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
     #[repr(C)]
@@ -734,7 +784,7 @@ fn apply_linux_landlock(
     }
 
     let attr = LandlockRulesetAttr {
-        handled_access_fs: ALL_V1_ACCESS,
+        handled_access_fs: LANDLOCK_ALL_V1_ACCESS,
     };
 
     // SAFETY: `SYS_landlock_create_ruleset` with valid `attr` pointer and size.
@@ -751,12 +801,25 @@ fn apply_linux_landlock(
     }
     let ruleset_fd = ruleset_fd as libc::c_int;
 
-    let add_path_rule = |path: &std::ffi::CString, access: u64| {
+    let add_path_rule = |path: &std::ffi::CString, writable: bool| {
         // SAFETY: opening an existing path with `O_PATH | O_CLOEXEC`.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
         if fd < 0 {
             return;
         }
+        // Inspect the opened inode directly via `fstat(2)` (supported on `O_PATH` fds since Linux 3.6)
+        // so non-directory paths (`/dev/null`, `~/.gitconfig`) receive file-only access masks.
+        // SAFETY: `st` is zero-initialized stack memory passed to `fstat` on a valid `fd`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            // SAFETY: closing our own fd.
+            unsafe {
+                libc::close(fd);
+            }
+            return;
+        }
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let access = landlock_access_mask(writable, is_dir);
         let rule = LandlockPathBeneathAttr {
             allowed_access: access,
             parent_fd: fd,
@@ -778,10 +841,10 @@ fn apply_linux_landlock(
     };
 
     for p in rw_paths {
-        add_path_rule(p, ALL_V1_ACCESS);
+        add_path_rule(p, true);
     }
     for p in ro_paths {
-        add_path_rule(p, READ_ACCESS);
+        add_path_rule(p, false);
     }
 
     // Landlock requires PR_SET_NO_NEW_PRIVS before `landlock_restrict_self`.
@@ -1118,6 +1181,144 @@ mod tests {
             assert!(!ll_plan.read_write_paths.contains(&denied));
             assert!(ll_plan.excluded_paths.contains(&denied));
         }
+    }
+
+    #[test]
+    fn linux_bwrap_skips_missing_credential_dirs_under_readonly_home_and_masks_regular_files() {
+        let workspace = tempdir().unwrap();
+        let fake_home = tempdir().unwrap();
+        // `.ssh` exists as a dir; `.aws` exists as a regular file; `.gnupg` & `.config/gh` do NOT exist.
+        std::fs::create_dir_all(fake_home.path().join(".ssh")).unwrap();
+        std::fs::write(fake_home.path().join(".aws"), "secret-file").unwrap();
+
+        let cfg = SandboxConfig {
+            allowed_roots: vec![workspace.path().to_path_buf()],
+            home_dir: Some(fake_home.path().to_path_buf()),
+            temp_dir: Some(PathBuf::from("/tmp")),
+            disabled: false,
+            allow_fallback_if_unavailable: false,
+            limits: SandboxResourceLimits::default(),
+        };
+
+        let bwrap_args =
+            build_linux_bwrap_args(Path::new("/usr/bin/env"), &["sh".to_string()], &cfg).unwrap();
+
+        let ssh_canon = std::fs::canonicalize(fake_home.path().join(".ssh"))
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            bwrap_args
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == ssh_canon),
+            "existing directory .ssh must be masked with --tmpfs"
+        );
+
+        let aws_canon = std::fs::canonicalize(fake_home.path().join(".aws"))
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == aws_canon),
+            "regular file .aws must be masked with --ro-bind /dev/null, not --tmpfs"
+        );
+        assert!(
+            !bwrap_args
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == aws_canon),
+            "regular file .aws must never receive --tmpfs"
+        );
+
+        // Missing `.gnupg` under read-only `$HOME` must NOT emit `--tmpfs` (would fail mkdir on RO root).
+        let gnupg_missing = fake_home.path().join(".gnupg");
+        for variant in expand_path_variants(&gnupg_missing) {
+            let v_str = variant.to_string_lossy().to_string();
+            assert!(
+                !bwrap_args
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == v_str),
+                "non-existent .gnupg under read-only home must not emit --tmpfs: {bwrap_args:?}"
+            );
+        }
+
+        // If `allowed_roots` happens to include `home_dir` (writable bind), missing `.gnupg` IS masked.
+        let cfg_home_writable = SandboxConfig {
+            allowed_roots: vec![fake_home.path().to_path_buf()],
+            home_dir: Some(fake_home.path().to_path_buf()),
+            temp_dir: Some(PathBuf::from("/tmp")),
+            disabled: false,
+            allow_fallback_if_unavailable: false,
+            limits: SandboxResourceLimits::default(),
+        };
+        let bwrap_writable = build_linux_bwrap_args(
+            Path::new("/usr/bin/env"),
+            &["sh".to_string()],
+            &cfg_home_writable,
+        )
+        .unwrap();
+        let home_canon = std::fs::canonicalize(fake_home.path()).unwrap();
+        let gnupg_canon = home_canon.join(".gnupg").to_string_lossy().to_string();
+        assert!(
+            bwrap_writable
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == gnupg_canon),
+            "missing .gnupg inside writable allowed_root should be masked with --tmpfs"
+        );
+    }
+
+    #[test]
+    fn landlock_access_mask_strips_directory_only_bits_for_non_directories() {
+        let dir_rw = landlock_access_mask(true, true);
+        assert_eq!(dir_rw, LANDLOCK_ALL_V1_ACCESS);
+        assert_ne!(dir_rw & LANDLOCK_DIR_ONLY_ACCESS, 0);
+
+        let file_rw = landlock_access_mask(true, false);
+        assert_eq!(file_rw, LANDLOCK_FILE_RW_ACCESS);
+        assert_eq!(
+            file_rw & LANDLOCK_DIR_ONLY_ACCESS,
+            0,
+            "RW non-directory (/dev/null) must have zero directory-only Landlock bits"
+        );
+        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+
+        let dir_ro = landlock_access_mask(false, true);
+        assert_eq!(dir_ro, LANDLOCK_DIR_READ_ACCESS);
+        assert_eq!(dir_ro & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(dir_ro & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+
+        let file_ro = landlock_access_mask(false, false);
+        assert_eq!(file_ro, LANDLOCK_FILE_READ_ACCESS);
+        assert_eq!(
+            file_ro & LANDLOCK_DIR_ONLY_ACCESS,
+            0,
+            "RO non-directory (~/.gitconfig) must have zero directory-only Landlock bits"
+        );
+        assert_eq!(file_ro & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+    }
+
+    #[test]
+    fn resolve_landlock_error_fails_closed_unless_explicit_fallback_for_enosys_or_eopnotsupp() {
+        #[cfg(unix)]
+        let (enosys, eopnotsupp, eperm) = (libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM);
+        #[cfg(not(unix))]
+        let (enosys, eopnotsupp, eperm) = (38, 95, 1);
+
+        // Fail-closed when allow_fallback == false
+        assert!(resolve_landlock_error(std::io::Error::from_raw_os_error(enosys), false).is_err());
+        assert!(
+            resolve_landlock_error(std::io::Error::from_raw_os_error(eopnotsupp), false).is_err()
+        );
+        assert!(resolve_landlock_error(std::io::Error::from_raw_os_error(eperm), false).is_err());
+
+        // Explicit opt-in fallback succeeds ONLY for ENOSYS / EOPNOTSUPP
+        assert!(resolve_landlock_error(std::io::Error::from_raw_os_error(enosys), true).is_ok());
+        assert!(
+            resolve_landlock_error(std::io::Error::from_raw_os_error(eopnotsupp), true).is_ok()
+        );
+        // Unexpected errno MUST still fail closed even when allow_fallback == true
+        assert!(resolve_landlock_error(std::io::Error::from_raw_os_error(eperm), true).is_err());
     }
 
     #[test]
