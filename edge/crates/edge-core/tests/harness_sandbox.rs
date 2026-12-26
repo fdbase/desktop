@@ -1,15 +1,20 @@
 //! Integration tests for OS-native CLI harness process confinement (`harness::sandbox`).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use edge_core::harness::sandbox::{
     SandboxBackend, SandboxConfig, SandboxResourceLimits, build_linux_bwrap_args,
     build_linux_landlock_plan, build_macos_seatbelt_profile, plan_macos_seatbelt_with_binary,
 };
-use edge_core::harness::types::ManagedProcess;
 use tempfile::tempdir;
+
+#[cfg(target_os = "macos")]
+use edge_core::harness::types::ManagedProcess;
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::io::AsyncReadExt;
 
 #[test]

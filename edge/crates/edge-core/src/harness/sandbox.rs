@@ -513,13 +513,35 @@ fn locate_macos_sandbox_exec() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn locate_linux_bwrap() -> Option<PathBuf> {
-    for candidate in ["/usr/bin/bwrap", "/bin/bwrap"] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-    crate::discovery::resolve_binary_in_path("bwrap")
+    use std::sync::OnceLock;
+    static VERIFIED_BWRAP: OnceLock<Option<PathBuf>> = OnceLock::new();
+    VERIFIED_BWRAP
+        .get_or_init(|| {
+            let candidate = ["/usr/bin/bwrap", "/bin/bwrap"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+                .or_else(|| crate::discovery::resolve_binary_in_path("bwrap"))?;
+            // Probe whether unprivileged mount/user namespaces are permitted on this host
+            // (Ubuntu 24.04 AppArmor or locked-down containers may block bwrap even when installed).
+            let probe_ok = std::process::Command::new(&candidate)
+                .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if probe_ok {
+                Some(candidate)
+            } else {
+                warn!(
+                    bwrap = %candidate.display(),
+                    "bwrap is installed but unprivileged namespace setup failed; falling back to Linux Landlock + RLIMIT confinement"
+                );
+                None
+            }
+        })
+        .clone()
 }
 
 /// Pure, cross-platform representation of Linux Landlock path rules computed ahead of `fork()`
