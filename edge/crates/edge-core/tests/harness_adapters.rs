@@ -95,6 +95,7 @@ printf '{{"type":"agent_end","stopReason":"end_turn"}}\n'
     let ctx = AdapterStartContext {
         request: req,
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -162,6 +163,7 @@ async fn pi_rpc_adapter_e2e_error_exit_and_cancel() {
     let sess_fail = PiRpcAdapter::start(AdapterStartContext {
         request: base_run_request("run-pi-fail", "pi", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: fail_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -189,6 +191,7 @@ async fn pi_rpc_adapter_e2e_error_exit_and_cancel() {
     let sess_slow = PiRpcAdapter::start(AdapterStartContext {
         request: base_run_request("run-pi-cancel", "pi", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: slow_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -248,6 +251,7 @@ printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status"
     let sess = CodexAppServerAdapter::start(AdapterStartContext {
         request: base_run_request("run-codex-1", "codex", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -376,6 +380,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"result":"Claude 
     let sess = ClaudeByokAdapter::start(AdapterStartContext {
         request: req,
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: script,
         env: extra_env,
         home_dir: Some(dir.path().to_path_buf()),
@@ -482,6 +487,7 @@ printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}\n'
     let sess = AcpStdioAdapter::start(AdapterStartContext {
         request: req,
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -1178,6 +1184,7 @@ sleep 30
     let sess = PiRpcAdapter::start(AdapterStartContext {
         request: base_run_request("run-persist-pi", "pi", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: pi_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -1221,6 +1228,7 @@ sleep 30
     let sess2 = AcpStdioAdapter::start(AdapterStartContext {
         request: base_run_request("run-persist-acp", "opencode", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: acp_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -1253,6 +1261,7 @@ sleep 30
     let sess3 = PiRpcAdapter::start(AdapterStartContext {
         request: req_to,
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: hang_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -1297,6 +1306,7 @@ printf '{"type":"agent_end","stopReason":"end_turn"}\n'
     let sess = PiRpcAdapter::start(AdapterStartContext {
         request: base_run_request("run-burst-1000", "pi", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: burst_script,
         env: HashMap::new(),
         home_dir: Some(dir.path().to_path_buf()),
@@ -1350,6 +1360,7 @@ async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
         let err = AcpStdioAdapter::start(AdapterStartContext {
             request: claude_req.clone(),
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: dummy_script.clone(),
             env: claude_env.clone(),
             home_dir: Some(dir.path().to_path_buf()),
@@ -1382,6 +1393,7 @@ async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
     let sess = AcpStdioAdapter::start(AdapterStartContext {
         request: base_run_request("r-codex-acp", "codex-acp", dir.path()),
         resolved_cwd: dir.path().to_path_buf(),
+        allowed_roots: vec![dir.path().to_path_buf()],
         binary_path: dump_script,
         env: codex_env,
         home_dir: Some(dir.path().to_path_buf()),
@@ -1414,6 +1426,7 @@ async fn seal35_acp_adr08_env_scrubbing_and_spool_torn_utf8_recovery() {
         PiRpcAdapter::start(AdapterStartContext {
             request: bad_model_req,
             resolved_cwd: dir.path().to_path_buf(),
+            allowed_roots: vec![dir.path().to_path_buf()],
             binary_path: dummy_script,
             env: HashMap::new(),
             home_dir: Some(dir.path().to_path_buf()),

@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{EdgeError, EdgeResult};
+use crate::harness::sandbox::{SandboxConfig, plan_confined_command};
 use crate::task_executor::validate_path_in_allowed_roots;
 
 pub const DEFAULT_KILL_GRACE_MS: u64 = 300;
@@ -39,6 +40,9 @@ pub fn append_bounded_text(dst: &mut String, chunk: &str, max_bytes: usize) {
 }
 
 /// Formats a non-zero exit code or Unix signal termination along with optional stderr detail.
+/// On Unix, wrapper processes such as Linux `bwrap` translate a child terminated by signal `S`
+/// into exit code `128 + S` (e.g. `137` for `SIGKILL`); those are formatted as
+/// `exit code {code} / signal {S}` so both the exact exit code and signal number are surfaced.
 pub fn format_unexpected_exit(
     label: &str,
     status: &std::io::Result<std::process::ExitStatus>,
@@ -47,7 +51,18 @@ pub fn format_unexpected_exit(
     let reason = match status {
         Ok(s) => {
             if let Some(code) = s.code() {
-                format!("exit code {code}")
+                #[cfg(unix)]
+                {
+                    if (129..=192).contains(&code) {
+                        format!("exit code {code} / signal {}", code - 128)
+                    } else {
+                        format!("exit code {code}")
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("exit code {code}")
+                }
             } else {
                 #[cfg(unix)]
                 {
@@ -614,6 +629,8 @@ pub struct ManagedProcess {
     pid: Option<u32>,
     kill_tx: mpsc::Sender<(Duration, oneshot::Sender<()>)>,
     exit_rx: watch::Receiver<Option<Result<std::process::ExitStatus, String>>>,
+    #[cfg(windows)]
+    _windows_job: Option<crate::harness::sandbox::WindowsResourceJob>,
 }
 
 pub struct SpawnedManagedProcess {
@@ -629,15 +646,22 @@ impl ManagedProcess {
         args: &[String],
         cwd: &Path,
         env: &HashMap<String, String>,
-    ) -> CommandWrap {
-        let mut wrap = CommandWrap::with_new(binary, |cmd| {
-            cmd.args(args)
+        sandbox: &SandboxConfig,
+    ) -> EdgeResult<CommandWrap> {
+        let plan = plan_confined_command(binary, args, sandbox)?;
+        let mut wrap = CommandWrap::with_new(&plan.program, |cmd| {
+            cmd.args(&plan.args)
                 .current_dir(cwd)
                 .env_clear()
                 .envs(env)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+
+            #[cfg(target_os = "linux")]
+            if plan.backend == crate::harness::sandbox::SandboxBackend::LinuxLandlockRlimit {
+                crate::harness::sandbox::install_linux_pre_exec_confinement(cmd, binary, sandbox);
+            }
         });
 
         #[cfg(unix)]
@@ -655,11 +679,38 @@ impl ManagedProcess {
         }
 
         wrap.wrap(KillOnDrop);
-        wrap
+        Ok(wrap)
     }
 
-    fn finish_spawn(mut child: Box<dyn ChildWrapper>) -> EdgeResult<SpawnedManagedProcess> {
+    fn finish_spawn(
+        mut child: Box<dyn ChildWrapper>,
+        sandbox: &SandboxConfig,
+    ) -> EdgeResult<SpawnedManagedProcess> {
         let pid = child.id();
+        #[cfg(windows)]
+        let _windows_job = if !sandbox.disabled {
+            if let Some(child_pid) = pid {
+                match crate::harness::sandbox::attach_windows_job_limits(child_pid, sandbox.limits)
+                {
+                    Ok(job) => Some(job),
+                    Err(err) => {
+                        tracing::warn!(
+                            pid = child_pid,
+                            error = %err,
+                            "failed to attach Windows JobObject resource limits"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let _ = sandbox;
+
         let stdin = child.stdin().take().ok_or_else(|| EdgeError::Harness {
             code: "SPAWN_ERROR",
             message: "failed to capture child stdin".to_string(),
@@ -707,6 +758,8 @@ impl ManagedProcess {
                 pid,
                 kill_tx,
                 exit_rx,
+                #[cfg(windows)]
+                _windows_job,
             }),
             stdin,
             stdout,
@@ -714,15 +767,16 @@ impl ManagedProcess {
         })
     }
 
-    /// Async-hygienic process spawner that retries transient Linux `ETXTBSY` using non-blocking
-    /// `tokio::time::sleep` (never blocks Tokio worker threads).
-    pub async fn spawn_async(
+    /// Async-hygienic process spawner wrapped in OS-native confinement (`SandboxConfig`),
+    /// retrying transient Linux `ETXTBSY` with non-blocking `tokio::time::sleep`.
+    pub async fn spawn_async_sandboxed(
         binary: &Path,
         args: &[String],
         cwd: &Path,
         env: &HashMap<String, String>,
+        sandbox: &SandboxConfig,
     ) -> EdgeResult<SpawnedManagedProcess> {
-        let mut wrap = Self::build_command_wrap(binary, args, cwd, env);
+        let mut wrap = Self::build_command_wrap(binary, args, cwd, env, sandbox)?;
         let mut attempt = 0u8;
         let child = loop {
             match wrap.spawn() {
@@ -739,16 +793,29 @@ impl ManagedProcess {
                 }
             }
         };
-        Self::finish_spawn(child)
+        Self::finish_spawn(child, sandbox)
     }
 
-    pub fn spawn(
+    /// Async-hygienic process spawner using default confinement scoped to `cwd`.
+    pub async fn spawn_async(
         binary: &Path,
         args: &[String],
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> EdgeResult<SpawnedManagedProcess> {
-        let mut wrap = Self::build_command_wrap(binary, args, cwd, env);
+        let sandbox = SandboxConfig::for_cwd(cwd);
+        Self::spawn_async_sandboxed(binary, args, cwd, env, &sandbox).await
+    }
+
+    /// Blocking process spawner wrapped in explicit OS-native confinement (`SandboxConfig`).
+    pub fn spawn_sandboxed(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &HashMap<String, String>,
+        sandbox: &SandboxConfig,
+    ) -> EdgeResult<SpawnedManagedProcess> {
+        let mut wrap = Self::build_command_wrap(binary, args, cwd, env, sandbox)?;
         let mut attempt = 0u8;
         let child = loop {
             match wrap.spawn() {
@@ -766,7 +833,17 @@ impl ManagedProcess {
                 }
             }
         };
-        Self::finish_spawn(child)
+        Self::finish_spawn(child, sandbox)
+    }
+
+    pub fn spawn(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &HashMap<String, String>,
+    ) -> EdgeResult<SpawnedManagedProcess> {
+        let sandbox = SandboxConfig::for_cwd(cwd);
+        Self::spawn_sandboxed(binary, args, cwd, env, &sandbox)
     }
 
     async fn terminate_child(
@@ -1033,11 +1110,23 @@ pub fn spawn_stderr_collector(mut stderr: ChildStderr) -> Arc<Mutex<String>> {
 pub struct AdapterStartContext {
     pub request: LocalHarnessRunRequest,
     pub resolved_cwd: PathBuf,
+    pub allowed_roots: Vec<PathBuf>,
     pub binary_path: PathBuf,
     pub env: HashMap<String, String>,
     pub home_dir: Option<PathBuf>,
     pub kill_grace: Duration,
     pub event_tx: mpsc::Sender<LocalHarnessEvent>,
+}
+
+impl AdapterStartContext {
+    /// Builds the OS-native confinement policy scoped to `allowed_roots` + `resolved_cwd`.
+    pub fn sandbox_config(&self) -> SandboxConfig {
+        SandboxConfig::new(
+            self.allowed_roots.clone(),
+            &self.resolved_cwd,
+            self.home_dir.clone(),
+        )
+    }
 }
 
 /// Running local harness session handle returned by adapters.
@@ -1213,5 +1302,28 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "wait_or_kill must terminate hanging child promptly"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_unexpected_exit_annotates_posix_wrapper_signal_exit_codes() {
+        use std::os::unix::process::ExitStatusExt;
+        // Normal exit code (42 << 8)
+        let normal = std::process::ExitStatus::from_raw(42 << 8);
+        let msg_normal = format_unexpected_exit("pi", &Ok(normal), "");
+        assert_eq!(msg_normal, "pi exited unexpectedly (exit code 42)");
+
+        // Linux bwrap-translated SIGKILL (128 + 9 = 137)
+        let wrapped_sigkill = std::process::ExitStatus::from_raw(137 << 8);
+        let msg_wrapped = format_unexpected_exit("pi", &Ok(wrapped_sigkill), "");
+        assert_eq!(
+            msg_wrapped,
+            "pi exited unexpectedly (exit code 137 / signal 9)"
+        );
+
+        // Direct SIGKILL termination
+        let direct_sigkill = std::process::ExitStatus::from_raw(9);
+        let msg_direct = format_unexpected_exit("pi", &Ok(direct_sigkill), "");
+        assert_eq!(msg_direct, "pi exited unexpectedly (signal 9)");
     }
 }
