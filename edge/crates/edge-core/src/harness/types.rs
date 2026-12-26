@@ -40,6 +40,9 @@ pub fn append_bounded_text(dst: &mut String, chunk: &str, max_bytes: usize) {
 }
 
 /// Formats a non-zero exit code or Unix signal termination along with optional stderr detail.
+/// On Unix, wrapper processes such as Linux `bwrap` translate a child terminated by signal `S`
+/// into exit code `128 + S` (e.g. `137` for `SIGKILL`); those are formatted as
+/// `exit code {code} / signal {S}` so both the exact exit code and signal number are surfaced.
 pub fn format_unexpected_exit(
     label: &str,
     status: &std::io::Result<std::process::ExitStatus>,
@@ -48,7 +51,18 @@ pub fn format_unexpected_exit(
     let reason = match status {
         Ok(s) => {
             if let Some(code) = s.code() {
-                format!("exit code {code}")
+                #[cfg(unix)]
+                {
+                    if (129..=192).contains(&code) {
+                        format!("exit code {code} / signal {}", code - 128)
+                    } else {
+                        format!("exit code {code}")
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("exit code {code}")
+                }
             } else {
                 #[cfg(unix)]
                 {
@@ -1288,5 +1302,28 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "wait_or_kill must terminate hanging child promptly"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_unexpected_exit_annotates_posix_wrapper_signal_exit_codes() {
+        use std::os::unix::process::ExitStatusExt;
+        // Normal exit code (42 << 8)
+        let normal = std::process::ExitStatus::from_raw(42 << 8);
+        let msg_normal = format_unexpected_exit("pi", &Ok(normal), "");
+        assert_eq!(msg_normal, "pi exited unexpectedly (exit code 42)");
+
+        // Linux bwrap-translated SIGKILL (128 + 9 = 137)
+        let wrapped_sigkill = std::process::ExitStatus::from_raw(137 << 8);
+        let msg_wrapped = format_unexpected_exit("pi", &Ok(wrapped_sigkill), "");
+        assert_eq!(
+            msg_wrapped,
+            "pi exited unexpectedly (exit code 137 / signal 9)"
+        );
+
+        // Direct SIGKILL termination
+        let direct_sigkill = std::process::ExitStatus::from_raw(9);
+        let msg_direct = format_unexpected_exit("pi", &Ok(direct_sigkill), "");
+        assert_eq!(msg_direct, "pi exited unexpectedly (signal 9)");
     }
 }
